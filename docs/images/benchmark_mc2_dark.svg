@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="242" viewBox="0 0 720 242" role="img" aria-label="Motion correction, recording 2 (512 × 512 × 18000 frames), seconds: neo2p (CPU only): motion correction 12 s, writing the corrected movie 3.7 s (not in an ordinary run); suite2p 1.1.0, GPU (CUDA): motion correction 51.2 s, writing the corrected movie 31.2 s; suite2p 1.1.0, CPU: motion correction 224.2 s, writing the corrected movie 31.2 s" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Motion correction, recording 2 (512 × 512 × 18000 frames), seconds: neo2p (CPU only): motion correction 12 s, writing the corrected movie 3.7 s (not in an ordinary run); suite2p 1.1.0, GPU (CUDA): motion correction 51.2 s, writing the corrected movie 31.2 s; suite2p 1.1.0, CPU: motion correction 224.2 s, writing the corrected movie 31.2 s</title>
+<text x="16" y="20" font-size="13" font-weight="600" fill="#efefef">Motion correction, recording 2 (512 × 512 × 18000 frames), seconds</text>
+<rect x="16" y="34" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="32" y="43" font-size="12" fill="#9c9c9c">motion correction</text>
+<rect x="178.4" y="34" width="10" height="10" rx="2" fill="#e76624"/>
+<text x="194.4" y="43" font-size="12" fill="#9c9c9c">writing the corrected movie</text>
+<line x1="16.0" y1="56" x2="16.0" y2="216" stroke="#474747" stroke-width="1"/>
+<line x1="128.9" y1="70" x2="128.9" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="128.9" y1="126" x2="128.9" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="128.9" y1="182" x2="128.9" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="241.7" y1="70" x2="241.7" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="241.7" y1="126" x2="241.7" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="241.7" y1="182" x2="241.7" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="354.6" y1="70" x2="354.6" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="354.6" y1="126" x2="354.6" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="354.6" y1="182" x2="354.6" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="70" x2="467.4" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="126" x2="467.4" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="182" x2="467.4" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="580.3" y1="70" x2="580.3" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="580.3" y1="126" x2="580.3" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="580.3" y1="182" x2="580.3" y2="214" stroke="#303030" stroke-width="1"/>
+<text x="16" y="68" font-size="13" fill="#efefef">neo2p (CPU only)</text>
+<rect x="16.0" y="74" width="26.1" height="24" fill="#338ced"/>
+<rect x="44.8" y="74.75" width="5.9" height="22.5" fill="none" stroke="#e76624" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="57.4" y="90.5" font-size="13" font-weight="600" fill="#efefef">12.0 s (+3.7 s data.bin)</text>
+<text x="16" y="124" font-size="13" fill="#efefef">suite2p 1.1.0, GPU (CUDA)</text>
+<rect x="16.0" y="130" width="114.6" height="24" fill="#338ced"/>
+<path d="M132.6,130 H198.0 Q202.0,130 202.0,134 V150 Q202.0,154 198.0,154 H132.6 Z" fill="#e76624"/>
+<text x="208.0" y="146.5" font-size="13" font-weight="600" fill="#efefef">82.4 s</text>
+<text x="16" y="180" font-size="13" fill="#efefef">suite2p 1.1.0, CPU</text>
+<rect x="16.0" y="186" width="505.1" height="24" fill="#338ced"/>
+<path d="M523.1,186 H588.5 Q592.5,186 592.5,190 V206 Q592.5,210 588.5,210 H523.1 Z" fill="#e76624"/>
+<text x="598.5" y="202.5" font-size="13" font-weight="600" fill="#efefef">255.4 s</text>
+<text x="16.0" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">0</text>
+<text x="128.9" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">50</text>
+<text x="241.7" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">100</text>
+<text x="354.6" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">150</text>
+<text x="467.4" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">200</text>
+<text x="580.3" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">250</text>
+</svg>

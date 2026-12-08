@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="242" viewBox="0 0 720 242" role="img" aria-label="Motion correction, recording 1 (2048 × 2048 × 5000 frames), seconds: neo2p (CPU only): motion correction 51.7 s, writing the corrected movie 16.5 s (not in an ordinary run); suite2p 1.1.0, GPU (CUDA): motion correction 215.8 s, writing the corrected movie 151.1 s; suite2p 1.1.0, CPU: motion correction 1161.7 s, writing the corrected movie 143.9 s" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Motion correction, recording 1 (2048 × 2048 × 5000 frames), seconds: neo2p (CPU only): motion correction 51.7 s, writing the corrected movie 16.5 s (not in an ordinary run); suite2p 1.1.0, GPU (CUDA): motion correction 215.8 s, writing the corrected movie 151.1 s; suite2p 1.1.0, CPU: motion correction 1161.7 s, writing the corrected movie 143.9 s</title>
+<text x="16" y="20" font-size="13" font-weight="600" fill="#efefef">Motion correction, recording 1 (2048 × 2048 × 5000 frames), seconds</text>
+<rect x="16" y="34" width="10" height="10" rx="2" fill="#338ced"/>
+<text x="32" y="43" font-size="12" fill="#9c9c9c">motion correction</text>
+<rect x="178.4" y="34" width="10" height="10" rx="2" fill="#e76624"/>
+<text x="194.4" y="43" font-size="12" fill="#9c9c9c">writing the corrected movie</text>
+<line x1="16.0" y1="56" x2="16.0" y2="216" stroke="#474747" stroke-width="1"/>
+<line x1="106.3" y1="70" x2="106.3" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="106.3" y1="126" x2="106.3" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="106.3" y1="182" x2="106.3" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="196.6" y1="70" x2="196.6" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="196.6" y1="126" x2="196.6" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="196.6" y1="182" x2="196.6" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="286.9" y1="70" x2="286.9" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="286.9" y1="126" x2="286.9" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="286.9" y1="182" x2="286.9" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="377.1" y1="70" x2="377.1" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="377.1" y1="126" x2="377.1" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="377.1" y1="182" x2="377.1" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="70" x2="467.4" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="126" x2="467.4" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="467.4" y1="182" x2="467.4" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="557.7" y1="70" x2="557.7" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="557.7" y1="126" x2="557.7" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="557.7" y1="182" x2="557.7" y2="214" stroke="#303030" stroke-width="1"/>
+<line x1="648.0" y1="70" x2="648.0" y2="102" stroke="#303030" stroke-width="1"/>
+<line x1="648.0" y1="126" x2="648.0" y2="158" stroke="#303030" stroke-width="1"/>
+<line x1="648.0" y1="182" x2="648.0" y2="214" stroke="#303030" stroke-width="1"/>
+<text x="16" y="68" font-size="13" fill="#efefef">neo2p (CPU only)</text>
+<rect x="16.0" y="74" width="22.3" height="24" fill="#338ced"/>
+<rect x="41.1" y="74.75" width="4.9" height="22.5" fill="none" stroke="#e76624" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="52.8" y="90.5" font-size="13" font-weight="600" fill="#efefef">51.7 s (+16.5 s data.bin)</text>
+<text x="16" y="124" font-size="13" fill="#efefef">suite2p 1.1.0, GPU (CUDA)</text>
+<rect x="16.0" y="130" width="96.4" height="24" fill="#338ced"/>
+<path d="M114.4,130 H177.6 Q181.6,130 181.6,134 V150 Q181.6,154 177.6,154 H114.4 Z" fill="#e76624"/>
+<text x="187.6" y="146.5" font-size="13" font-weight="600" fill="#efefef">366.9 s</text>
+<text x="16" y="180" font-size="13" fill="#efefef">suite2p 1.1.0, CPU</text>
+<rect x="16.0" y="186" width="523.4" height="24" fill="#338ced"/>
+<path d="M541.4,186 H601.4 Q605.4,186 605.4,190 V206 Q605.4,210 601.4,210 H541.4 Z" fill="#e76624"/>
+<text x="611.4" y="202.5" font-size="13" font-weight="600" fill="#efefef">1305.6 s</text>
+<text x="16.0" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">0</text>
+<text x="106.3" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">200</text>
+<text x="196.6" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">400</text>
+<text x="286.9" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">600</text>
+<text x="377.1" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">800</text>
+<text x="467.4" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">1000</text>
+<text x="557.7" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">1200</text>
+<text x="648.0" y="232" font-size="12" text-anchor="middle" fill="#9c9c9c">1400</text>
+</svg>

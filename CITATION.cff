@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use neo2p in your research, please cite it as below. Please also cite the original methods of the stages you used (see README)."
+title: "neo2p: offline processing of two-photon calcium imaging recordings"
+type: software
+authors:
+  - family-names: Takeuchi
+    given-names: Ryosuke F.
+version: "0.9.0"
+date-released: "2026-12-09"
+license: GPL-3.0-only
+repository-code: "https://github.com/rysk-t/neo2p"

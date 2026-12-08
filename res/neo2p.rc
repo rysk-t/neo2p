@@ -1,0 +1,3 @@
+// neo2p: the icon (res/neo2p.svg: a pyramidal neuron in sunglasses; neo2p.ico made from it). ID 1 = the exe's icon,
+// also loaded for the window (gui::AppOptions::iconResource).
+1 ICON "neo2p.ico"

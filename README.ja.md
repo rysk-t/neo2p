@@ -1,0 +1,286 @@
+<h1 align="center"><img src="res/neo2p-banner.png" alt="neo2p" width="400"></h1>
+
+[English](README.md)
+
+neo2p は、二光子カルシウムイメージング記録をオフライン解析するための C++ 製ツールです。揺れ補正、サマリー画像作成、細胞検出、蛍光トレース抽出、スパイク推定、細胞判定までを一貫して処理できます。GUI（`neo2p-view`）とコマンドライン（`neo2p`）の両方を備え、結果を suite2p 形式で書き出します。
+
+研究室の顕微鏡画像解析向けに開発した研究用ソフトウェアであり、suite2p の開発元とは**無関係**です。現状のまま無保証で提供されます（GPL-3.0、[LICENSE](LICENSE)）。利用および結果の扱いは自己責任で行ってください。
+
+## 特徴
+
+- **単体実行ファイル（インストール不要）**: GUI（`neo2p-view`）と CLI（`neo2p`）は Windows / macOS 14 以降で zip を展開するだけで動きます。Python、ランタイム、管理者権限、CUDA GPU は不要です。
+- **中間ファイルを残さない**: 元の記録ファイルを変換せず直接読み込み、揺れ補正後の動画も明示指定しない限り書き出しません。検出用のビン動画は一時フォルダに作成され終了後に自動削除されるため、ディスクに残るのは解析結果と小さな揺れ補正テーブルのみです。
+- **高速処理**: CPU だけで、512 × 512・18,000 フレームの公開データ（9.6 GB）の揺れ補正を 12.0 秒で終えます。suite2p 1.1.0 は RTX 3090 の GPU で 82.4 秒、CPU で 255.4 秒でした。2048 × 2048・5,000 フレーム（42 GB）では 51.7 秒に対して 366.9 秒と 1,305.6 秒です（Windows、Intel Core i9-10980XE、18 コア。[ベンチマーク（英語）](docs/benchmark.md)）。Suite2p・LCCD・Hybrid・NeoSoma の各検出器と自動パラメータ調整（`Auto-optimize`）を備えています。
+- **ROI の選別**: 細胞判定や独自タグ付けに加え、分類器ファイル不要で順位付けできる `NeoProb` や、手動ラベルからの分類器作成に対応しています。
+- **Advanced curation GUI**: `Multi-D feature view` では全 ROI を PCA・UMAP・LDA または任意の 2 指標で散布図表示し、矩形・多角形で囲んだ ROI 群のトレースを並べて確認しながら一括ラベル付けできます。suite2p の指標に加え、`MeanImg`（平均輝度）と 21 種類の追加特徴量（`Show advanced features`。`CoreShell`、`AngularSupport`、`TauMatchZ` など）での並べ替えやヒストグラム範囲選択が可能です。画像上での個別・矩形・多角形選択（`Single` / `Rect` / `Polygon`）、`Magic wand` による輪郭抽出追加、実行履歴の比較・復元も備えています。
+- **連結読み込みと NAS キャッシュ**: 連続記録を 1 セッションとして開けるほか（`Open joined`）、NAS 上の記録を手元の SSD キャッシュへ一度だけコピーして扱えます。
+- **書き出し**: 補正・フィルタ済み動画や投影像を ImageJ 互換 TIFF（µm スケール付き）や AVI で出力でき、`Post-process` のトレース・相関マップ・図を PNG / NPY / CSV で保存できます。
+- **suite2p 互換出力**: `F.npy`、`Fneu.npy`、`spks.npy`、`iscell.npy`、`stat.npy`、`ops.npy` のファイル名・配列形状・キーを suite2p に合わせており、suite2p の GUI や既存スクリプトでそのまま読み込めます。
+
+## 入手方法
+
+[Releases](https://github.com/rysk-t/neo2p/releases) から OS に合う zip をダウンロードして展開するだけで使えます。
+
+- **Windows（64 ビット）**: `neo2p-<version>-windows-x64.zip`。「Windows によって PC が保護されました」と表示された場合は **「詳細情報」→「実行」** を選びます。
+- **macOS（14 以降、Apple シリコン / Intel）**: `neo2p-<version>-macos.zip`。初回起動時は **「システム設定」→「プライバシーとセキュリティ」→「このまま開く」** で許可するか、ターミナルで `xattr -dr com.apple.quarantine <展開したフォルダ>` を実行してください。
+
+x86-64 環境では **AVX2 と FMA に対応する CPU** が必要です（Intel Haswell / 2013 年以降、または AMD Excavator / Ryzen 以降。一部の Pentium・Celeron・Atom は非対応）。Apple シリコンにはこの制約はありません。
+
+実行ファイルは発行元の署名がなく（Windows）、macOS ではアドホック署名のみで公証を受けていないため、初回のみ OS の確認ダイアログが表示されます。自分でビルドする場合は[ソースからビルド](#ソースからビルド)を参照してください。
+
+## クイックスタート
+
+初回だけ、OS のセキュリティ確認を通します（実行ファイルに発行元の署名・公証がないため）。
+
+- **Windows**: 展開する前に zip を右クリック →「プロパティ」→「許可する」にチェック →「OK」。そのあと展開すれば確認は出ません。展開済みで「Windows によって PC が保護されました」と出たら **「詳細情報」→「実行」**。
+- **macOS**: `neo2p-view.app` を開くと一度拒否されるので「完了」を押し、**「システム設定」→「プライバシーとセキュリティ」** の下の方にある **「このまま開く」** を押して、もう一度開きます。ターミナルで `xattr -dr com.apple.quarantine <展開したフォルダ>` を実行しても同じです（コマンドライン版の `neo2p` もこれで通ります）。
+
+1. `neo2p-view.exe`（または `neo2p-view.app`）を起動し、起動画面（`Open`、`Open folder...`、履歴一覧、またはドラッグ＆ドロップ）から記録を開きます。
+2. スライダーや `Play` で時間軸を確認し、`Proj`（平均・標準偏差・最大投影）や `Display`（コントラスト・LUT）で見え方を調整します。
+3. `Pre-processing` → `Compute` を押して揺れ補正を実行すると、補正済みの動画が表示されます。
+4. `Signal Extraction` を開き、フレームレートと減衰時定数（`tau`）を確認（または **Quick config...** / プリセットを選択）して `Run`（あるいは `Auto-optimize and re-run`）を押します。
+5. 検出された ROI とトレースを確認しながら選別します。結果は記録の隣の `neo2p/plane<k>/` に suite2p 形式で保存されます。
+
+`Signal Extraction` の補助機能:
+
+- **Quick config...**: 最大投影（または平均像）上で対象サイズの円を合わせ、指示薬の目安 `tau`・フレームレート・対象構造（soma / dendrite / axon boutons / 1p。※1p は検出設定の調整のみで専用の 1 光子位置合わせは行いません）を選ぶと、変更点の差分を確認して適用・プリセット保存できます。
+- **プリセット（`Save preset...`）**: Main / Registration / Detection / Extraction / Deconvolution / Classification の設定を `~/.neo2p/presets/<名前>.json` に保存できます（フレームレート・出力先・記録固有ファイルは除外。画素サイズが既知ならサイズ設定を µm で保存）。独自プリセットボタンは右クリックで上書き・削除できます。
+- **実行履歴**: 検出が完了するたび、設定と結果ファイル（`data.bin`、`binned.npy`、`mov.npy` などの大きな動画は除外）が `detection_history/<UTC日時>/` に保存されます。左上のドロップダウンから読み取り専用で比較でき、**Use these settings** で設定を **New run** にコピー、**Restore this result** で現在の状態を `before-restore` として退避したうえで結果を復元できます。
+
+## 対応データ形式
+
+- **TIFF**（非圧縮 16 ビット）: ScanImage、ImageJ ハイパースタック（ビッグエンディアンおよび 4 GB 超の単一 IFD を含む）、通常の複数ページ TIFF。
+- **Nikon ND2**（非圧縮）。
+- **浜松ホトニクス DCIMG**（1 ファイル 1 チャンネルの時系列。カメラカウントは 1/2 スケール）。
+- **`.dat` + `Config_*.txt`**（生データ、分割ファイル、複数パス・チャンネル、タイムマルチプレクス対応）。
+- **複数平面を交互に撮像した時系列**: N 個の焦点面を順に巡る記録を GUI の `Planes by frame` または CLI の `--planes-by-frame N` で N 平面に分割して読み込み。
+
+## GUI: `neo2p-view`
+
+Windows（`neo2p-view.exe`）および macOS 14 以降（`neo2p-view.app`）で利用できます。ターミナルから `neo2p-view [PATH]`（`.dat`、`Config_*.txt`、`.tif`、`.nd2`、`.dcimg`、またはフォルダ）として起動することも可能です。
+
+- **起動画面とローカルキャッシュ**: サムネイル付きの履歴一覧、フォルダ内記録の一覧表示（`Open folder...`）、連続記録の連結読み込み（`Open joined` または `neo2p-view A B ...`）、NAS 記録のローカル SSD キャッシュへのコピー（`Copy to local cache`、`~/.neo2p/local_cache.json`）。
+- **閲覧と前処理**: 複数平面の並列表示、時間・Z の再生、平均・標準偏差・最大投影、画素サイズ（`µm/px`）編集、表示レンジ・LUT 調整、揺れ補正、日をまたぐ位置合わせ（基準日重ね合わせ表示）、手動 ROI、タイリング結合、Z スタック 3D 表示、TIFF / AVI 書き出し。
+- **`Signal Extraction`**: Suite2p / LCCD / Hybrid / NeoSoma 検出器、選択 ROI からの `tau`・細胞径推定、`Auto-optimize and re-run`、ROI 選別（Cell / Not a cell、独自タグ、手描き・`Magic wand` ROI、`NeoProb`、`Make classifier from this run`）、`Multi-D feature view`（PCA / UMAP / LDA / 2 指標散布図での矩形・多角形一括ラベル付け: `G` 細胞、`B` 非細胞、`X` ごみ）。
+- **`Post-process`**: 全平面トレース表示（ΔF/F、平滑化、Rastermap 並べ替え、記録区切り・イベントマーカー）、相関マップ、PNG / NPY / CSV 書き出し。
+
+計算処理と保存ファイルは CLI 版 `neo2p` と共通です（揺れ補正・日をまたぐ位置合わせ・画素サイズは `_cached/`、抽出結果は `neo2p/`）。ウィンドウ位置や表示設定は `~/.neo2p` に自動保存されます。画面ラベルは英語ですが、ヘッダの **EN / JP** ボタンでツールチップの英語・日本語を切り替えられます。
+
+<details>
+<summary>設定ファイル（~/.neo2p/）とヘッドレス実行オプション</summary>
+
+ユーザー共通の設定は `~/.neo2p/`（Windows では `%USERPROFILE%\.neo2p\`）に保存されます。ファイル・キーはいずれも省略可能です。
+
+- **`~/.neo2p/neo2p-view.json`** — テーマ、ツールチップ言語、`Display` カラーセット（コメント可。**EN / JP** は他のキーを保ったまま `"language"` を更新）:
+
+  ```json
+  {
+    "theme": "slate",
+    "language": "ja",
+    "lut": 0,
+    "luts": [
+      { "name": "Ch0 magenta / Ch1 green", "channels": ["magenta", "green", "red", "cyan"] }
+    ]
+  }
+  ```
+
+  - `theme`: `"slate"`（既定）、`"grey_red"`、`"light"`、`"classic"`、`"night"`。
+  - `language`: ホバーツールチップの言語（`"en"` または `"ja"`）。
+  - `lut`: 起動時に選ぶカラーセットの 0 始まり番号。
+  - `luts`: カスタムカラーセット。`channels` には `"grey"`, `"green"`, `"magenta"`, `"red"`, `"blue"`, `"cyan"`, `"yellow"`, `"#RRGGBB"` またはカラーマップ（`"hot"`, `"viridis"`, `"turbo"`, `"jet"`）を指定可能（単一カラーマップ 4 種は末尾に自動追加）。
+
+- **`~/.neo2p/local_cache.json`** — NAS 上の記録用ローカル SSD キャッシュ（GUI の `Local cache folder...` からも設定可）:
+
+  ```json
+  {
+    "dir": "D:/neo2p_cache",
+    "max_gb": 200
+  }
+  ```
+
+  - `dir`: ローカルフォルダパス（空で無効。Windows では `/` または `\\`）。
+  - `max_gb`: キャッシュ容量上限（GB、`0` で無制限）。超過時は最も古い未使用コピーから自動削除。
+  - 実行時の一時ファイル（検出用ビン動画、フィルタ・Auto-optimize の作業領域）は `dir` 設定時に `<dir>/_temp`、未設定時はシステムの TEMP フォルダを使い、終了時に削除されます（`max_gb` には含めません）。
+
+- **`~/.neo2p/neo2p-view_cell_types.json`** — 共有する独自 ROI タグ一覧（`Signal Extraction` からも編集可）:
+
+  ```json
+  ["Pyramidal", "Interneuron", "Astrocyte"]
+  ```
+
+- **自動管理ファイル（`~/.neo2p/`）**: `neo2p_classifier.json`（`neo2p` / `neo2p-view` が自動読込）、`neo2p-view_state.json`、`neo2p-view_recent.json`、`thumbs/`、日次ログ（`neo2p-view_YYYYMMDD.txt`）。
+- **ヘッドレス実行オプション**: `neo2p-view ... --screenshot OUT.png [秒]` はウィンドウを PNG 保存して終了、`--post-run` と `--curate` は GUI を開かずに後処理出力や ROI 選別を実行します。
+
+</details>
+
+## コマンドライン: `neo2p`
+
+バッチ処理やスクリプト実行ではコマンドライン版を使えます。
+
+```
+neo2p --run PATH OUTDIR [options]
+```
+
+各平面（パス × チャンネル）の結果は `OUTDIR/plane<k>/` に出力されます。
+
+### NeoSoma: 細胞体優先の検出
+
+樹状突起の活動ばかり検出される場合や、核が暗く抜けたリング状の細胞体が多い記録では、Detector に **NeoSoma (low SNR)**（`--detector neosoma`）を選び、`diameter` に細胞体の外径（px）を指定します。平均像から静かな細胞体も含めて抽出し、平均像で見えにくい活動細胞もカルシウム応答から補います。感度は **NeoSoma threshold**（`--soma-threshold`、既定 `3.5`）で調整します。トレース抽出・スパイク推定・分類は他の検出器と共通です。
+
+### 出力ファイル（`OUTDIR/`）
+
+| ファイル | 内容 |
+|---|---|
+| `plane<k>/F.npy`、`Fneu.npy`、`spks.npy` | 蛍光トレース、ニューロピル、スパイク推定（ROI × フレーム） |
+| `plane<k>/iscell.npy`、`stat.npy`、`ops.npy` | suite2p 互換形式（`ops` に neo2p 独自キーを追加）。`stat.json`・`ops.json` は JSON 版 |
+| `plane<k>/meanImg.npy`、`meanImgE.npy`、`maxImg.npy`、`stdImg.npy`、`Vcorr.npy`、`max_proj.npy` | サマリー画像 |
+| `_run_artifacts/<run>/motion.json`、`motion.f32` | 全精度の揺れ補正テーブル（`.f32` は高速読込用）。`run_index.json` および `ops.json` の `run_id` で照合 |
+| `run.txt` | 処理内容・所要時間・警告・エラーのログ |
+
+既存の揺れ補正テーブルを再利用する場合（`--mc file` または GUI の `File`）、記録・走査座標・選択平面に適合し、必要な各 lane に測定済みシフトが 1 点以上含まれる必要があります。適合しない場合はファイルを明示指定（`--motion-file` / `--mc PATH.json`）するか再計測してください。
+
+<details>
+<summary>主なオプションとその他のコマンド</summary>
+
+`--run` の主なオプション（`[ ]` は既定値）:
+
+| オプション | 内容 |
+|---|---|
+| `--mc none\|rigid\|nonrigid\|file` | 揺れ補正 [nonrigid、128 px ブロック]。`file` は既存の揺れ補正テーブルを再利用 |
+| `--mc-interpolation bilinear\|bicubic` | 揺れ補正の最終補間 [保存表の設定、未記録なら bilinear]。`--mc PATH.json` / `.f32` で表を指定可 |
+| `--mc-method neo2p\|suite2p` | シフト推定方式 [neo2p] |
+| `--mc-block-um` | 画素サイズから非剛体ブロックを試料上でほぼ正方形にする |
+| `--tau S`、`--fs HZ` | 指示薬の減衰時間 [1 秒]、フレームレート [フレーム時刻から取得] |
+| `--preset rcamp3`、`--preset jgcamp7f` | 指示薬プリセット（それより前のオプションは初期化） |
+| `--bin N`、`--nbins N` | 検出用ビンのフレーム数 [max(T / nbins, tau × fs)]、最大 [5000] ビン |
+| `--diameter D`、`--spatial-scale N`、`--threshold S` | 検出設定 [12 px、自動推定、1]。NeoSoma では `D` が細胞体外径 |
+| `--detector suite2p\|lccd\|hybrid\|neosoma` | 検出器 [suite2p]。`hybrid` は非重複の LCCD ROI を追加、`neosoma` は細胞体優先 |
+| `--lccd-threshold Z`、`--soma-threshold Z` | LCCD / NeoSoma のしきい値（ロバスト z）[3.5] |
+| `--optimize`、`--optimize-trials N`、`--optimize-bins N` | 実行前に 1 平面で検出設定を自動調整 [オフ、全試行、最大 1000 ビン] |
+| `--denoise` | 検出前に suite2p の PCA denoise を適用 [オフ]（Suite2p および Hybrid の Suite2p 側のみ） |
+| `--high-pass N` | 検出用の時間ハイパス窓（ビン数）[100] |
+| `--margins T,B,L,R` | 検出から除外する縁の幅（px） |
+| `--xbin N` | 揺れ補正後に x 方向を N 列ずつ平均 |
+| `--auto` | 平均像から細胞径を推定し、直径・空間スケール・`spatial_hp_detect`・最小 ROI サイズを設定 |
+| `--min-size UM` | 指定径未満の ROI を非細胞に設定 |
+| `--classifier FILE` | 分類器 [exe 横、次に `~/.neo2p` の `neo2p_classifier.json`、なければ内蔵の suite2p 既定分類器] |
+| `--rois FILE` | 検出を省き指定 ROI で抽出 |
+| `--join PATH2`、`--depth N` | 複数記録を 1 セッションとして処理 |
+| `--data-bin` | suite2p GUI 用の登録済みバイナリ（`data.bin`）も書き出し |
+| `--movie`、`--keep-binned` | 補正済み動画・ビン動画を保持（未指定時は `<cache>/_temp` または TEMP の一時ファイル） |
+| `--no-cells` | サマリー画像の作成までで終了 |
+| `--threads N` | スレッド数 [全コア] |
+
+その他のコマンド: `--export`（TIFF 書き出し）、`--align`（日をまたぐ位置合わせ）、`--roi`（指定 ROI のトレース抽出）、`--detect`（ビン動画からの検出のみ）、`--extract`（指定 ROI と補正済み動画からの抽出、`data.bin` 対応）、`--version`。全オプションは `src/commands.h` を参照してください。
+
+</details>
+
+## 細胞分類器
+
+suite2p の既定分類器を内蔵しており、外部ファイルがなければ自動で適用されます。独自の suite2p 分類器（`classifier_user.npy` など）を使う場合は、Python（`numpy` のみ必要）で一度だけ変換します。
+
+```
+python tools/suite2p_classifier.py <suite2p>/classifiers/classifier.npy neo2p_classifier.json
+```
+
+変換した `neo2p_classifier.json` を `neo2p.exe` の横か `~/.neo2p` に置くか（macOS では `neo2p-view.app` 内ではなく `~/.neo2p`）、`--classifier` で指定します。`neo2p`・`neo2p-view` ともに自動で読み込みます。
+
+`Signal Extraction` 内で自分のラベルから直接学習することもできます。
+
+- **`Make classifier from this run`**: 現在のラベルから `neo2p_classifier.json` を作成。
+- **`NeoProb`**: 分類器ファイルなしで 11 指標から ROI を採点（ラベル学習済みの分類器も利用可）。`Apply NeoProb >= threshold` で判定を更新。
+
+## 走査・フィルタ前処理（任意）
+
+既定では走査形状を変更しません。往復走査のメタデータがない記録では偶数・奇数行のずれを検査し、ずれを検出するとコンソール・`run.txt`・`ops.json` に警告を記録します（GUI では記録ごとに補正の有無を確認・保存できます）。CLI では `--scan-bidirectional auto` で確度の高い場合のみ自動補正（メタデータ優先）、`--preprocess recommended` で推奨前処理を有効化、`--scan-estimate PATH OUTDIR` で推定のみ実行できます。**Advanced preprocess** では走査補正やフィルタを On-demand / RAM プレビュー（メモリ上限設定可）で確かめ、単一記録または連結セッション用の設定ファイルを保存して `--preprocess file SETTINGS.json` で適用できます。検出と ROI 抽出へのフィルタ適用は個別に切り替えられます（既定は検出のみ。CLI は `--denoise-scope detect|extract|both|none`、旧 `signal` = `both`）。
+
+## ソースからビルド
+
+必要環境は CMake 3.20 以降と C++17 コンパイラです（Windows: `winget install BrechtSanders.WinLibs.POSIX.UCRT` の MinGW-w64 `g++` または Visual Studio Build Tools 同梱の Intel oneAPI `icx`、macOS: Xcode Command Line Tools と `brew install cmake`）。初回ビルド時は GitHub と GitLab から `nlohmann/json`、Dear ImGui、ImPlot、`umappp` とそれが使うライブラリ（Eigen など）を取得するためネット接続が必要です。Linux は未対応です。
+
+リポジトリを clone したディレクトリで以下を実行します。
+
+- **Windows**: `build.bat`（`icx` → `g++` の順で自動検出し、`build\neo2p.exe` と `build\neo2p-view.exe` を生成）。オプション: `test`、`nomkl`（Intel MKL なしの再配布用）、`nogui`、`gcc`（`g++` 強制、`build-gcc` に出力）、`public`。
+- **macOS**: `./build.sh`（macOS 14 以降向けに Accelerate vDSP を使った `build/neo2p` と `build/neo2p-view.app` を生成）。オプション: `test`、`nogui`、`universal`（`arm64` + `x86_64`）、`public`。
+
+公開配布用ビルドでは `NEO2P_PUBLIC_BUILD=ON`（Windows は `build.bat public nomkl test`、macOS は `./build.sh public test`）を使用し、研究室内限定の DeepCAD-RT 連携を無効化します（その他の前処理方式は利用可能）。
+
+<details>
+<summary>まっさらな Windows PC でのビルド手順</summary>
+
+64 ビット Windows 10（1809 以降）または Windows 11 向けです。すべて `winget` で管理者権限なしに導入できます（`winget` がない場合は Microsoft Store から「アプリ インストーラー」を導入してください）。
+
+1. ターミナル（または PowerShell）で MinGW-w64 `g++`・CMake・Ninja（約 1 GB）を導入します。
+
+   ```
+   winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
+   ```
+
+   git を使う場合は追加で導入します: `winget install --id Git.Git -e`
+
+2. ターミナルを開き直し、`g++ --version` が動作することを確認します。
+3. ソースを取得（または GitHub の **Code > Download ZIP** で展開）してフォルダに入ります。
+
+   ```
+   git clone https://github.com/rysk-t/neo2p.git
+   cd neo2p
+   ```
+
+4. ビルドと単体テストを実行します（初回はネット接続が必要）。
+
+   ```
+   .\build.bat test
+   ```
+
+   静的リンクされた `build\neo2p.exe` と `build\neo2p-view.exe` が作成され、そのまま別 PC へコピーして動かせます。
+
+Windows 11 のスマート アプリ コントロールで付属の CMake がブロックされる場合は、Kitware の署名済み CMake（`winget install --id Kitware.CMake -e`、管理者権限必要）を導入してターミナルを開き直してください。
+
+</details>
+
+<details>
+<summary>手動の CMake オプション・単体テスト・検証スクリプト</summary>
+
+手動ビルド:
+
+- `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` のあと `cmake --build build`（`icx` は `-G Ninja -DCMAKE_CXX_COMPILER=icx` を追加）。
+- `-DNEO2P_USE_INTEL_LIBS=OFF`: Intel MKL を使わず自前の FFT・線形代数でビルド（速さはほぼ同じ。[docs/benchmark.md](docs/benchmark.md) の 2 つの記録で揺れの計測は MKL ありの 20.6 秒に対して 23.3 秒、9.1 秒に対して 6.4 秒。`g++` ビルドは常に MKL なし）。
+- `-DNEO2P_REQUIRE_AVX2=OFF`（`build.bat noavx2` / `./build.sh noavx2`）: AVX2 / FMA 非対応の古い x86-64 CPU 向け（低速）。
+- `-DNEO2P_MAC_VDSP=OFF`（macOS）: Accelerate vDSP ではなく自前 FFT を使用（Apple M2 で揺れ補正は約 4 倍低速）。
+- `-DNEO2P_BUILD_GUI=OFF`: CLI とライブラリのみビルド（Windows / macOS 以外では既定）。
+
+単体テスト（記録データ不要）: ビルドフォルダの `neo2p_*_test`。`build.bat test` / `./build.sh test` ですべて実行します（各出力は `test_<名前>.log`）。
+
+Python 検証スクリプト:
+
+- suite2p との揺れ補正比較: `python tools/compare_mc_suite2p.py --synthetic WORK --neo2p PATH/neo2p` または `... MOVIE.tif WORK --fs 30`（suite2p 環境が必要。`--skip-neo2p` / `--skip-suite2p` で片方だけ実行。suite2p 1.1.0 での結果は [docs/benchmark.md](docs/benchmark.md)）。
+- suite2p GUI での読み込み確認: `python tools/check_suite2p_gui.py OUTDIR/plane0/stat.npy`（suite2p 0.14.2 で確認済み。動画再生の確認には `--data-bin` を併用）。
+
+</details>
+
+## suite2p との関係と引用
+
+neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを移植しているのは細胞検出とその後の抽出・分類のみです。
+
+- **suite2p 1.1 からの移植（C++、GPL-3.0）**: スパース細胞検出（`sparsery`）、ニューロピル・トレース抽出、OASIS スパイク推定、細胞分類器。同一の補正済み入力からは suite2p 1.1 と一致する結果（同一 ROI、`F` 誤差 `4e-7` 以内、同一の細胞判定）を返し、neo2p 独自の揺れ補正を含む全体実行でも suite2p 細胞の 94% が IoU > 0.5 で対応します。
+- **neo2p 独自の実装**: 生ファイル読込、区分剛体揺れ補正（NoRMCorre・suite2p と同系統）、自前 FFT・線形代数、GUI、および各原著に着想を得た選択機能 — **LCCD**（`LCCD` / `Hybrid` 検出）、**PatchWarp**（全体アフィン＋ブロック補正による日をまたぐ位置合わせ）、**Rastermap**（主成分 k-means によるトレース並べ替え）、**Cell Magic Wand**（放射状勾配と動的計画法による輪郭 ROI 追加）。
+- **使用ライブラリ**: Dear ImGui、ImPlot、`umappp`、`nlohmann/json`。カラーマップは matplotlib、Turbo、ColorBrewer。Intel MKL は任意。
+
+研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
+
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.0). https://github.com/rysk-t/neo2p (2026).
+
+使用した手法の原論文の引用も推奨します。
+
+- **suite2p**: Pachitariu M, Stringer C, Dipoppa M, Schröder S, Rossi LF, Dalgleish H, Carandini M, Harris KD. Suite2p: beyond 10,000 neurons with standard two-photon microscopy. bioRxiv 061507 (2017). https://doi.org/10.1101/061507
+- **OASIS**: Friedrich J, Zhou P, Paninski L. Fast online deconvolution of calcium imaging data. PLoS Comput Biol 13(3): e1005423 (2017). https://doi.org/10.1371/journal.pcbi.1005423
+- **LCCD**（`LCCD` / `Hybrid` 検出器）: Ito T, Ota K, Ueno K, Oisi Y, Matsubara C, Kobayashi K, Ohkura M, Nakai J, Murayama M, Aonishi T. Low computational-cost cell detection method for calcium imaging data. Neurosci Res 179: 39-50 (2022). https://doi.org/10.1016/j.neures.2022.02.008
+- **PatchWarp**（日をまたぐ位置合わせ）: Hattori R, Komiyama T. PatchWarp: Corrections of non-uniform image distortions in two-photon calcium imaging data by patchwork affine transformations. Cell Rep Methods 2(5): 100205 (2022). https://doi.org/10.1016/j.crmeth.2022.100205
+- **Rastermap**（Rastermap 並べ替え）: Stringer C, Zhong L, Syeda A, Du F, Kesa M, Pachitariu M. Rastermap: a discovery method for neural population recordings. Nat Neurosci 28(1): 201-212 (2025). https://doi.org/10.1038/s41593-024-01783-4
+- **Cell Magic Wand**（Magic wand ROI 追加）: Walker T. Cell Magic Wand, ImageJ plugin, v1.0 (2014). https://github.com/fitzlab/CellMagicWand
+- **UMAP**（`Multi-D feature view`）: McInnes L, Healy J, Melville J. UMAP: Uniform Manifold Approximation and Projection for Dimension Reduction. arXiv:1802.03426 (2018). https://doi.org/10.48550/arXiv.1802.03426
+- **NoRMCorre**（関連）: Pnevmatikakis EA, Giovannucci A. NoRMCorre: An online algorithm for piecewise rigid motion correction of calcium imaging data. J Neurosci Methods 291: 83-94 (2017). https://doi.org/10.1016/j.jneumeth.2017.07.031
+
+## ライセンス
+
+GPL-3.0（[LICENSE](LICENSE)）です。細胞検出・抽出・分類を GPL-3.0 の suite2p から移植しているためです。第三者コンポーネントとそのライセンスは [NOTICE.md](NOTICE.md) に記載しています。

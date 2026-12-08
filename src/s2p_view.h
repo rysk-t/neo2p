@@ -1,0 +1,170 @@
+// neo2p: offline processing of two-photon calcium imaging recordings.
+// Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE; third parties: NOTICE.md).
+
+// What the signal extraction window (s2p_gui.cpp) takes from the view (s2p_view.cpp): the recording opened as the
+// view opens it, its motion correction (the view's _cached\<name>_motion.json, or measured as the view measures it:
+// time-multiplex lanes apart), and every path's every AD channel as a plane (s2p::Source).
+#pragma once
+#include "interpolation.h"
+#include <optional>
+
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "s2p_post.h"
+#include "s2p_run.h"
+
+namespace s2pview {
+
+struct Motion {
+    enum Mode { kAuto, kMeasure, kFile, kNone };  // auto: the file if there, else measured
+    int mode = kAuto;
+    bool nonrigid = true;
+    int block = 128;
+    std::vector<int> paths;  // measured: these paths (the planes run); empty: all. The other paths of the file kept
+    // file: this file, read as it is or not at all (a result's motion_file, so a ROI added reads its frames as the result
+    // was made); empty: the recording's (the session's) usual one.
+    std::filesystem::path file;
+    bool blockUm = false;  // blocks about square on the sample
+    std::optional<neo2p::core::motion::Interpolation> interpolation;
+    // File selected and validated by the shared resolver. Use the exact
+    // loaded values, rather than opening a mutable recording cache twice.
+    std::shared_ptr<const neo2p::core::vproc::MotionTable> resolvedTable;
+};
+
+// Final resampling recorded by the run that produced these ROI results.
+bool resultInterpolation(const nlohmann::json& ops, neo2p::core::motion::Interpolation& mode, std::string& err);
+
+// What opening found, before anything is run.
+struct Info {
+    // Planes by frame (chosen in the extraction window too): whether it can be chosen (a TIFF / ND2 time
+    // series of one plane) and how many planes the frames are split into now (1 = not split).
+    bool splittable = false;
+    int planesByFrame = 1;
+    std::string name, label;           // the recording's name and its label as the view lists it
+    std::filesystem::path folder;      // where it is (the default output: <folder>\<outName>)
+    // The default output's folder name: neo2p (suite2pf before 2026-11-30); for an ND2 (many in one folder) neo2p_<name>, and a split by Planes by
+    // frame adds _planes_by_frame_<n> (one split's planes are not another's).
+    std::string outName = "neo2p";
+    int W = 0, H = 0, T = 0, Z = 0;
+    double fs = 0;
+    std::string fsFrom;
+    std::vector<s2p::PlaneSpec> planes;  // every path x AD channel (crops not known yet)
+    bool motionFile = false;           // _cached\<name>_motion.json there for this recording (a session: its own file)
+    double umPerPxX = 1, umPerPxY = 1;
+    bool scaleKnown = false;  // the recording gives its pixel size (else 1 x 1)
+    std::vector<int> framesPerFile;    // a session's: each recording's frames (one recording: empty)
+};
+bool inspect(const std::filesystem::path& path, Info& info, std::string& err);
+
+// A session ("choose recordings of one folder, join them, and extract them as one session", as suite2p reads a
+// folder): recordings joined in time into one movie, motion-corrected against one reference, one set of ROIs; ops.json
+// has filelist and frames_per_file as suite2p's. The recordings must have the same size, paths, channels and
+// time-multiplex lanes, and frame rates within 1 %.
+struct Found {
+    std::filesystem::path path;  // the file that names it (its Config, first TIFF or ND2)
+    std::string name;
+    int level = 1;  // folders down from where the search began: 1 directly there (a recording folder, or a file in it)
+};
+// The recordings under folder down to maxLevel, in path order.
+std::vector<Found> findRecordings(const std::filesystem::path& folder, int maxLevel);
+// True if path is one recording (a file, or a folder of one recording), false if a folder of recordings.
+bool isRecording(const std::filesystem::path& path);
+// The recording path opens to: the file that names it, and the folder its fellow recordings are in.
+bool memberPath(const std::filesystem::path& path, std::filesystem::path& member, std::filesystem::path& container, std::string& err);
+// A session's Info (one path: inspect): the first recording's, T all of theirs, the output beside them in the
+// container folder (neo2p_<first>+<n - 1>_<digest>: every recording in its digest), or the result already
+// made of exactly these recordings there (whatever its name).
+bool inspectSession(const std::vector<std::filesystem::path>& paths, Info& info, std::string& err);
+// The recordings an extraction result was made of (plane<k>\ops.json's filelist; one recording: empty).
+std::vector<std::filesystem::path> sessionFiles(const std::filesystem::path& results);
+// dir's session results (its neo2p_..._<digest> (or suite2pf_...) folders, by their filelist), the newest first: those that
+// joined member (a recording's memberPath), or the one made of exactly members in this order (none: empty).
+std::vector<std::filesystem::path> sessionResultsWith(const std::filesystem::path& dir, const std::filesystem::path& member);
+// The recordings kept open for sessions (memberOf) other than these are let go (their files, and what they hold of them
+// in memory); the window calls it when the recordings ticked change.
+void keepOnlyMembers(const std::vector<std::filesystem::path>& paths);
+// (frames: each recording's frames as the session has them; given, a result with other counts is not it)
+std::filesystem::path sessionResultOf(const std::filesystem::path& dir, const std::vector<std::filesystem::path>& members,
+                                      const std::vector<int>& frames = {});
+// A session result's time axis (frame / fs, its first frame 0; "post-process the joined recordings too"): each
+// recording's file, frames and start [s] (events: none in neo2p, which
+// does not read the acquisition's events.log; kept for the files' layout). False: not a session.
+struct SessionAxis {
+    std::vector<std::string> files;
+    std::vector<int> frames;
+    std::vector<double> startS;
+    std::vector<std::pair<double, double>> events;
+};
+bool sessionAxis(const std::filesystem::path& results, double fs, SessionAxis& out);
+
+// The recording opened and its motion correction ready (loaded or measured, the measurement kept in _cached as the
+// view keeps it): src serves the corrected frames (and keeps the recording open while it lives); xbin 2: each pair of columns
+// averaged after the correction (square pixels when x is sampled twice as finely, as the RCaMP3 settings did).
+// Planes by frame chosen for each of these recordings (n planes, 1 = none): written to each one's _cached as the view's
+// window writes it, so that every later open (the view, the extraction, its results) splits them the same.
+bool setPlanesByFrame(const std::vector<std::filesystem::path>& paths, int n, std::string& err);
+bool prepare(const std::filesystem::path& path, const Motion& m, s2p::Source& src, std::string& report, std::string& err,
+             const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr);
+// The same for a session (one path: prepare). The correction is measured over every recording's frames against one
+// reference and kept as _cached\<first>-<last>_<n>_<digest>_session_motion.json beside the first (their own files untouched).
+bool prepareSession(const std::vector<std::filesystem::path>& paths, const Motion& m, s2p::Source& src, std::string& report, std::string& err,
+                    const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr);
+// Read-only replay of a result's corrected, unfiltered movie. Uses its own
+// data.bin when available and unfiltered, otherwise the shared Run chain.
+bool prepareCorrelationSource(const std::vector<std::filesystem::path>& paths,const std::filesystem::path& results,
+    const nlohmann::json& ops,int seedPlane,s2p::Source& src,std::string& report,std::string& err,
+    const std::atomic<bool>& cancel,s2p::Progress* progress=nullptr,bool preferBinary=true);
+// The result's recording replayed with its Run's scan -> motion -> xbin -> alignment (no filters; never data.bin), for a
+// ROI added to a scan-corrected or aligned result (Magic wand / Ellipse could not add there).
+// src.replayedRun is the result's run_id.
+bool prepareResultSource(const std::vector<std::filesystem::path>& paths,const std::filesystem::path& results,
+    const nlohmann::json& ops,int seedPlane,s2p::Source& src,std::string& report,std::string& err,
+    const std::atomic<bool>& cancel,s2p::Progress* progress=nullptr);
+
+// The window (neo2p-view --extract PATH); also opened from the view's 「Signal extraction」.
+int runWindow(void* inst, const std::filesystem::path& path, const std::vector<std::filesystem::path>& more = {});  // more: joined
+// Without a window (s2p_headless.cpp; for a program operated from its own screen only, the processing alone).
+// The extraction results of path: the results folder itself (a plane<k>\ops.json in it), or a recording's Info.outName
+// (else the same in suite2pf..., the name before 2026-11-30; else suite2p when that is neo2p), else the newest session result it was joined into (in the folder of
+// its fellow recordings); folder the recording's folder, name the recording's name (for <name>_frames.csv and events.log).
+bool resolveResults(const std::filesystem::path& path, std::filesystem::path& results, std::filesystem::path& folder, std::string& name,
+                    std::string& err);
+struct LoadedPlane {
+    std::filesystem::path dir;
+    int number = 0;  // its plane<k>
+    s2p::PlaneData d;
+};
+bool loadResults(const std::filesystem::path& results, std::vector<LoadedPlane>& planes, std::string& err);
+// Reserve a new automatic Post-process export directory. A timestamp that
+// already exists (directory or file) is followed by _1, _2, ... .
+bool createPostExportDirectory(const std::filesystem::path& results, const std::string& stamp,
+                               std::filesystem::path& dir, std::string& err);
+// traces.npy (rows x T float32) + rows.csv (row, plane, plane_name, roi, cell, n, cluster, dff_floor, type) when npy, traces.csv (time [s]
+// and a column per row) when csv.
+bool writePostTable(const std::filesystem::path& dir, const s2p::post::Table& t, const std::vector<LoadedPlane>& planes, double fs,
+                    bool npy, bool csv, std::string& err);
+// settings.json: the spec (s2p::post::toJson), fs, frames, rows, the planes, the groups and the events on the axis; a
+// session's recordings (file, frames, start_s) when session is given.
+nlohmann::json postSettings(const s2p::post::Options& o, const s2p::post::Selection& s, const s2p::post::Table& t,
+                            const std::vector<LoadedPlane>& planes, const std::vector<std::pair<double, double>>& events,
+                            const std::filesystem::path& results, const SessionAxis* session = nullptr);
+// neo2p-view --post-run PATH SPEC.json OUT: the table as the post-process window makes it, from the spec (s2p::post::fromJson;
+// "csv": true for traces.csv too), into OUT (traces.npy, rows.csv, settings.json; error.txt and exit 1 on failure).
+int postHeadless(const std::filesystem::path& path, const std::filesystem::path& spec, const std::filesystem::path& out);
+// neo2p-view --curate PATH SPEC.json [REPORT.json]: the curation's changes, in order: {"ops": [{"op": "label", "plane": K,
+// "rois": [...], "cell": true|false}, {"op": "remove", "plane": K, "rois": [...]}, {"op": "stats", "plane": K}]}
+// (label: iscell.npy; remove: out of every file, the run's files kept in plane<k>\detected\ the first time, later ROI
+// numbers move down; stats: roughness / solidity again, every file written). A JSON report to stdout and REPORT.
+int curateHeadless(const std::filesystem::path& path, const std::filesystem::path& spec, const std::filesystem::path& report);
+
+// The post-process window (neo2p-view --post PATH, s2p_post_gui.cpp): the extraction's traces of every
+// plane stacked, with a baseline, smoothing and scale, exported on request. Also from the view's 「Post-process」.
+// args: --lines, --csv, --corr / --rastermap / --kmeans, --mix, --gray, --gray_r, --export (written once the traces are shown).
+int runPostWindow(void* inst, const std::filesystem::path& path, const std::vector<std::wstring>& args = {});
+int runPreprocessWindow(void* inst, const std::filesystem::path& path, const std::vector<std::wstring>& args = {});
+
+}  // namespace s2pview

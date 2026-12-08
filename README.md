@@ -1,0 +1,286 @@
+<h1 align="center"><img src="res/neo2p-banner.png" alt="neo2p" width="400"></h1>
+
+[日本語](README.ja.md)
+
+neo2p is an offline C++ processing tool for two-photon calcium imaging: motion correction, summary images, cell detection, fluorescence trace extraction, spike deconvolution, and cell classification. It ships as a GUI (`neo2p-view`) and a CLI (`neo2p`) and writes results in suite2p format.
+
+Developed in our lab for two-photon microscopy analysis; **not** affiliated with the suite2p authors. Provided as is, without warranty (GPL-3.0, [LICENSE](LICENSE)). Use it at your own risk.
+
+## Features
+
+- **Standalone executables, no installation.** `neo2p-view` (GUI) and `neo2p` (CLI) run directly after unzipping on Windows and macOS 14+. No Python, runtime, administrator rights, or CUDA GPU required.
+- **No intermediate files.** Raw recordings are read directly without conversion, and motion-corrected movies are written only if requested. Detection uses a temporary binned movie that is deleted automatically when done, leaving only results and a small motion-shift table on disk.
+- **Fast.** On the CPU alone, neo2p corrects the motion of a 512 × 512 × 18,000-frame public recording (9.6 GB) in 12.0 s, where suite2p 1.1.0 takes 82.4 s on an RTX 3090 GPU and 255.4 s on the CPU; for a 2048 × 2048 × 5,000-frame recording (42 GB), 51.7 s against 366.9 s and 1,305.6 s (Windows, Intel Core i9-10980XE, 18 cores; see [docs/benchmark.md](docs/benchmark.md)). Includes Suite2p, LCCD, Hybrid, and NeoSoma detectors, plus `Auto-optimize`.
+- **ROI curation.** Label cells, assign custom tags, rank ROIs with `NeoProb` (no classifier file needed), or train a classifier from your labels.
+- **Advanced curation GUI.** In the `Multi-D feature view`, plot ROIs via PCA, UMAP, LDA, or any two features, inspect traces side by side, and batch-label box or polygon selections. Alongside suite2p metrics, `MeanImg` and 21 extra structural/temporal features (`Show advanced features`; e.g., `CoreShell`, `AngularSupport`, `TauMatchZ`) support sorting and histogram-range selection. Select ROIs on the image one by one, by rectangle, or by polygon (`Single` / `Rect` / `Polygon`), outline new cells with `Magic wand`, and inspect or restore runs from history.
+- **Joined recordings and NAS cache.** Open consecutive recordings as one session (`Open joined`), or cache network-share recordings once onto a local SSD.
+- **Export.** Save corrected or filtered movies and projections to ImageJ TIFF (with µm scale) or AVI, and export `Post-process` traces, correlation maps, and figures to PNG, NPY, or CSV.
+- **suite2p-compatible outputs.** `F.npy`, `Fneu.npy`, `spks.npy`, `iscell.npy`, `stat.npy`, and `ops.npy` match suite2p names, shapes, and keys, and load directly in the suite2p GUI or existing scripts.
+
+## Download
+
+Download the archive for your OS from [Releases](https://github.com/rysk-t/neo2p/releases) and unzip it.
+
+- **Windows (64-bit)**: `neo2p-<version>-windows-x64.zip`. If SmartScreen warns "Windows protected your PC", click **More info → Run anyway**.
+- **macOS (14+, Apple silicon & Intel)**: `neo2p-<version>-macos.zip`. On first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine <unzipped folder>` in Terminal.
+
+On x86-64, an **AVX2- and FMA-capable CPU** is required (Intel Haswell / 2013+ or AMD Excavator / Ryzen+; some low-end Pentium, Celeron, and Atom CPUs lack these instructions). Apple silicon has no extra CPU requirement.
+
+The binaries are not signed with a publisher certificate (Windows) and are only ad-hoc signed, not notarized, on macOS, so the OS prompts once on first run. To compile yourself, see [Build from source](#build-from-source).
+
+## Quick start
+
+The first time only, get past the OS security check (the binaries carry no publisher signature or notarization):
+
+- **Windows**: before unzipping, right-click the zip → **Properties** → tick **Unblock** → **OK**, then unzip; no prompt appears. If you unzipped first and see "Windows protected your PC", click **More info → Run anyway**.
+- **macOS**: open `neo2p-view.app`; it is refused once, so click **Done**, then go to **System Settings → Privacy & Security**, click **Open Anyway** near the bottom, and open it again. Or run `xattr -dr com.apple.quarantine <unzipped folder>` in Terminal, which also clears the command-line `neo2p`.
+
+1. Launch `neo2p-view.exe` (or `neo2p-view.app`) and open a recording from the start screen (`Open`, `Open folder...`, recent list, or drag and drop).
+2. Inspect the data: scrub or `Play` through time, switch `Proj` (mean / SD / max), and adjust `Display` contrast and colours.
+3. Click `Pre-processing` → `Compute` to run motion correction and view the corrected movie.
+4. Open `Signal Extraction`, verify frame rate and decay time (`tau`) — or use **Quick config...** / a preset — and click `Run` (or `Auto-optimize and re-run`).
+5. Curate the detected ROIs alongside their traces. Results are saved in suite2p format under `neo2p/plane<k>/` beside the recording.
+
+Workflow helpers in `Signal Extraction`:
+
+- **Quick config...**: Place the target-diameter circle on the maximum/mean projection, choose an indicator timescale, frame rate, and target structure (soma, dendrite, axon boutons, or 1p — detection tuning only, not a 1p registration pipeline), review the exact parameter diff, and apply or save as a preset.
+- **Presets (`Save preset...`)**: Store Main / Registration / Detection / Extraction / Deconvolution / Classification settings in `~/.neo2p/presets/<name>.json` (omitting frame rate, output path, and recording-specific files; geometry is saved in µm when pixel size is known). Right-click a custom preset button to overwrite or delete it.
+- **Run history**: Every completed run saves its settings and lightweight results (excluding large movies such as `data.bin`, `binned.npy`, `mov.npy`) to `detection_history/<UTC>/`. Pick an entry from the top-left drop-down to inspect read-only, copy settings to **New run** (**Use these settings**), or restore it (**Restore this result**, automatically backing up the current state as `before-restore`).
+
+## Supported data formats
+
+- **TIFF** (uncompressed 16-bit): ScanImage, ImageJ hyperstacks (including big-endian and >4 GB single-IFD files), and multi-page TIFFs.
+- **Nikon ND2** (uncompressed).
+- **Hamamatsu DCIMG** (single-channel time series; camera counts halved).
+- **Raw `.dat` + `Config_*.txt`** (split files, multi-path, multi-channel, and time-multiplexed channels).
+- **Interleaved multi-plane time series**: split recordings cycling through N focal planes via `Planes by frame` (GUI) or `--planes-by-frame N` (CLI).
+
+## GUI: `neo2p-view`
+
+Available on Windows (`neo2p-view.exe`) and macOS 14+ (`neo2p-view.app`). Also launchable from a terminal as `neo2p-view [PATH]` (`.dat`, `Config_*.txt`, `.tif`, `.nd2`, `.dcimg`, or folder).
+
+- **Start screen & local cache**: Browse recent recordings with thumbnails, list a folder (`Open folder...`), join consecutive sessions (`Open joined`, or `neo2p-view A B ...`), or copy network recordings to a local SSD cache (`Copy to local cache`, `~/.neo2p/local_cache.json`).
+- **Viewing & preprocessing**: Multi-plane side-by-side display, time/Z playback, mean/SD/max projections, editable pixel scale (`µm/px`), display ranges/LUTs, motion correction, cross-day alignment with reference overlay, manual ROIs, tile stitching, 3D Z-stack view, and TIFF/AVI export.
+- **`Signal Extraction`**: Suite2p / LCCD / Hybrid / NeoSoma detectors, `tau` and cell-size estimation from selected ROIs, `Auto-optimize and re-run`, curation (Cell / Not a cell, custom tags, hand-drawn & `Magic wand` ROIs, `NeoProb`, `Make classifier from this run`), and `Multi-D feature view` (PCA, UMAP, LDA, or 2D scatter with box/polygon batch labelling: `G` cell, `B` not a cell, `X` junk).
+- **`Post-process`**: Multi-plane traces (ΔF/F, smoothing, Rastermap ordering, recording/event markers), correlation maps, and PNG / NPY / CSV export.
+
+The GUI runs the same pipeline as `neo2p` and shares `_cached/` (motion, alignment, pixel scale) and `neo2p/` (extraction outputs) beside the recording. Window state is saved automatically in `~/.neo2p`. UI labels are in English; click **EN / JP** in the header to toggle English/Japanese hover tooltips.
+
+<details>
+<summary>Configuration files (~/.neo2p/) and headless GUI options</summary>
+
+User-wide settings live in `~/.neo2p/` (`%USERPROFILE%\.neo2p\` on Windows). All files and keys are optional.
+
+- **`~/.neo2p/neo2p-view.json`** — GUI theme, tooltip language, and Display colour sets (comments allowed; **EN / JP** updates `"language"` while preserving other keys):
+
+  ```json
+  {
+    "theme": "slate",
+    "language": "en",
+    "lut": 0,
+    "luts": [
+      { "name": "Ch0 magenta / Ch1 green", "channels": ["magenta", "green", "red", "cyan"] }
+    ]
+  }
+  ```
+
+  - `theme`: `"slate"` (default), `"grey_red"`, `"light"`, `"classic"`, or `"night"`.
+  - `language`: `"en"` (default) or `"ja"` for hover tooltips.
+  - `lut`: 0-based index of the startup colour set.
+  - `luts`: custom colour sets; each entry in `channels` accepts `"grey"`, `"green"`, `"magenta"`, `"red"`, `"blue"`, `"cyan"`, `"yellow"`, `"#RRGGBB"`, or a colormap (`"hot"`, `"viridis"`, `"turbo"`, `"jet"`). The four single-colormap presets are appended automatically.
+
+- **`~/.neo2p/local_cache.json`** — local SSD cache for NAS recordings (also configurable via `Local cache folder...` in the GUI):
+
+  ```json
+  {
+    "dir": "D:/neo2p_cache",
+    "max_gb": 200
+  }
+  ```
+
+  - `dir`: local folder path (empty disables caching; on Windows use `/` or `\\`).
+  - `max_gb`: total cache limit in GB (`0` = unlimited); oldest unused copies are evicted automatically.
+  - Temporary run files (binned detection movie, filter/Auto-optimize scratch) use `<dir>/_temp` when `dir` is set, otherwise the system TEMP folder, and are deleted after each run without counting toward `max_gb`.
+
+- **`~/.neo2p/neo2p-view_cell_types.json`** — shared custom ROI tags (also editable in `Signal Extraction`):
+
+  ```json
+  ["Pyramidal", "Interneuron", "Astrocyte"]
+  ```
+
+- **Automatic files in `~/.neo2p/`**: `neo2p_classifier.json` (auto-loaded by `neo2p` and `neo2p-view`), `neo2p-view_state.json`, `neo2p-view_recent.json`, `thumbs/`, and daily logs (`neo2p-view_YYYYMMDD.txt`).
+- **Headless GUI modes**: `neo2p-view ... --screenshot OUT.png [SECONDS]` captures the window and exits; `--post-run` and `--curate` run post-process exports and curation without opening a window.
+
+</details>
+
+## Command line: `neo2p`
+
+Run the full pipeline for batch processing or scripting:
+
+```
+neo2p --run PATH OUTDIR [options]
+```
+
+Each plane (path × channel) is written to `OUTDIR/plane<k>/`.
+
+### NeoSoma: soma-first detection
+
+When active dendrites dominate detection or somata appear as rings around dark nuclei, select **NeoSoma (low SNR)** (`--detector neosoma`) and set `diameter` to the outer soma diameter in px. NeoSoma detects somata in the mean image (including quiet cells) and recovers dim active cells from calcium transients. Tune sensitivity with **NeoSoma threshold** (`--soma-threshold`, default `3.5`). Trace extraction, deconvolution, and classification remain identical to other detectors.
+
+### Output files (`OUTDIR/`)
+
+| File | Description |
+|---|---|
+| `plane<k>/F.npy`, `Fneu.npy`, `spks.npy` | Fluorescence traces, neuropil traces, and deconvolved spikes (ROIs × frames) |
+| `plane<k>/iscell.npy`, `stat.npy`, `ops.npy` | suite2p-compatible files (`ops` adds neo2p keys); `stat.json` and `ops.json` are JSON copies |
+| `plane<k>/meanImg.npy`, `meanImgE.npy`, `maxImg.npy`, `stdImg.npy`, `Vcorr.npy`, `max_proj.npy` | Summary images |
+| `_run_artifacts/<run>/motion.json`, `motion.f32` | Frozen full-precision motion table (`.f32` for faster loading), indexed by `run_index.json` and referenced via `run_id` in `ops.json` |
+| `run.txt` | Processing log, timings, warnings, and errors |
+
+When reusing a motion table (`--mc file` or GUI `File`), the table must match the recording, scan coordinates, and selected planes (each required lane needs at least one measured shift); otherwise pass an explicit motion file (`--motion-file` / `--mc PATH.json`) or remeasure.
+
+<details>
+<summary>Main options and other commands</summary>
+
+Main `--run` options (defaults in brackets):
+
+| Option | Description |
+|---|---|
+| `--mc none\|rigid\|nonrigid\|file` | Motion correction [nonrigid, 128 px blocks]; `file` reuses an existing motion table |
+| `--mc-interpolation bilinear\|bicubic` | Final resampling [saved table setting, or bilinear]; pass `--mc PATH.json` or `--mc PATH.f32` to select a table |
+| `--mc-method neo2p\|suite2p` | Shift estimation algorithm [neo2p] |
+| `--mc-block-um` | Make nonrigid blocks roughly square in µm using pixel size |
+| `--tau S`, `--fs HZ` | Indicator decay time [1 s]; frame rate [from frame timestamps] |
+| `--preset rcamp3`, `--preset jgcamp7f` | Indicator presets (resets earlier options) |
+| `--bin N`, `--nbins N` | Detection bin length [max(T / nbins, tau × fs)], up to [5000] bins |
+| `--diameter D`, `--spatial-scale N`, `--threshold S` | Detection settings [12 px, estimated, 1]; for NeoSoma, `D` is outer soma diameter |
+| `--detector suite2p\|lccd\|hybrid\|neosoma` | Detector [suite2p]; `hybrid` adds non-overlapping LCCD ROIs; `neosoma` prioritizes somata |
+| `--lccd-threshold Z`, `--soma-threshold Z` | Robust-z threshold for LCCD / NeoSoma [3.5] |
+| `--optimize`, `--optimize-trials N`, `--optimize-bins N` | Tune detection on one plane before running [off; all trials; up to 1000 bins] |
+| `--denoise` | suite2p PCA denoising before detection [off] (Suite2p and Hybrid Suite2p pass only) |
+| `--high-pass N` | Temporal high-pass window for detection, in bins [100] |
+| `--margins T,B,L,R` | Excluded border margins, in px |
+| `--xbin N` | Average every N columns along x after motion correction |
+| `--auto` | Estimate cell size from the mean image and set diameter, spatial scale, `spatial_hp_detect`, and minimum ROI size |
+| `--min-size UM` | Mark ROIs smaller than this diameter as non-cells |
+| `--classifier FILE` | Classifier [`neo2p_classifier.json` beside exe, else `~/.neo2p`, else built-in suite2p default] |
+| `--rois FILE` | Extract traces for given ROIs instead of running detection |
+| `--join PATH2`, `--depth N` | Process multiple recordings as one session |
+| `--data-bin` | Also write a suite2p `data.bin` registered binary |
+| `--movie`, `--keep-binned` | Retain the corrected or binned movie (otherwise temporary in `<cache>/_temp` or system TEMP) |
+| `--no-cells` | Stop after summary images |
+| `--threads N` | Worker threads [all] |
+
+Other commands: `--export` (TIFF export), `--align` (cross-day alignment), `--roi` (traces for given ROIs), `--detect` (detection from a binned movie), `--extract` (extraction from given ROIs and a registered movie such as `data.bin`), and `--version`. See `src/commands.h` for all options.
+
+</details>
+
+## Cell classifier
+
+suite2p's default classifier is built in and used when no external classifier file is found. To use another suite2p classifier (e.g., `classifier_user.npy`), convert it once with Python (`numpy` only):
+
+```
+python tools/suite2p_classifier.py <suite2p>/classifiers/classifier.npy neo2p_classifier.json
+```
+
+Place `neo2p_classifier.json` beside `neo2p.exe` or in `~/.neo2p` (on macOS, use `~/.neo2p`, not inside `neo2p-view.app`), or pass `--classifier`. Both `neo2p` and `neo2p-view` load it automatically.
+
+In `Signal Extraction`, you can also train classifiers directly from your labels:
+
+- **`Make classifier from this run`**: writes `neo2p_classifier.json`.
+- **`NeoProb`**: scores ROIs from 11 features with no classifier file (or from a classifier trained on your labels); `Apply NeoProb >= threshold` updates cell calls.
+
+## Optional scan and filter preprocessing
+
+Default processing leaves scan geometry unchanged. For recordings without bidirectional metadata, neo2p checks even/odd line shift and logs a warning to the console, `run.txt`, and `ops.json` if a shift is detected; in the GUI you can confirm whether to correct it per recording. In the CLI, `--scan-bidirectional auto` applies automatic correction when confident (respecting metadata), `--preprocess recommended` enables the recommended scan/filter preset, and `--scan-estimate PATH OUTDIR` runs estimation only. **Advanced preprocess** lets you preview scan correction and filters (on-demand or RAM-backed, with configurable memory budget) and save a recording or session settings file for `--preprocess file SETTINGS.json`. Detection and ROI-extraction filtering are toggled independently (default: detection only; CLI `--denoise-scope detect|extract|both|none`, legacy `signal` = `both`).
+
+## Build from source
+
+Requirements: CMake 3.20+ and a C++17 compiler (Windows: MinGW-w64 `g++` via `winget install BrechtSanders.WinLibs.POSIX.UCRT`, or Intel oneAPI `icx` with Visual Studio Build Tools; macOS: Xcode Command Line Tools and `brew install cmake`). The first build fetches `nlohmann/json`, Dear ImGui, ImPlot, and `umappp` with the libraries it uses (Eigen among them) from GitHub and GitLab. Linux is not supported yet.
+
+From a repository clone:
+
+- **Windows**: `build.bat` (auto-selects `icx` or `g++` and outputs `build\neo2p.exe` and `build\neo2p-view.exe`). Flags: `test`, `nomkl` (redistributable build without Intel MKL), `nogui`, `gcc` (forces `g++` into `build-gcc`), `public`.
+- **macOS**: `./build.sh` (builds `build/neo2p` and `build/neo2p-view.app` for macOS 14+ using Accelerate vDSP). Flags: `test`, `nogui`, `universal` (`arm64` + `x86_64`), `public`.
+
+Public release builds use `NEO2P_PUBLIC_BUILD=ON` (`build.bat public nomkl test` on Windows, `./build.sh public test` on macOS), which disables the lab-only DeepCAD-RT integration while keeping all other preprocessing methods available.
+
+<details>
+<summary>Step-by-step guide on a clean Windows PC</summary>
+
+For 64-bit Windows 10 (1809+) or Windows 11. Everything installs via `winget` without administrator rights (if `winget` is missing, install "App Installer" from the Microsoft Store).
+
+1. Install MinGW-w64 `g++`, CMake, and Ninja (~1 GB) in Terminal or PowerShell:
+
+   ```
+   winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e
+   ```
+
+   Optionally install git: `winget install --id Git.Git -e`
+
+2. Reopen the terminal so `g++ --version` works.
+3. Clone the repository (or use **Code > Download ZIP** on GitHub) and enter the folder:
+
+   ```
+   git clone https://github.com/rysk-t/neo2p.git
+   cd neo2p
+   ```
+
+4. Build and run unit tests (first build requires internet access):
+
+   ```
+   .\build.bat test
+   ```
+
+   This builds statically linked `build\neo2p.exe` and `build\neo2p-view.exe` that can be copied to another PC as is.
+
+If Windows 11 Smart App Control blocks the bundled CMake, install Kitware's signed CMake (`winget install --id Kitware.CMake -e`, requires admin) and open a new terminal.
+
+</details>
+
+<details>
+<summary>Manual CMake options, unit tests, and verification scripts</summary>
+
+Manual CMake build:
+
+- `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, then `cmake --build build` (add `-G Ninja -DCMAKE_CXX_COMPILER=icx` for `icx`).
+- `-DNEO2P_USE_INTEL_LIBS=OFF`: build without Intel MKL (uses built-in FFT/linear algebra, about as fast: motion measured in 23.3 s instead of 20.6 s and in 6.4 s instead of 9.1 s on the two recordings of [docs/benchmark.md](docs/benchmark.md); `g++` builds never use MKL).
+- `-DNEO2P_REQUIRE_AVX2=OFF` (`build.bat noavx2` / `./build.sh noavx2`): target older x86-64 CPUs without AVX2/FMA (slower).
+- `-DNEO2P_MAC_VDSP=OFF` (macOS): use built-in FFT instead of Accelerate vDSP (~4× slower motion correction on Apple M2).
+- `-DNEO2P_BUILD_GUI=OFF`: CLI and library only (default outside Windows and macOS).
+
+Unit tests (no recording data needed): the `neo2p_*_test` programs in the build folder, all run by `build.bat test` / `./build.sh test` (each one's output in `test_<name>.log`).
+
+Python verification scripts:
+
+- Motion correction benchmark vs. suite2p: `python tools/compare_mc_suite2p.py --synthetic WORK --neo2p PATH/neo2p` or `... MOVIE.tif WORK --fs 30` (requires suite2p; `--skip-neo2p` / `--skip-suite2p` run one side; results with suite2p 1.1.0 in [docs/benchmark.md](docs/benchmark.md)).
+- suite2p GUI compatibility check: `python tools/check_suite2p_gui.py OUTDIR/plane0/stat.npy` (checked with suite2p 0.14.2; pass `--data-bin` to test movie playback).
+
+</details>
+
+## Relationship to suite2p and citations
+
+neo2p is an independent C++ codebase; only functional detection and downstream extraction/classification are ported from suite2p 1.1:
+
+- **Ported from suite2p 1.1 (C++, GPL-3.0)**: sparse detection (`sparsery`), neuropil/trace extraction, OASIS deconvolution, and the cell classifier. On identical registered input, outputs match suite2p 1.1 (identical ROIs, `F` within `4e-7`, identical cell calls); on full runs using neo2p motion correction, 94% of suite2p cells match a neo2p ROI at IoU > 0.5.
+- **Independent implementations in neo2p**: raw readers, piecewise-rigid motion correction (related to NoRMCorre/suite2p), built-in FFT/linear algebra, GUI, and optional methods inspired by **LCCD** (`LCCD`/`Hybrid` block-wise DoG/shape detection), **PatchWarp** (whole-field affine + block cross-day alignment), **Rastermap** (PCA k-means trace ordering), and **Cell Magic Wand** (radial gradient + dynamic-programming contour ROI tool).
+- **Libraries**: Dear ImGui, ImPlot, `umappp`, `nlohmann/json`; colormaps from matplotlib, Turbo, and ColorBrewer; optional Intel MKL.
+
+If you use neo2p in your research, please cite this repository (`CITATION.cff`):
+
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.0). https://github.com/rysk-t/neo2p (2026).
+
+We also recommend citing the methods used in your pipeline:
+
+- **suite2p**: Pachitariu M, Stringer C, Dipoppa M, Schröder S, Rossi LF, Dalgleish H, Carandini M, Harris KD. Suite2p: beyond 10,000 neurons with standard two-photon microscopy. bioRxiv 061507 (2017). https://doi.org/10.1101/061507
+- **OASIS**: Friedrich J, Zhou P, Paninski L. Fast online deconvolution of calcium imaging data. PLoS Comput Biol 13(3): e1005423 (2017). https://doi.org/10.1371/journal.pcbi.1005423
+- **LCCD** (`LCCD` / `Hybrid` detector): Ito T, Ota K, Ueno K, Oisi Y, Matsubara C, Kobayashi K, Ohkura M, Nakai J, Murayama M, Aonishi T. Low computational-cost cell detection method for calcium imaging data. Neurosci Res 179: 39-50 (2022). https://doi.org/10.1016/j.neures.2022.02.008
+- **PatchWarp** (cross-day alignment): Hattori R, Komiyama T. PatchWarp: Corrections of non-uniform image distortions in two-photon calcium imaging data by patchwork affine transformations. Cell Rep Methods 2(5): 100205 (2022). https://doi.org/10.1016/j.crmeth.2022.100205
+- **Rastermap** (Rastermap ordering): Stringer C, Zhong L, Syeda A, Du F, Kesa M, Pachitariu M. Rastermap: a discovery method for neural population recordings. Nat Neurosci 28(1): 201-212 (2025). https://doi.org/10.1038/s41593-024-01783-4
+- **Cell Magic Wand** (Magic wand ROI tool): Walker T. Cell Magic Wand, ImageJ plugin, v1.0 (2014). https://github.com/fitzlab/CellMagicWand
+- **UMAP** (`Multi-D feature view`): McInnes L, Healy J, Melville J. UMAP: Uniform Manifold Approximation and Projection for Dimension Reduction. arXiv:1802.03426 (2018). https://doi.org/10.48550/arXiv.1802.03426
+- **NoRMCorre** (related): Pnevmatikakis EA, Giovannucci A. NoRMCorre: An online algorithm for piecewise rigid motion correction of calcium imaging data. J Neurosci Methods 291: 83-94 (2017). https://doi.org/10.1016/j.jneumeth.2017.07.031
+
+## License
+
+GPL-3.0 ([LICENSE](LICENSE)), as cell detection, extraction, and classification are ported from GPL-3.0 suite2p. Third-party components and licences are listed in [NOTICE.md](NOTICE.md).

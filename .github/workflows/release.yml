@@ -1,0 +1,182 @@
+# neo2p: the downloads, built on GitHub from a tag: Windows (tools\package_windows.bat: Intel icx, AVX2, without MKL) and
+# macOS (tools/package_macos.sh: universal), then put in the tag's draft release (made if there is none). A published
+# release is not touched: its files are changed by hand.
+#
+#   push of a tag vX.Y.Z        builds that tag
+#   Run workflow (Actions tab)  builds the tag given (vX.Y.Z)
+#
+# Every job builds the one commit the tag named when the run began, and the release job puts the files in only while
+# the tag still names it. Only in the public repository (rysk-t/neo2p); elsewhere the jobs are skipped.
+name: Release downloads
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag to build (vX.Y.Z, e.g. v0.9.0)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  prepare:
+    if: github.repository == 'rysk-t/neo2p'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: The tag and its commit
+        id: tag
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a release tag (vX.Y.Z)."
+            exit 1
+          fi
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+          echo "$TAG: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      # Intel oneAPI's offline installer, the C++ compiler alone (as Intel's own oneapi-ci), its EULA accepted. The file is
+      # checked against its SHA-256 and Intel's signature before it runs.
+      ONEAPI_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/728c4418-1b40-47a9-ad51-31530fb27c94/intel-oneapi-toolkit-2026.2.0.661_offline.exe
+      ONEAPI_SHA256: E5774D5435835B66B16C4369A6C9704720FE2DF9D67CDC48922C93782C152EE0
+      ONEAPI_COMPONENTS: intel.oneapi.win.cpp-dpcpp-common
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Download Intel oneAPI and check it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'oneapi.exe'
+          curl.exe -L --fail --retry 5 --retry-delay 5 -o $exe $env:ONEAPI_URL
+          if ($LASTEXITCODE -ne 0) { throw "download failed ($LASTEXITCODE)" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne $env:ONEAPI_SHA256) { throw "SHA-256 $hash, expected $env:ONEAPI_SHA256" }
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Intel Corporation') {
+            throw "signature: $($sig.Status), $($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "oneAPI installer: SHA-256 $hash, signed by $($sig.SignerCertificate.Subject)"
+      - name: Install Intel oneAPI C++ compiler (icx)
+        shell: cmd
+        run: |
+          start "" /b /wait "%RUNNER_TEMP%\oneapi.exe" -s -x -f "%RUNNER_TEMP%\oneapi" --log "%RUNNER_TEMP%\extract.log"
+          if not exist "%RUNNER_TEMP%\oneapi\bootstrapper.exe" (echo extraction failed & exit /b 1)
+          del "%RUNNER_TEMP%\oneapi.exe"
+          "%RUNNER_TEMP%\oneapi\bootstrapper.exe" -s --action install --components=%ONEAPI_COMPONENTS% --eula=accept -p=NEED_VS2017_INTEGRATION=0 -p=NEED_VS2019_INTEGRATION=0 -p=NEED_VS2022_INTEGRATION=0 --log-dir="%RUNNER_TEMP%\oneapi-logs"
+          if errorlevel 1 exit /b 1
+          if not exist "%ProgramFiles(x86)%\Intel\oneAPI\setvars.bat" (echo setvars.bat missing & exit /b 1)
+      - name: Build, test and package
+        shell: cmd
+        run: call tools\package_windows.bat %TAG%
+      - name: Check the build (icx, the tag's version and commit)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stamp = (Get-Content build\neo2p_build.txt -Raw).Trim()
+          if (-not $stamp.StartsWith('icx ')) { throw "built with '$stamp', not icx" }
+          $short = '${{ needs.prepare.outputs.sha }}'.Substring(0, 7)
+          $version = (& build\neo2p.exe --version) -join ' '
+          $want = "$env:TAG ($short)"
+          if (-not $version.Contains($want)) { throw "version '$version' is not $want (project()'s VERSION and the tag must agree)" }
+          Write-Host "$stamp; $version"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows
+          path: dist/neo2p-*-windows-x64.zip
+          if-no-files-found: error
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: windows-logs
+          path: |
+            build/test_*.log
+            ${{ runner.temp }}/extract.log
+            ${{ runner.temp }}/oneapi-logs
+          if-no-files-found: ignore
+
+  macos:
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Build, test and package
+        run: tools/package_macos.sh "$TAG"
+      - name: Check the build (the tag's version and commit)
+        run: |
+          set -euo pipefail
+          short=$(echo '${{ needs.prepare.outputs.sha }}' | cut -c1-7)
+          version=$(build/neo2p --version)
+          case "$version" in *"$TAG ($short)"*) echo "$version" ;; *) echo "::error::version '$version' is not $TAG ($short) (project()'s VERSION and the tag must agree)"; exit 1 ;; esac
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos
+          path: dist/neo2p-*-macos.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Put the downloads in the draft release
+        run: |
+          set -euo pipefail
+          cd dist
+          now=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+          if [ "$now" != "$SHA" ]; then
+            echo "::error::$TAG now names $now, not $SHA (built): nothing put in the release."
+            exit 1
+          fi
+          # (the list includes drafts, which the by-tag lookup does not)
+          draft=$(gh api "repos/$GH_REPO/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .draft")
+          if [ -z "$draft" ]; then
+            gh release create "$TAG" --draft --verify-tag --title "neo2p $TAG" --notes "neo2p $TAG (release notes to be written)."
+          elif [ "$draft" != "true" ]; then
+            echo "::error::The release $TAG is published (or there are several): its files are not replaced here."
+            exit 1
+          fi
+          gh release upload "$TAG" neo2p-*.zip --clobber
+          {
+            echo "### $TAG ($SHA): the draft release's downloads"
+            echo
+            echo '```'
+            sha256sum neo2p-*.zip
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
