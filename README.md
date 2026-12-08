@@ -17,6 +17,10 @@ Developed in our lab for two-photon microscopy analysis; **not** affiliated with
 - **Export.** Save corrected or filtered movies and projections to ImageJ TIFF (with µm scale) or AVI, and export `Post-process` traces, correlation maps, and figures to PNG, NPY, or CSV.
 - **suite2p-compatible outputs.** `F.npy`, `Fneu.npy`, `spks.npy`, `iscell.npy`, `stat.npy`, and `ops.npy` match suite2p names, shapes, and keys, and load directly in the suite2p GUI or existing scripts.
 
+<img width="3840" height="2100" alt="image" src="https://github.com/user-attachments/assets/76028b0c-30fb-4e58-a650-dd43ffc0b025" />
+
+<sub>Data from Ikumi Oomoto (Murayama laboratory), "Single-cell calcium imaging dataset of large-scale neuronal activity across wakefulness, sleep, and anesthesia", RIKEN CBS Data Sharing Platform, <https://neurodata.riken.jp/detail/e85c5534-e735-42fc-b6ed-7144331486e9/>, CC BY 4.0; the paper: [doi:10.1016/j.celrep.2025.116902](https://doi.org/10.1016/j.celrep.2025.116902).</sub>
+
 ## Download
 
 Download the archive for your OS from [Releases](https://github.com/rysk-t/neo2p/releases) and unzip it.
