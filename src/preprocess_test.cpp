@@ -2,6 +2,7 @@
 // Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE).
 #include "preprocess.h"
 #include "preprocess_preview.h"
+#include "preprocess_handoff.h"
 #include "commands.h"
 #include "pipeline.h"
 #include "s2p_run.h"
@@ -924,6 +925,26 @@ int main(int argc,char** argv){
     fs::create_directories(dir);
     struct Clean{fs::path p;~Clean(){std::error_code ec;removeRunTree(p,ec);}} clean{dir};
     const std::atomic<bool> no{false};std::string err,report;
+    {   // Advanced preprocess -> Signal extraction: the handed-over settings file
+        const fs::path a=dir/"rec_a.tif",b=dir/"rec_b.tif",settings=dir/"_cached"/"x_advanced_preprocess_1.json";
+        {std::ofstream(a)<<"x";std::ofstream(b)<<"x";}
+        const bool none=neo2p::preprocess::readHandoff({a,b})==std::string();
+        const bool wrote=neo2p::preprocess::writeHandoff({a,b},settings,err);
+        const auto same=neo2p::preprocess::readHandoff({a,b}),other=neo2p::preprocess::readHandoff({a}),swapped=neo2p::preprocess::readHandoff({b,a});
+        const std::string mine=same?*same:std::string();
+        neo2p::preprocess::removeHandoff({a},mine);           // another session's: left
+        neo2p::preprocess::removeHandoff({a,b},"elsewhere");  // another window's settings: left
+        const auto kept=neo2p::preprocess::readHandoff({a,b});
+        neo2p::preprocess::removeHandoff({a,b},mine);
+        check("Handoff: the settings read by the same recordings only, removed by the window that handed them over",none&&wrote&&
+              fs::u8path(mine)==normalizedLogicalPath(settings)&&other==std::string()&&swapped==std::string()&&kept&&*kept==mine&&
+              neo2p::preprocess::readHandoff({a,b})==std::string(),err);
+        neo2p::preprocess::writeHandoff({a},settings,err);neo2p::preprocess::writeHandoff({b},dir/"other.json",err);
+        check("Handoff: two recordings of one folder, each its own",neo2p::preprocess::readHandoff({a})==normalizedLogicalPath(settings).u8string()&&
+              neo2p::preprocess::readHandoff({b})==normalizedLogicalPath(dir/"other.json").u8string());
+        {std::ofstream(neo2p::preprocess::handoffFile({a,b}))<<"{ broken";}
+        check("Handoff: an unreadable file not taken for no file",!neo2p::preprocess::readHandoff({a,b}).has_value());
+    }
     {
         Options preset;preset.filters.deepcad.enabled=true;preset.filters.scope=FilterScope::None;
         check("Disabled-scope DeepCAD preset follows build policy",validatePreprocessing(preset,false,err)==deepCadAvailableInBuild,err);

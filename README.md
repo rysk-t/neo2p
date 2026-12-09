@@ -272,7 +272,7 @@ neo2p is an independent C++ codebase; only functional detection and downstream e
 
 If you use neo2p in your research, please cite this repository (`CITATION.cff`):
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.1). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.2). https://github.com/rysk-t/neo2p (2026).
 
 We also recommend citing the methods used in your pipeline:
 

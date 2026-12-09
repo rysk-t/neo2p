@@ -268,7 +268,7 @@ neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを
 
 研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.1). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.2). https://github.com/rysk-t/neo2p (2026).
 
 使用した手法の原論文の引用も推奨します。
 

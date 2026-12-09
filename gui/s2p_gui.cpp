@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -54,6 +55,7 @@
 #include "deepcad_progress_gui.h"
 #include "s2p_view.h"
 #include "preprocess_preview.h"
+#include "preprocess_handoff.h"
 #include "session.h"
 #include "error_log.h"
 #include "s2p_select.h"
@@ -295,7 +297,7 @@ public:
         std::string err;
         if (!s2pview::inspectSession(next, info, err)) return void(sessionErr_ = err);
         sessionErr_.clear();
-        prepPath_.clear(); prepSummary_.clear(); prepErr_.clear(); prepInput_.clear();
+        prepPath_.clear(); prepSummary_.clear(); prepErr_.clear(); prepInput_.clear(); handoff_.clear(), handoffAt_ = -10;
         session_ = next;
         s2pview::keepOnlyMembers(session_);  // the others' files let go
         const bool samePlanes = info.planes.size() == info_.planes.size();
@@ -563,6 +565,7 @@ private:
         }catch(const std::exception& e){historyNote_=e.what();return false;}
     }
     void newRun(bool useSettings) {
+        overwriteRun_.clear();overwriteLabel_.clear();
         const auto chosen=currentSettings();
         selectedHistory_.clear();selectedEntry_=nlohmann::json();
         if(useSettings)applySettings(chosen);else if(!draftSettings_.is_null())applySettings(draftSettings_);
@@ -584,8 +587,41 @@ private:
         }
         previewN_=0;loadPlanes(false);
     }
+    // A past run's settings are read-only: a click on them asks whether to copy them to a new
+    // run (as Use these settings) and edit them there; the past run, its results and files, stay as they are.
+    void editPastRun(float top, float bottom) {
+        if (historyViewing() && !job_.joinable() && selectedEntry_.contains("settings") && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+            ImGui::IsWindowHovered() && bottom > top) {
+            const ImVec2 w = ImGui::GetWindowPos(), lo = ImGui::GetWindowContentRegionMin(), hi = ImGui::GetWindowContentRegionMax();
+            if (ImGui::IsMouseHoveringRect(ImVec2(w.x + lo.x, top), ImVec2(w.x + hi.x, bottom), false)) ImGui::OpenPopup("Edit as a new run?");
+        }
+        if (ImGui::BeginPopupModal("Edit as a new run?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted(gui::scanText("This is a past run: its settings cannot be changed.\n"
+                                                 "Copy them to a new run and edit them there?\n"
+                                                 "The past run, its results and files, stay as they are.",
+                                                 "これは過去の run で、設定は変えられません。\n"
+                                                 "この設定を新しい run にコピーして、そこで編集しますか?\n"
+                                                 "過去の run とその結果・ファイルはそのまま残ります。"));
+            if (ImGui::Button(gui::scanText("Copy to a new run", "新しい run にコピー"))) newRun(true), ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            if (ImGui::Button(gui::scanText("Overwrite this run", "この run を上書き"))) {
+                const fs::path target = selectedHistory_;
+                std::string label;
+                for (const auto& h : histories_)
+                    if (h.dir == target) label = h.label;
+                newRun(true);
+                overwriteRun_ = target, overwriteLabel_ = label;
+                ImGui::CloseCurrentPopup();
+            }
+            tip("Edit these settings; when the next Run succeeds, this past run (its saved results) is deleted and the new run takes its place.",
+                "この設定を編集し、次の Run が成功したら、この過去の run (保存した結果) を消して新しい run に置き換える");
+            ImGui::SameLine();
+            if (ImGui::Button(gui::scanText("Cancel", "キャンセル"))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
     void historyControls() {
-        if(historyOutput_!=outDir_){historyDirty_=true;historyOutput_=outDir_;}
+        if(historyOutput_!=outDir_){historyDirty_=true;historyOutput_=outDir_;overwriteRun_.clear();overwriteLabel_.clear();}  // (another output: its runs)
         if(historyDirty_&&!job_.joinable()){
             std::string note;histories_=neo2p::detectionHistory(fs::u8path(outDir_),note);
             if(!note.empty())historyNote_=note;historyDirty_=false;
@@ -619,6 +655,8 @@ private:
         ImGui::SameLine();if(ImGui::SmallButton("Refresh##history"))historyDirty_=true;
         if(historyViewing()){
             ImGui::TextUnformatted("Read-only result");
+            tip("Click the settings below to copy them to a new run and edit them there (or press Use these settings).",
+                "下の設定をクリックすると、新しい run にコピーしてそこで編集できます (Use these settings と同じ)");
             ImGui::BeginDisabled(!selectedEntry_.contains("settings"));
             if(ImGui::Button("Use these settings"))newRun(true);
             ImGui::EndDisabled();
@@ -653,6 +691,10 @@ private:
                 historyDirty_=true;ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();if(ImGui::Button("Cancel"))ImGui::CloseCurrentPopup();ImGui::EndPopup();
+        }
+        if(!overwriteRun_.empty()&&!historyViewing()){
+            ImGui::TextWrapped("%s",(std::string(gui::scanText("Run replaces the past run: ","Run で過去の run を置き換えます: "))+overwriteLabel_).c_str());
+            if(ImGui::SmallButton(gui::scanText("Keep it (run as a new run)##overwrite","残す (新しい run として実行)##overwrite")))overwriteRun_.clear(),overwriteLabel_.clear();
         }
         ImGui::EndDisabled();
         if(!historyNote_.empty())ImGui::TextWrapped("%s",historyNote_.c_str());
@@ -863,6 +905,8 @@ private:
             });
         }
         const bool busy = historyViewing() || job_.joinable();
+        if (!busy) followHandoff();
+        const float settingsTop = ImGui::GetCursorScreenPos().y;  // (a click on the past run's settings: below)
         ImGui::BeginDisabled(busy);
         recordings();
         if (category("Advanced preprocess settings (beta)", !prepErr_.empty() || (scanPlan_ && scanPlan_->done && scanPlan_->key == scanPlanKey() && !scanPlan_->ok))) {
@@ -896,6 +940,9 @@ private:
                 if (ImGui::SmallButton("Clear failed load##preprocess")) prepErr_.clear();
             }
             if (!prepPath_.empty()) {
+                if (prepPath_ == handoff_)
+                    ImGui::TextWrapped("%s", gui::scanText("From Advanced preprocess (Use this setting for Signal extraction): follows it while that is on.",
+                                                           "Advanced preprocess から (この設定を Signal extraction で使う): オンの間はそれに従います。"));
                 ImGui::TextWrapped("%s",prepSummary_.c_str());
                 ImGui::TextWrapped("Run uses saved scan / motion / filter settings; overrides the motion and legacy PCA denoise controls below.");
                 ImGui::TextWrapped("Loaded: %s",prepPath_.c_str());
@@ -1333,6 +1380,7 @@ private:
         }
         categoryEnd();  // the last category's box
         ImGui::EndDisabled();
+        pastRunTop_ = settingsTop, pastRunBottom_ = ImGui::GetCursorScreenPos().y;  // (the click and its dialog: after EndDisabled)
         ImGui::Spacing();
         if (!busy && !historyViewing()) {
             std::string deviceError;
@@ -1405,6 +1453,7 @@ private:
         if (!optNote_.empty()) ImGui::TextWrapped("%s", optNote_.c_str());
         drawLog();
         ImGui::EndDisabled();
+        editPastRun(pastRunTop_, pastRunBottom_);  // outside every disabled block, so that its dialog's buttons work
     }
     // A time as read: "8.0 s", "2 min 05 s"
     static std::string stageTime(double s) {
@@ -1525,6 +1574,24 @@ private:
         ImGui::PopStyleVar();
         categoryEnd();
     }
+    // The settings handed over by Advanced preprocess ("Use this setting for Signal extraction", preprocess_handoff.h),
+    // looked for once a second: loaded when they appear or change, dropped when that option is turned off (if still the
+    // ones in use).
+    void followHandoff(){
+        if (session_.empty() || ImGui::GetTime() - handoffAt_ < 1) return;
+        handoffAt_ = ImGui::GetTime();
+        const auto read = neo2p::preprocess::readHandoff(session_);
+        if (!read) return;  // the file there but not readable just now: looked at again in a second
+        const std::string h = *read;
+        if (h == handoff_) return;
+        const std::string before = handoff_;
+        handoff_ = h;
+        if (!h.empty()) {
+            if (h != prepPath_) prepInput_ = h, loadPreprocessPreset(h);
+        } else if (!before.empty() && prepPath_ == before) {
+            prepPath_.clear(); prepSummary_.clear(); prepInput_.clear();
+        }
+    }
     void loadPreprocessPreset(const std::string& file){
         prepSummary_.clear();prepPath_.clear();prepErr_.clear();
         neo2p::preprocess::Options p;nlohmann::json identity;
@@ -1534,6 +1601,7 @@ private:
         try{
             if(identity!=neo2p::preprocess::previewPresetIdentity(members)){prepErr_="Settings recording identity differs";return;}
             prepPath_=file;const auto j=neo2p::preprocess::settings(p,"");
+            presetFilters_=false;  // (Run, as shown here, with this file's filters, not a preset's held before)
             prepSummary_="Scan: "+j.at("scan").get<std::string>()+"  |  Motion: "+
                 (p.sessionPreset?(p.sessionMotionMeasure?"measure session":"off"):(p.motionFile.empty()?"off":"file"))+
                 "\n"+std::string(gui::scanText("Use for detection: ","検出に使う: "))+
@@ -1739,6 +1807,11 @@ private:
         const fs::path out = neo2p::ioPath(fs::u8path(outDir_),48);
         if(!neo2p::checkRunOutput(out,o.planes,jobErr_,preflight.noisePairs>0)){autoRunOptions_.reset();return;}
         jobKind_ = kRun;
+        overwriteBefore_.clear();
+        if (!overwriteRun_.empty()) {  // the runs before this one: the new one known after it, before the past one is deleted
+            std::string note;
+            for (const auto& h : neo2p::detectionHistory(fs::u8path(outDir_), note)) overwriteBefore_.insert(h.dir);
+        }
         logOpenOnce_ = true;  // the stages seen as they go, the Log open as Run is pressed 
         const int xb = xbin_;
         job_ = gui::jobThread("Extraction", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, o, mc, out, xb, optimizePlane, paths = session_, dir = outDir_, preset=prepPath_, fsHz=info_.fs,
@@ -1833,6 +1906,22 @@ private:
         } else {
             clearRunLog();
         }
+        if (jobKind_ == kRun && !overwriteRun_.empty() && jobErr_.empty()) {
+            // Overwrite this run: the past run deleted only once this run is in the history (its snapshot can fail,
+            // e.g. for want of space, while the run itself succeeds): the entry its report names, there
+            bool saved = false;
+            const std::string mark = "Detection history: ";
+            if (const size_t at = log_.find(mark); at != std::string::npos) {
+                const size_t end = log_.find('\n', at);
+                const fs::path runJson = fs::u8path(log_.substr(at + mark.size(), end == std::string::npos ? std::string::npos : end - at - mark.size()));
+                std::error_code ec;
+                saved = fs::is_regular_file(neo2p::ioPath(runJson), ec) && !overwriteBefore_.count(runJson.parent_path());
+            }
+            if (!saved) historyNote_ = "The new run could not be saved in the history, so the past run was kept.";
+            else if (!neo2p::deleteDetectionHistory(fs::u8path(outDir_), overwriteRun_, historyNote_))
+                historyNote_ = "The new run is saved, but the past run could not be deleted: " + historyNote_;
+            overwriteRun_.clear(), overwriteLabel_.clear(), historyDirty_ = true;
+        }
         if (jobKind_ == kRun && autoRunOptions_) {
             if (jobErr_.empty()) {
                 ro_.tau = autoRunOptions_->tau;
@@ -1922,7 +2011,7 @@ private:
         if (info.planes.size() != info_.planes.size()) planeOn_.assign(info.planes.size(), 1);
         const s2pview::Info old = info_;
         session_ = files, info_ = info, src_.reset();
-        prepPath_.clear(); prepSummary_.clear(); prepErr_.clear(); prepInput_.clear();
+        prepPath_.clear(); prepSummary_.clear(); prepErr_.clear(); prepInput_.clear(); handoff_.clear(), handoffAt_ = -10;
         squareForInfo(old);
         if (container != container_) container_ = container, found_ = s2pview::findRecordings(container_, 1);
         foundOn_.assign(found_.size(), 0);
@@ -5126,7 +5215,11 @@ private:
     std::unique_ptr<neo2p::Classifier> richClassifier_;
     bool richAuto_ = true;
     float neoThreshold_ = 0.5f;
-    std::string prepPath_,prepSummary_,prepErr_,prepInput_;
+    std::string prepPath_,prepSummary_,prepErr_,prepInput_,handoff_,overwriteLabel_;
+    fs::path overwriteRun_;  // Overwrite this run: the past run deleted after the next Run succeeds
+    std::set<fs::path> overwriteBefore_;  // the history's runs when that Run began
+    float pastRunTop_ = 0, pastRunBottom_ = 0;  // where a past run's settings were drawn (editPastRun)
+    double handoffAt_ = -10;
     gui::ScanPrompt scanPrompt_,scanSettings_;
     std::unique_ptr<ScanPlanJob> scanPlan_;
     unsigned scanPlanRevision_=0;

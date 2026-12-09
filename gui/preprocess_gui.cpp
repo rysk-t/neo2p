@@ -7,6 +7,7 @@
 #include "deepcad_progress_gui.h"
 #include "problem_field.h"
 #include "preprocess_preview.h"
+#include "preprocess_handoff.h"
 #include "session.h"
 #include "finite_bits.h"
 #include "app_version.h"
@@ -67,6 +68,10 @@ public:
         previewMemoryGiB_=guiSettings().previewMemoryGiB;onDemand_=guiSettings().previewOnDemand;
         if(const auto& st=gui::state();st.contains("line_skip_interp")&&st["line_skip_interp"].is_boolean())
             lineSkipInterp_=st["line_skip_interp"].get<bool>();
+        sessionPaths_=members;
+        // (handed over before: left as it is, the option off, until it is turned on here; this window starts from its own
+        // defaults, which are not to replace those settings unasked)
+        if(const auto h=prep::readHandoff(members);h&&!h->empty())earlierHandoff_=*h;
         if(members.size()>1)openJoined(members);else open(p);
         // Method selection creates Filters from defaults. Parse DeepCAD
         // overrides separately so neither device nor training options get lost
@@ -336,6 +341,7 @@ private:
         c={q_.scan,q_.geometry,q_.motion,q_.motionFile};
     }
     void openJoined(const std::vector<fs::path>& paths){
+        handoffFor(paths);
         entries_.clear();joinedMembers_.clear();memberChoices_.clear();pick_=0;
         if(!neo2p::openSession(paths,0,joinedMembers_,err_)){joinedMembers_.clear();return;}
         for(const auto& m:joinedMembers_){auto e=m.e;e.label=m.name;entries_.push_back(std::move(e));}
@@ -359,7 +365,18 @@ private:
         }
         return prep::saveSessionPreviewPreset(joinedMembers_,o,file,err);
     }
+    // Another recording opened in this window: the handing over is for it (the earlier recording's is left as it was)
+    // (also the same recording opened again: its settings start again from the defaults, so the option goes off and what
+    // was handed over stays, as an earlier handing over)
+    void handoffFor(const std::vector<fs::path>& paths){
+        if(!handedOff_.empty())earlierHandoff_=handedOff_;
+        useForExtraction_=false;handedOff_.clear();
+        if(paths==sessionPaths_)return;
+        sessionPaths_=paths;earlierHandoff_.clear();
+        if(const auto h=prep::readHandoff(paths);h&&!h->empty())earlierHandoff_=*h;
+    }
     void open(const fs::path& path){
+        handoffFor({path});
         joinedMembers_.clear();memberChoices_.clear();sessionMotionMeasure_=true;
         if(job_)job_->cancel=true;
         stopSeries();entries_.clear();clearNative();q_={};result_={};ready_=pending_=false;pick_=0;T_=W_=H_=0;err_.clear();launchError_.clear();saved_.clear();method_=0;if(!rangeExplicit_)rangeMode_=RangeMode::Union;rx_=ry_=-1;
@@ -396,6 +413,10 @@ private:
         const auto filters=q_.filters;const auto kernel=q_.kernel;const int method=method_;
         clearNative();q_={};T_=W_=H_=0;method_=0;ready_=false;saved_.clear();err_.clear();launchError_.clear();rx_=ry_=-1;promptNeeded_=true;
         if(e.mosaic||(!joined&&!openEntry(*r,e,err_))){if(err_.empty())err_="Mosaics not supported";reset(true);return;}
+        if(!joined){  // the recording opened (also one of several in a folder), named as Signal extraction names it
+            const fs::path named=!e.configs.empty()?e.configs.front():!e.tiffs.empty()?e.tiffs.front():r->firstFile();
+            if(!named.empty()&&(sessionPaths_.size()!=1||named!=sessionPaths_.front()))handoffFor({named});
+        }
         if(joined){q_.filters=filters;q_.kernel=kernel;method_=method;}
         if(!rangeExplicit_)rangeMode_=method_==0?RangeMode::Union:RangeMode::After;
         q_.recording=r;W_=r->W;H_=r->H;T_=r->T;name_=e.name;
@@ -857,6 +878,7 @@ private:
         if(button(tr("Rebuild preview","プレビュー再構築"),reasons.rebuild,half)){if(q_.deepcadOutput.empty())verifiedFingerprint_.clear();reset();reasons=actionReasons();}
         ImGui::SameLine();
         if(button(tr("Save run settings","Run 設定を保存"),reasons.save,half)){fs::path f;if(saveCurrentSettings(f,err_))saved_=f.u8string();}
+        useForExtraction(reasons.save);
         if(button(tr("Train & preview","学習＆プレビュー"),reasons.combine,-1)){startDeep(false,true);reasons=actionReasons();}
         if(button(tr("Start training","学習開始"),reasons.train,half)){startDeep(true);reasons=actionReasons();}
         ImGui::SameLine();if(button(tr("Start inference","推論開始"),reasons.infer,half))startDeep(false);
@@ -916,6 +938,37 @@ private:
         ImGui::TextDisabled("%s",saved_.empty()?tr("Settings not saved","設定未保存"):tr("Run settings saved","Run 設定保存済み"));
         if(!saved_.empty()){ImGui::SameLine();if(ImGui::SmallButton(tr("Copy path","パスをコピー")))ImGui::SetClipboardText(saved_.c_str());gui::problemFieldTip(saved_);}
         ImGui::SameLine();detailText("actions",details.empty()?tr("Actions and progress","操作と進捗"):details);
+    }
+    // "Use this setting for Signal extraction": the run settings saved as soon as they can be, and
+    // handed to Signal extraction (preprocess_handoff.h), again each time they change and are saved.
+    void useForExtraction(const std::string& whyNotSave){
+        if(ImGui::Checkbox(tr("Use this setting for Signal extraction","この設定を Signal extraction で使う"),&useForExtraction_)&&!useForExtraction_){
+            // off: Signal extraction stops using what it uses now (this window's, or the earlier one until this window's is out)
+            prep::removeHandoff(sessionPaths_,handedOff_.empty()?earlierHandoff_:handedOff_);
+            handedOff_.clear();earlierHandoff_.clear();
+        }
+        tip("On: the run settings are saved when the preview allows it (again after each change), and the Signal extraction window "
+            "of these recordings loads them by itself (Advanced preprocess settings there). Off: it stops using them.",
+            "オン: プレビューが保存できる状態になったら Run 設定を保存し (変えるたびに保存し直す)、同じ記録の Signal extraction のウィンドウが"
+            "自動で読み込む (そこの Advanced preprocess settings)。オフ: Signal extraction はこの設定を使うのをやめる");
+        if(!useForExtraction_){
+            if(!earlierHandoff_.empty()){
+                ImGui::TextDisabled("%s",tr("Signal extraction uses settings handed over before","Signal extraction は前に渡した設定を使っています"));
+                gui::problemFieldTip(earlierHandoff_);ImGui::SameLine();
+                if(ImGui::SmallButton(tr("Stop##handoff","やめる##handoff")))prep::removeHandoff(sessionPaths_,earlierHandoff_),earlierHandoff_.clear();
+            }
+            return;
+        }
+        if(saved_.empty()&&whyNotSave.empty()&&err_.empty()){fs::path f;if(saveCurrentSettings(f,err_))saved_=f.u8string();}
+        if(!saved_.empty()&&saved_!=handedOff_){
+            std::string e;
+            if(prep::writeHandoff(sessionPaths_,fs::u8path(saved_),e))handedOff_=saved_,earlierHandoff_.clear();else err_=e;
+        }
+        if(!saved_.empty()&&saved_==handedOff_)ImGui::TextDisabled("%s",tr("Signal extraction uses these settings","Signal extraction はこの設定を使います"));
+        else if(!handedOff_.empty())ImGui::TextDisabled("%s",tr("Signal extraction uses the settings saved before (these: not yet savable)",
+                                                                  "Signal extraction は前に保存した設定を使っています (いまの設定はまだ保存できません)"));
+        else ImGui::TextDisabled("%s",tr("Not yet: the settings cannot be saved yet","まだです: 設定をまだ保存できません"));
+        if(!whyNotSave.empty()&&saved_.empty())gui::problemFieldTip(whyNotSave);
     }
     void scanInfo(bool& changed){
         const auto& root=result_.scan->manifest();const auto& member=root.at("members").at(0);
@@ -1309,7 +1362,8 @@ private:
         ImGui::TextWrapped("%s",s.c_str());ImGui::PopStyleColor();
     }
     std::vector<int> traceBeforeCount_,traceAfterCount_;
-    std::vector<float> xs_,traceBefore_,traceAfter_;std::string name_,err_,launchError_,saved_,deepStatus_,deepWarning_,deepNoise_;std::unique_ptr<DeepJob> deepjob_;std::vector<fs::path> workDirs_;fs::path smoke_;int smokePhase_=0;bool smokeTrainingShot_=false,smokeInferOnly_=false;
+    std::vector<fs::path> sessionPaths_;bool useForExtraction_=false;
+    std::vector<float> xs_,traceBefore_,traceAfter_;std::string name_,err_,launchError_,saved_,handedOff_,earlierHandoff_,deepStatus_,deepWarning_,deepNoise_;std::unique_ptr<DeepJob> deepjob_;std::vector<fs::path> workDirs_;fs::path smoke_;int smokePhase_=0;bool smokeTrainingShot_=false,smokeInferOnly_=false;
     gui::Texture tex_[3];gui::ScreenshotButton shot_;
 };
 }
