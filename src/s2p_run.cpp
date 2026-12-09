@@ -444,6 +444,16 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             if (!dir.empty()) neo2p::removeRunTree(dir, e);
         }
     } temp;
+    if(filtered&&o.detect.highpassTime<10){  // (the Gaussian's ring: said before any file is opened or
+        // allocated)
+        const uint64_t need=neo2p::BinnedDetectionNoise::bytes(px,o.detect.highpassTime)*uint64_t(P),
+            room=2*neo2p::binningMemoryBudget(o.binningTestHooks?o.binningTestHooks->availableBytes:UINT64_MAX);
+        if(need>room)
+            return err=fmt("high_pass %d: the pre-denoise noise reference needs %.1f GB for %d planes, more than the memory free for it (%.1f GB); "
+                           "set high_pass to 10 or more, or run without denoise",o.detect.highpassTime,need/1e9,P,room/1e9),false;
+    }
+    std::vector<neo2p::BinnedDetectionNoise> rawNoise;  // (allocated before any file is opened)
+    if(filtered)for(int k=0;k<P;++k)rawNoise.emplace_back(nb,px,o.detect.highpassTime);
     const uint64_t binnedBytes = uint64_t(P) * uint64_t(nb) * px * 4;
     if (!o.keepBinned) {
         std::error_code te;
@@ -537,6 +547,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     std::vector<std::vector<double>> sum(size_t(P), std::vector<double>(px, 0.0));
     std::vector<std::vector<double>> sq(size_t(P), std::vector<double>(px, 0.0));  // the sum of squares (the Std image)
     std::vector<std::vector<float>> mx(size_t(P), std::vector<float>(px, -std::numeric_limits<float>::infinity()));
+    std::vector<std::vector<float>> mn(size_t(P), std::vector<float>(px, std::numeric_limits<float>::infinity()));  // (minImg: Max - Min, )
     std::vector<int> used(size_t(P), 0);
     std::vector<std::vector<float>> chunk(size_t(nw) * size_t(P), std::vector<float>(px));  // [slot * P + k]: a bin's mean
     std::vector<std::vector<double>> csum(size_t(nw) * size_t(P), std::vector<double>(px));  // the bin's sum (for the mean image)
@@ -549,8 +560,6 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     if(detectOnly)detectChunk.assign(size_t(nw)*P,std::vector<float>(px));
     std::vector<std::vector<float>> rawChunk;
     if(filtered&&!detectOnly)rawChunk.assign(size_t(nw)*P,std::vector<float>(px));
-    std::vector<neo2p::BinnedDetectionNoise> rawNoise;
-    if(filtered)for(int k=0;k<P;++k)rawNoise.emplace_back(nb,px,o.detect.highpassTime);
     if (progress) progress->set("Reading (binning)", T, 0, report.size());
     auto readInto = [&](int slot, int t, std::vector<std::vector<float>>& bufs) {
         std::vector<float*> ptr;
@@ -646,6 +655,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                 const double* s = csum[size_t(slot) * P + k].data();
                 double* a = sum[size_t(k)].data();
                 float* x = mx[size_t(k)].data();
+                float* xn = mn[size_t(k)].data();
                 const double* s2 = csq[size_t(slot) * P + k].data();
                 double* a2 = sq[size_t(k)].data();
                 const auto& counts = binInvalid[size_t(slot) * P + k];
@@ -653,7 +663,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                     const int bad = counts.empty() ? 0 : counts[i];
                     if (bad) totalInvalid[k][i] += bad;
                     if (cn[size_t(slot)*P+k] == bad) continue;
-                    a[i] += s[i], a2[i] += s2[i], x[i] = std::max(x[i], m[i]);
+                    a[i] += s[i], a2[i] += s2[i], x[i] = std::max(x[i], m[i]), xn[i] = std::min(xn[i], m[i]);
                 }
                 used[size_t(k)] += cn[size_t(slot)*P+k];
             }
@@ -734,6 +744,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
 
         for (float& v : mx[size_t(q)])
             if (!neo2p::core::finiteBits(v)) v = 0;
+        for (float& v : mn[size_t(q)])
+            if (!neo2p::core::finiteBits(v)) v = 0;
         std::vector<float> sdi(px, 0.f);  // the Std image (n - 1) over every frame read (Mean / Max / Std in the curation)
         for (size_t i = 0; i < px; ++i) {
             const double nu = used[q] - totalInvalid[q][i];
@@ -743,7 +755,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             sdi[i] = float(std::sqrt(std::max(0.0, (sq[size_t(q)][i] - nu * m * m) / (nu - 1))));
         }
         if (!writeNpy(dir / L"stdImg.npy", "<f4", {H, W}, sdi)) return err = "Cannot write: " + dir.u8string(), false;
-        if (!writeNpy(dir / L"meanImg.npy", "<f4", {H, W}, mean) || !writeNpy(dir / L"maxImg.npy", "<f4", {H, W}, mx[size_t(q)]))
+        if (!writeNpy(dir / L"meanImg.npy", "<f4", {H, W}, mean) || !writeNpy(dir / L"maxImg.npy", "<f4", {H, W}, mx[size_t(q)]) ||
+            !writeNpy(dir / L"minImg.npy", "<f4", {H, W}, mn[size_t(q)]))
             return err = "Cannot write: " + dir.u8string(), false;
         if (progress) progress->set(fmt("Detect: %s", ps.name.c_str()), 1, 0, report.size());
         const auto t1 = Clock::now();
@@ -1082,6 +1095,7 @@ bool loadPlane(const fs::path& given, PlaneData& p, std::string& err) {
     if (p.meanImgMissing) p.meanImg.assign(size_t(p.W) * p.H, 0.f);
     if (!readNpyAs(dir / L"maxImg.npy", "<f4", sh, p.maxImg) || p.maxImg.size() != size_t(p.W) * p.H) p.maxImg.assign(size_t(p.W) * p.H, 0.f);
     if (!readNpyAs(dir / L"stdImg.npy", "<f4", sh, p.stdImg) || p.stdImg.size() != size_t(p.W) * p.H) p.stdImg.assign(size_t(p.W) * p.H, 0.f);
+    if (!readNpyAs(dir / L"minImg.npy", "<f4", sh, p.minImg) || p.minImg.size() != size_t(p.W) * p.H) p.minImg.clear();  // (none before 2026-12-09)
     if (!readNpyAs(dir / L"meanImgE.npy", "<f4", sh, p.meanImgE) || p.meanImgE.size() != size_t(p.W) * p.H) p.meanImgE.assign(size_t(p.W) * p.H, 0.f);
     p.vcorr = loadDetectionImage(p, L"Vcorr.npy");
     p.maxProj = loadDetectionImage(p, L"max_proj.npy");
@@ -2169,6 +2183,24 @@ bool redeconvolve(PlaneData& p, double tau, std::string& err, const RoiEditTestH
     }catch(const std::exception& e){return err=std::string("Cannot re-deconvolve: ")+e.what(),false;}
 }
 
+// The rows of v (width values each) not in drop (sorted, no repeats) kept in order, in one pass (offsets as ptrdiff_t:
+// long is 32 bits on Win64, and n x T traces pass 2^31 values) (taking
+// thousands of ROIs to the junk was slow, each one erased on its own).
+template <class V> static void dropRows(std::vector<V>& v, const std::vector<int>& drop, size_t width) {
+    if (drop.empty() || !width) return;
+    const size_t n = v.size() / width;
+    size_t out = 0, d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (d < drop.size() && size_t(drop[d]) == i) {
+            ++d;
+            continue;
+        }
+        if (out != i) std::move(v.begin() + std::ptrdiff_t(i * width), v.begin() + std::ptrdiff_t((i + 1) * width), v.begin() + std::ptrdiff_t(out * width));
+        ++out;
+    }
+    v.erase(v.begin() + std::ptrdiff_t(out * width), v.end());
+}
+
 bool removeRois(PlaneData& original, std::vector<int> which, std::string& err,const RoiEditTestHooks* hooks) {
     std::sort(which.begin(), which.end());
     which.erase(std::unique(which.begin(), which.end()), which.end());
@@ -2180,20 +2212,18 @@ bool removeRois(PlaneData& original, std::vector<int> which, std::string& err,co
     auto p=original;
     const size_t T = size_t(p.T);
     const int64_t now = int64_t(std::time(nullptr));
-    for (int i : which) {  // to the junk, in ROI order
-        Junk& j = p.junk;
+    Junk& j = p.junk;  // to the junk, in ROI order
+    j.stat.reserve(j.stat.size() + which.size()), j.removedAt.reserve(j.removedAt.size() + which.size());
+    for (std::vector<float>* v : {&j.F, &j.Fneu, &j.spks}) v->reserve(v->size() + which.size() * T);
+    for (int i : which) {
         j.stat.push_back(p.stat[size_t(i)]);
         for (auto [from, to] : {std::pair<std::vector<float>*, std::vector<float>*>{&p.F, &j.F}, {&p.Fneu, &j.Fneu}, {&p.spks, &j.spks}})
-            to->insert(to->end(), from->begin() + long(size_t(i) * T), from->begin() + long(size_t(i + 1) * T));
+            to->insert(to->end(), from->begin() + std::ptrdiff_t(size_t(i) * T), from->begin() + std::ptrdiff_t(size_t(i + 1) * T));
         j.iscell.insert(j.iscell.end(), p.iscell.begin() + 2 * i, p.iscell.begin() + 2 * i + 2);
         j.removedAt.push_back(now);
     }
-    for (auto it = which.rbegin(); it != which.rend(); ++it) {
-        const int i = *it;
-        p.stat.erase(p.stat.begin() + i);
-        for (std::vector<float>* v : {&p.F, &p.Fneu, &p.spks}) v->erase(v->begin() + long(size_t(i) * T), v->begin() + long(size_t(i + 1) * T));
-        p.iscell.erase(p.iscell.begin() + 2 * i, p.iscell.begin() + 2 * i + 2);
-    }
+    dropRows(p.stat, which, 1), dropRows(p.iscell, which, 2);  // (once: one erase a ROI moved the traces after it each time)
+    for (std::vector<float>* v : {&p.F, &p.Fneu, &p.spks}) dropRows(*v, which, T);
     if(!saveRoiEdit(p,true,true,err,hooks))return false;
     for(auto& r:p.stat)r.advancedImageMeasured=false;
     original=std::move(p);return true;
@@ -2213,16 +2243,11 @@ bool restoreJunk(PlaneData& original, std::vector<int> which, std::string& err,c
     for (int i : which) {
         p.stat.push_back(j.stat[size_t(i)]);
         for (auto [from, to] : {std::pair<std::vector<float>*, std::vector<float>*>{&j.F, &p.F}, {&j.Fneu, &p.Fneu}, {&j.spks, &p.spks}})
-            to->insert(to->end(), from->begin() + long(size_t(i) * T), from->begin() + long(size_t(i + 1) * T));
+            to->insert(to->end(), from->begin() + std::ptrdiff_t(size_t(i) * T), from->begin() + std::ptrdiff_t(size_t(i + 1) * T));
         p.iscell.insert(p.iscell.end(), j.iscell.begin() + 2 * i, j.iscell.begin() + 2 * i + 2);
     }
-    for (auto it = which.rbegin(); it != which.rend(); ++it) {
-        const int i = *it;
-        j.stat.erase(j.stat.begin() + i);
-        for (std::vector<float>* v : {&j.F, &j.Fneu, &j.spks}) v->erase(v->begin() + long(size_t(i) * T), v->begin() + long(size_t(i + 1) * T));
-        j.iscell.erase(j.iscell.begin() + 2 * i, j.iscell.begin() + 2 * i + 2);
-        j.removedAt.erase(j.removedAt.begin() + i);
-    }
+    dropRows(j.stat, which, 1), dropRows(j.iscell, which, 2), dropRows(j.removedAt, which, 1);
+    for (std::vector<float>* v : {&j.F, &j.Fneu, &j.spks}) dropRows(*v, which, T);
     if(!saveRoiEdit(p,true,false,err,hooks))return false;
     for(auto& r:p.stat)r.advancedImageMeasured=false;
     original=std::move(p);return true;

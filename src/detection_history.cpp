@@ -33,7 +33,7 @@ void files(const fs::path& root,const fs::path& rel,std::vector<fs::path>& out,b
         else if(k==RunEntry::File)out.push_back(rel/n);
     }
 }
-const std::set<std::string> resultNames={"F.npy","Fneu.npy","spks.npy","iscell.npy","iscell_classifier.npy","stat.npy","stat.json","ops.npy","ops.json","meanImg.npy","meanImgE.npy","maxImg.npy","stdImg.npy","Vcorr.npy","max_proj.npy","F_weight_sq.npy","Fneu_weight_sq.npy","F_weight_mass.npy","Fneu_weight_mass.npy","Valid.npy"};
+const std::set<std::string> resultNames={"F.npy","Fneu.npy","spks.npy","iscell.npy","iscell_classifier.npy","stat.npy","stat.json","ops.npy","ops.json","meanImg.npy","meanImgE.npy","maxImg.npy","minImg.npy","stdImg.npy","Vcorr.npy","max_proj.npy","F_weight_sq.npy","Fneu_weight_sq.npy","F_weight_mass.npy","Fneu_weight_mass.npy","Valid.npy"};
 std::vector<fs::path> planeFiles(const fs::path& root,int k,bool curation){
     const fs::path name="plane"+std::to_string(k);std::vector<fs::path> out;std::string err;
     require(checkRunDirectory(root/name,err),err);

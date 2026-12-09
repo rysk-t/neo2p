@@ -284,7 +284,7 @@ static void memoryChecks(const fs::path& keep={}){
         hooks.availableBytes=0;
         require(runPipeline(members,o,low,out,report,err,cancel),"one slot + mandatory halo: "+err);
         require(hooks.slots==1&&hooks.ringSize==1+2*radius,"one centre plus mandatory ring halo");
-        for(int k=0;k<P;++k)for(const char* leaf:{"binned.npy","meanImg.npy","stdImg.npy","maxImg.npy"}){
+        for(int k=0;k<P;++k)for(const char* leaf:{"binned.npy","meanImg.npy","stdImg.npy","maxImg.npy","minImg.npy"}){
             const auto plane="plane"+std::to_string(W==2048?2:k);
             require(fileBytes(high/plane/leaf)==fileBytes(low/plane/leaf),"low RAM pipeline output bits");
         }
@@ -309,7 +309,7 @@ static void memoryChecks(const fs::path& keep={}){
     require(hooks.slots==3,"GUI slots bounded by bin count");
     hooks.availableBytes=0;require(::s2p::run(source,opts,dir/"gui-low",planes,report,err,cancel),err);
     require(hooks.slots==1,"GUI minimum slot");
-    for(int k=0;k<4;++k)for(const char* leaf:{"binned.npy","meanImg.npy","stdImg.npy","maxImg.npy"})
+    for(int k=0;k<4;++k)for(const char* leaf:{"binned.npy","meanImg.npy","stdImg.npy","maxImg.npy","minImg.npy"})
         require(fileBytes(dir/"gui-high"/("plane"+std::to_string(k))/leaf)==fileBytes(dir/"gui-low"/("plane"+std::to_string(k))/leaf),"low RAM GUI output bits");
 }
 static void poolingChecks(bool benchmark=false){

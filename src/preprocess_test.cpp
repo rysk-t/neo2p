@@ -1823,6 +1823,34 @@ int main(int argc,char** argv){
         check("streamed pre-denoise sdmov agrees with legacy estimator",ok,err);
     }
     {
+        // highpass_time below 10: suite2p's Gaussian high-pass (x - scipy gaussian_filter1d(x, w), mode reflect), values
+        // from scipy for x = sin(0.7 t) + 0.05 t^2, t = 0..11 .
+        const float want3[12]={-0.7769608f,-0.1367892f,0.2471362f,0.2109419f,-0.2002125f,-0.7573012f,-1.1531993f,-1.1378210f,-0.6198289f,0.3104079f,1.4439778f,2.5696492f};
+        const float want1[12]={-0.2808676f,0.0511317f,0.1613007f,0.1374910f,0.0227933f,-0.1262182f,-0.2393812f,-0.2634737f,-0.1870284f,-0.0414219f,0.1621494f,0.6035252f};
+        for(int w:{3,1}){
+            std::vector<float> x(12);for(int i=0;i<12;++i)x[size_t(i)]=float(std::sin(0.7*i)+0.05*i*i);
+            DetectOptions o;o.highpassTime=w;o.threads=1;std::vector<float> sd;std::string e;
+            bool ok=detectionNoiseMap(x,12,1,1,o,sd,e);
+            for(int i=0;i<12&&ok;++i)ok=std::abs(x[size_t(i)]-(w==3?want3:want1)[i])<=2e-6f;
+            check(("Gaussian high-pass matches scipy (high_pass "+std::to_string(w)+")").c_str(),ok,e);
+        }
+        // the streamed pre-denoise reference with the Gaussian: as the estimator itself, across the 1000-bin chunks, and
+        // a movie shorter than the kernel (high_pass 9: radius 36 > 20 bins)
+        for(auto [nb,w]:std::vector<std::pair<int,int>>{{1031,5},{1031,1},{20,9}}){
+            const int H=8,W=8;const size_t px=size_t(H)*W;
+            std::vector<float> bins(size_t(nb)*px);
+            std::mt19937 rng(23);std::normal_distribution<float> gauss(0.f,3.f);
+            for(int t=0;t<nb;++t)for(size_t p=0;p<px;++p)bins[size_t(t)*px+p]=2000.f+float(p)+40.f*float(std::sin(0.01*t))+gauss(rng);
+            DetectOptions o;o.highpassTime=w;o.threads=2;
+            BinnedDetectionNoise streamed(nb,px,w);bool ok=true;
+            for(int t=0;t<nb;++t)ok=streamed.add(bins.data()+size_t(t)*px)&&ok;
+            std::vector<float> a,b;auto copy=bins;std::string e;
+            ok=ok&&streamed.finish(a)&&detectionNoiseMap(copy,nb,H,W,o,b,e)&&a.size()==b.size();
+            for(size_t p=0;p<a.size()&&ok;++p)ok=std::abs(a[p]-b[p])<=1e-4f*std::max(1.f,b[p]);
+            check(("streamed Gaussian sdmov agrees with the estimator ("+std::to_string(nb)+" bins, high_pass "+std::to_string(w)+")").c_str(),ok,e);
+        }
+    }
+    {
         const int nb=16,H=32,W=32;const size_t px=size_t(H)*W;
         DetectOptions o;o.threads=2;o.spatialScale=1;o.maxRois=30;o.retainNoiseMaps=true;
         std::vector<float> raw(size_t(nb)*px);

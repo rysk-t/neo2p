@@ -1206,12 +1206,13 @@ private:
             else
                 tip("max_overlap: discard ROIs whose overlapping pixel fraction exceeds this value", "max_overlap: ほかと重なる画素がこの割合を超える ROI は捨てる");
             ImGui::SetNextItemWidth(120 * scale_);
-            ImGui::InputInt("high_pass", &ro_.detect.highpassTime);
+            if (ImGui::InputInt("high_pass", &ro_.detect.highpassTime)) ro_.detect.highpassTime = std::max(1, ro_.detect.highpassTime);
             if (somaOnly)
                 tip("NeoSoma: centred temporal baseline window in bins (at least eight decay times); used only for detection.",
                     "NeoSoma: 検出時だけ、時間方向の中心化移動平均を引く窓のビン数（少なくとも tau の約 8 倍）です。");
             else
-                tip("high_pass: temporal high-pass filter (subtracts running mean over this many bins)", "high_pass: 時間方向の高域通過 (この数のビンの平均を引く)");
+                tip("high_pass: temporal high-pass filter (subtracts the mean of each run of this many bins; below 10, as suite2p, the bins smoothed by a Gaussian of this many bins (sigma): for one-photon recordings)",
+                    "high_pass: 時間方向の高域通過 (この数のビンごとの平均を引く。10 未満では suite2p と同じく、この数のビンを σ とするガウスで平滑化したものを引く: 1-photon の記録向け)");
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::InputInt("spatial_hp_detect", &ro_.detect.highpassNeuropil);
             if (somaOnly)
@@ -2026,7 +2027,16 @@ private:
                     std::any_of(pd_.vcorr.begin(), pd_.vcorr.end(), [](float v) { return std::isfinite(v) && v != 0; });
         hasMaxProj_ = nPix > 0 && pd_.maxProj.size() == nPix &&
                       std::any_of(pd_.maxProj.begin(), pd_.maxProj.end(), [](float v) { return std::isfinite(v) && v != 0; });
-        if ((wandSource_ == 2 && !hasE_) || (wandSource_ == 4 && !hasStd_) || (wandSource_ == 5 && !hasVcorr_) || (wandSource_ == 6 && !hasMaxProj_))
+        // Max - Min of the binned movie (for one-photon recordings: the background that stays cancels)
+        maxMinImg_.clear();
+        if (nPix > 0 && pd_.minImg.size() == nPix && pd_.maxImg.size() == nPix) {
+            maxMinImg_.resize(nPix);
+            for (size_t i = 0; i < nPix; ++i) maxMinImg_[i] = pd_.maxImg[i] - pd_.minImg[i];
+        }
+        hasMaxMin_ = std::any_of(maxMinImg_.begin(), maxMinImg_.end(), [](float v) { return std::isfinite(v) && v != 0; });
+        if (!hasMaxMin_ && bg_ == 5) bg_ = 0;
+        if ((wandSource_ == 2 && !hasE_) || (wandSource_ == 4 && !hasStd_) || (wandSource_ == 5 && !hasVcorr_) || (wandSource_ == 6 && !hasMaxProj_) ||
+            (wandSource_ == 7 && !hasMaxMin_))
             wandSource_ = 0;
     }
     bool isCell(int i) const { return pd_.iscell[size_t(2 * i)] > 0.5; }
@@ -2081,7 +2091,7 @@ private:
         stopMeasures();
         const bool ok = s2p::removeRois(pd_, std::vector<int>(chosen.begin(), chosen.end()), err);
         if (ok) {
-            for (auto it = chosen.rbegin(); it != chosen.rend(); ++it) select_.removed(*it);
+            select_.removed(std::vector<int>(chosen.begin(), chosen.end()));
             s2p::computeNeoProb(pd_, richClassifier_.get());
         } else
             curErr_ = err;
@@ -2354,12 +2364,13 @@ private:
             return nullptr;
         };
         int src = wandSource_;
-        if (src == 0) src = (bg_ == 4 && hasE_) ? 2 : (bg_ == 1) ? 3 : (bg_ == 2 && hasStd_) ? 4 : 1;
+        if (src == 0) src = (bg_ == 4 && hasE_) ? 2 : (bg_ == 1) ? 3 : (bg_ == 2 && hasStd_) ? 4 : (bg_ == 5 && hasMaxMin_) ? 7 : 1;
         if (src == 2 && hasE_) if (auto* p = pick(pd_.meanImgE, "Enhanced")) return p;
         if (src == 3) if (auto* p = pick(pd_.maxImg, "Max")) return p;
         if (src == 4 && hasStd_) if (auto* p = pick(pd_.stdImg, "Std")) return p;
         if (src == 5 && hasVcorr_) if (auto* p = pick(pd_.vcorr, "Vcorr")) return p;
         if (src == 6 && hasMaxProj_) if (auto* p = pick(pd_.maxProj, "MaxProj")) return p;
+        if (src == 7 && hasMaxMin_) if (auto* p = pick(maxMinImg_, "Max-Min")) return p;
         return pick(pd_.meanImg, "Mean");
     }
     void runWandAt(double x, double y) {
@@ -2400,7 +2411,7 @@ private:
         addRoiStat(std::move(roi));
     }
     // Offscreen-only read-only demo hook for automated visual evidence (never writes to disk).
-    // Format of NEO2P_WAND_DEMO: "bg=<0..4>;src=<0..6>;type=<0|1>;smooth=<f>;min=<f>;max=<f>;rois=<0|1>;pts=x1,y1;x2,y2;..."
+    // Format of NEO2P_WAND_DEMO: "bg=<0..5>;src=<0..7>;type=<0|1>;smooth=<f>;min=<f>;max=<f>;rois=<0|1>;pts=x1,y1;x2,y2;..."
     void applyWandDemo() {
         const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN");
         const wchar_t* specW = _wgetenv(L"NEO2P_WAND_DEMO");
@@ -2424,8 +2435,8 @@ private:
                 continue;
             }
             const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
-            if (k == "bg") bg_ = std::clamp(std::atoi(v.c_str()), 0, 4);
-            else if (k == "src") wandSource_ = std::clamp(std::atoi(v.c_str()), 0, 6);
+            if (k == "bg") bg_ = std::clamp(std::atoi(v.c_str()), 0, 5);
+            else if (k == "src") wandSource_ = std::clamp(std::atoi(v.c_str()), 0, 7);
             else if (k == "type") wandType_ = std::clamp(std::atoi(v.c_str()), 0, 1);
             else if (k == "smooth") wandSmooth_ = std::clamp(float(std::atof(v.c_str())), 0.f, 1.f);
             else if (k == "min") wandMinUm_ = std::clamp(float(std::atof(v.c_str())), 1.f, 120.f);
@@ -2555,6 +2566,14 @@ private:
         if (ImGui::RadioButton("Std", &bg_, 2)) dirty_ = true;
         ImGui::EndDisabled();
         if (!hasStd_) tip("No Std image (older result or all zeros); re-extract to generate it", "Std 像がない (古い結果、または全画素が 0)。再抽出すると保存される");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!hasMaxMin_);
+        if (ImGui::RadioButton("Max-Min", &bg_, 5)) dirty_ = true;
+        ImGui::EndDisabled();
+        tip(hasMaxMin_ ? "Max - Min of the binned movie (each pixel's maximum less its minimum over the bins): what stays the same in every bin, such as a one-photon recording's background, cancels"
+                       : "No minImg.npy (a result made before 2026-12-09); re-extract to generate it",
+            hasMaxMin_ ? "ビン化した動画の Max - Min (各画素のビンの中の最大から最小を引いたもの)。1-photon の記録の背景のように、どのビンでも変わらない明るさは消える"
+                       : "minImg.npy がない (2026-12-09 より前の結果)。再抽出すると保存される");
         if (bg_ != 3) {  // the background's LUT ("mean / max / std saturate too much")
             ImGui::SameLine();
             ImGui::SetNextItemWidth(170 * scale_);
@@ -2672,10 +2691,10 @@ private:
                 "Bright cell: 暗い背景上の明るい細胞体。\nDark nucleus: 暗い核を囲む明るいリング状の細胞体。");
             ImGui::SameLine();
             ImGui::SetNextItemWidth(95 * scale_);
-            const char* srcNames[] = {"Current", "Mean", "Enhanced", "Max", "Std", "Vcorr", "MaxProj"};
-            const bool srcAvail[] = {true, true, hasE_, true, hasStd_, hasVcorr_, hasMaxProj_};
-            if (ImGui::BeginCombo("##wandsrc", srcNames[std::clamp(wandSource_, 0, 6)])) {
-                for (int s = 0; s < 7; ++s) {
+            const char* srcNames[] = {"Current", "Mean", "Enhanced", "Max", "Std", "Vcorr", "MaxProj", "Max-Min"};
+            const bool srcAvail[] = {true, true, hasE_, true, hasStd_, hasVcorr_, hasMaxProj_, hasMaxMin_};
+            if (ImGui::BeginCombo("##wandsrc", srcNames[std::clamp(wandSource_, 0, 7)])) {
+                for (int s = 0; s < 8; ++s) {
                     ImGui::BeginDisabled(!srcAvail[s]);
                     if (ImGui::Selectable(srcNames[s], wandSource_ == s)) wandSource_ = s, wandChanged = true;
                     ImGui::EndDisabled();
@@ -3246,6 +3265,7 @@ private:
         float c = 0.7f;
         double rate = 1, widthFrames = 0;
         neo2p::ExtractOptions baseline;
+        scatter_trace::Extra extra;  // the percentile F0 and the median before the filter
         std::vector<int> members;
         std::string label, axisLabel;
     };
@@ -3280,7 +3300,7 @@ private:
             if (right - ImGui::GetItemRectMax().x >= width * scale_) ImGui::SameLine();
         };
         const char* signals[] = {"F - c Fneu", "F", "Fneu", "spks", "F and c Fneu"};
-        const char* baselines[] = {"None", "Subtract maximin", "ΔF/F (maximin)"};
+        const char* baselines[] = {"None", "Subtract maximin", "ΔF/F (maximin)", "Subtract percentile", "ΔF/F (percentile)"};
         const char* filters[] = {"None", "Moving average", "Moving median", "Gaussian"};
         ImGui::SetNextItemWidth(135 * scale_);
         changed |= ImGui::Combo("Signal", &displayTraceSignal_, signals, IM_ARRAYSIZE(signals));
@@ -3293,8 +3313,21 @@ private:
         ImGui::BeginDisabled(spikes);
         if (ImGui::Combo("Baseline", &baselineMode, baselines, IM_ARRAYSIZE(baselines))) displayTraceBaseline_ = baselineMode, changed = true;
         ImGui::EndDisabled();
-        tip("None: leave signal as is. Subtract maximin: X - F0. ΔF/F: (X - F0) / F0, undefined when F0 <= 0. Maximin uses the saved extraction window and Gaussian sigma, separately within each recording member. Not applied to extracted spikes.",
-            "None: そのまま。Subtract maximin: X − F0。ΔF/F: (X − F0) / F0 (F0 が非正なら空白)。maximin は抽出時の窓幅と Gaussian σ を使い、結合記録の各メンバー内で計算する。spks には適用しない");
+        tip("None: leave signal as is. Subtract: X - F0. ΔF/F: (X - F0) / F0, undefined when F0 <= 0. Maximin uses the saved extraction window and Gaussian sigma; percentile is a running percentile over the window set beside it (0: the whole trace), as the post-process window. Each is computed within each recording member. Not applied to extracted spikes.",
+            "None: そのまま。Subtract: X − F0。ΔF/F: (X − F0) / F0 (F0 が非正なら空白)。maximin は抽出時の窓幅と Gaussian σ、percentile は横で決める窓 (0: トレース全体) での移動パーセンタイル (post-process の窓と同じ)。どれも結合記録の各メンバー内で計算する。spks には適用しない");
+        if (scatter_trace::isPercentile(baselineMode)) {
+            sameLineIfRoom(170);
+            ImGui::SetNextItemWidth(60 * scale_);
+            double pctIn = displayTracePct_;
+            if (ImGui::InputDouble("Pct [%]", &pctIn, 0, 0, "%.3g") && finiteBits(pctIn)) displayTracePct_ = std::clamp(pctIn, 0.0, 100.0), changed = true;
+            tip("The percentile taken as F0 [%] (20: about the quiet level of a cell that fires sparsely)", "F0 にするパーセンタイル [%] (20: まばらに発火する細胞の静かなときの高さくらい)");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70 * scale_);
+            double& pw = haveFs ? displayTracePctWindowS_ : displayTracePctWindowFrames_;
+            double pwIn = pw;
+            if (ImGui::InputDouble(haveFs ? "Window [s]##pct" : "Window [frames]##pct", &pwIn, 0, 0, "%.3g") && finiteBits(pwIn)) pw = std::max(0.0, pwIn), changed = true;
+            tip("The centred window the percentile is taken over (0: the whole trace, one F0)", "パーセンタイルを取る中心付きの窓 (0: トレース全体で 1 つの F0)");
+        }
         sameLineIfRoom(195);
         ImGui::SetNextItemWidth(135 * scale_);
         changed |= ImGui::Combo("Filter", &displayTraceFilter_, filters, IM_ARRAYSIZE(filters));
@@ -3341,12 +3374,17 @@ private:
         opts.haveFs = haveFs, opts.rate = rate, opts.c = c, opts.signal = displayTraceSignal_, opts.baselineMode = baselineMode,
         opts.filter = displayTraceFilter_, opts.widthFrames = effectiveWidth * rate;
         opts.members = scatter_trace::memberLengths(pd_.ops, pd_.T);
+        opts.extra.pct = displayTracePct_;
+        opts.extra.windowFrames = haveFs ? displayTracePctWindowS_ * rate : displayTracePctWindowFrames_;
         std::string label = signals[opts.signal];
         if (opts.signal == scatter_trace::Corrected) label = fmt("F - %.3g Fneu", c);
         if (opts.signal == scatter_trace::Pair) label = fmt("F, %.3g x Fneu", c);
-        opts.axisLabel = opts.baselineMode == scatter_trace::Dff ? "ΔF/F" : opts.baselineMode == scatter_trace::Subtract ? "X - F0" : label;
-        if (opts.baselineMode != scatter_trace::Unchanged) label += fmt(" | %s (maximin %.3g %s, sigma %.3g frames)",
-            opts.baselineMode == scatter_trace::Dff ? "ΔF/F" : "X - F0", opts.baseline.winBaseline, haveFs ? "s" : "frames", opts.baseline.sigBaseline);
+        opts.axisLabel = scatter_trace::isDff(opts.baselineMode) ? "ΔF/F" : opts.baselineMode != scatter_trace::Unchanged ? "X - F0" : label;
+        if (scatter_trace::isPercentile(opts.baselineMode)) label += fmt(" | %s (percentile %.3g%%, %s)",
+            scatter_trace::isDff(opts.baselineMode) ? "ΔF/F" : "X - F0", opts.extra.pct,
+            opts.extra.windowFrames > 0 ? fmt("window %.3g %s", haveFs ? displayTracePctWindowS_ : displayTracePctWindowFrames_, haveFs ? "s" : "frames").c_str() : "whole trace");
+        else if (opts.baselineMode != scatter_trace::Unchanged) label += fmt(" | %s (maximin %.3g %s, sigma %.3g frames)",
+            scatter_trace::isDff(opts.baselineMode) ? "ΔF/F" : "X - F0", opts.baseline.winBaseline, haveFs ? "s" : "frames", opts.baseline.sigBaseline);
         else label += " | No baseline";
         if (opts.filter != scatter_trace::None) label += fmt(" | %s %.3g %s%s", filters[opts.filter], effectiveWidth,
             haveFs ? "s" : "frames", opts.filter == scatter_trace::Gaussian ? " sigma" : "");
@@ -3359,7 +3397,7 @@ private:
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::TextWrapped("%s", label.c_str());
         ImGui::PopStyleColor();
-        if (opts.baselineMode != scatter_trace::Unchanged)
+        if (opts.baselineMode != scatter_trace::Unchanged && !scatter_trace::isPercentile(opts.baselineMode))
             tip("Maximin baseline of the selected signal, using the saved extraction window and sigma. For F and c Fneu, baseline is estimated separately for each curve. Unknown fs: the baseline window is counted in frames.",
                 "選択した信号の maximin ベースライン (抽出時の窓幅と σ)。F と c Fneu の比較ではそれぞれの曲線に適用。fs 不明時は窓幅をフレームとして扱う");
         opts.available = corrected ? hasTrace(pd_.F) && hasTrace(pd_.Fneu) : opts.signal == scatter_trace::F ? hasTrace(pd_.F) :
@@ -3375,7 +3413,7 @@ private:
         const auto compute = [opts, n = pd_.T](const float* f, const float* neu, const float* spks, const std::atomic<bool>* cancel) {
             const auto make = [&](int signal) {
                 return scatter_trace::make(f, neu, spks, n, signal, opts.c, opts.baseline, opts.baselineMode, opts.filter,
-                                           opts.widthFrames, opts.members, cancel);
+                                           opts.widthFrames, opts.members, cancel, opts.extra);
             };
             DisplayedTrace tr;
             if (opts.signal == scatter_trace::Pair) tr.y = make(scatter_trace::F), tr.comparison = make(scatter_trace::ScaledFneu);
@@ -4487,8 +4525,8 @@ private:
         dirty_ = false;
         const int W = pd_.W, H = pd_.H;
         static const std::vector<float> none;
-        const std::vector<float>& img = bg_ == 3 ? none : bg_ == 4 ? pd_.meanImgE : bg_ == 2 ? pd_.stdImg : bg_ == 1 ? pd_.maxImg : pd_.meanImg;
-        const int b = std::clamp(bg_, 0, 4);
+        const std::vector<float>& img = bg_ == 3 ? none : bg_ == 5 ? maxMinImg_ : bg_ == 4 ? pd_.meanImgE : bg_ == 2 ? pd_.stdImg : bg_ == 1 ? pd_.maxImg : pd_.meanImg;
+        const int b = std::clamp(bg_, 0, 5);  // (5: Max-Min, its own LUT)
         const double ql = std::clamp(double(lutLo_[b]) / 100, 0., 1.), qh = std::clamp(double(lutHi_[b]) / 100, 0., 1.);
         grayscale(img, rgba_, size_t(W) * H, ql, qh, 1.f / std::max(0.2f, lutGamma_[b]));
         // The colour range from every ROI of the plane, cells and not cells ("a yellow SNR among the not cells means
@@ -5147,6 +5185,7 @@ private:
     bool displayTraceUseOpsC_ = true;
     float displayTraceC_ = 0.7f;
     double displayTraceWidthSeconds_ = 0.5, displayTraceWidthFrames_ = 5;
+    double displayTracePct_ = 20, displayTracePctWindowS_ = 60, displayTracePctWindowFrames_ = 600;  // the percentile F0 
     scatter_trace::DisplayCache traceCache_;  // union of the panels' visible ROIs, generation invalidates on data/option changes
     gui::Texture scatterMeanTex_;
     float scatterExtraHeight_ = 0;
@@ -5175,7 +5214,9 @@ private:
     int junkSel_ = -1;          // the junk ROI clicked
     std::vector<int> junkMap_;  // image pixel -> junk ROI (when shown)  // the histogram's ROIs (follows show_ when that changes), bins
     gui::ScreenshotButton shot_;  // the camera at the top left
-    float lutLo_[5] = {1, 1, 1, 1, 1}, lutHi_[5] = {99.5f, 99.5f, 99.5f, 99.5f, 99.5f}, lutGamma_[5] = {1, 1, 1, 1, 1};  // per background [%]
+    float lutLo_[6] = {1, 1, 1, 1, 1, 1}, lutHi_[6] = {99.5f, 99.5f, 99.5f, 99.5f, 99.5f, 99.5f}, lutGamma_[6] = {1, 1, 1, 1, 1, 1};  // per background [%]
+    std::vector<float> maxMinImg_;  // pd_.maxImg - pd_.minImg (bg_ 5), when the result has minImg.npy
+    bool hasMaxMin_ = false;
     // Curation state uses ROI identities, independent of the current table order .
     s2p::curation::Selection select_;
     s2p::curation::View view_;

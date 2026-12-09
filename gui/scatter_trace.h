@@ -5,6 +5,7 @@
 #include "extract.h"
 #include "finite_bits.h"
 #include "motion_correct.h"
+#include "s2p_post.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +20,12 @@
 // none of these operations writes back to a plane's traces.
 namespace scatter_trace {
 enum Signal { Corrected, F, Fneu, Spks, Pair, ScaledFneu };  // Pair uses F and ScaledFneu
-enum Baseline { Unchanged, Subtract, Dff };
+enum Baseline { Unchanged, Subtract, Dff, SubtractPercentile, DffPercentile };  // (the last two: a running percentile F0, )
+inline bool isPercentile(int baselineMode) { return baselineMode == SubtractPercentile || baselineMode == DffPercentile; }
+inline bool isDff(int baselineMode) { return baselineMode == Dff || baselineMode == DffPercentile; }
+// The running percentile F0 (; s2p::post::runningPercentile, as the post-process window): pct [%] over a
+// centred window of windowFrames (0: the whole trace).
+struct Extra { double pct = 20, windowFrames = 0; };
 enum Filter { None, Mean, Median, Gaussian };
 inline constexpr double kMaxFilterFrames = 1000;  // bound the filter window and its FFT workspace
 
@@ -102,9 +108,11 @@ inline bool gaussianFft(const std::vector<float>& x, std::vector<float>& out, do
     return true;
 }
 
+inline std::vector<float> filtered(std::vector<float> x, int n, int filter, double widthFrames, const std::atomic<bool>* cancel);
+
 inline std::vector<float> makeMember(const float* f, const float* neu, const float* spks, int n, int signal,
                                      float c, const neo2p::ExtractOptions& baseline, int baselineMode, int filter, double widthFrames,
-                                     const std::atomic<bool>* cancel) {
+                                     const std::atomic<bool>* cancel, const Extra& pct = {}) {
     using neo2p::core::finiteBits;
     const float nan = std::numeric_limits<float>::quiet_NaN();
     if (n <= 0) return {};
@@ -119,6 +127,17 @@ inline std::vector<float> makeMember(const float* f, const float* neu, const flo
         // Interpolate absent samples only for baseline estimation, as extraction does; keep gaps in the plot.
         const auto missing = neo2p::fillMissing(x.data(), 1, n);
         auto residual = x;
+        if (isPercentile(baselineMode)) {
+            const double w = finiteBits(pct.windowFrames) ? std::clamp(pct.windowFrames, 0.0, double(n)) : 0.0;
+            const auto f0 = s2p::post::runningPercentile(x.data(), n, int(std::lround(w)), finiteBits(pct.pct) ? pct.pct : 20);
+            if (cancelled(cancel)) return {};
+            for (int t = 0; t < n; ++t) {
+                const size_t i = size_t(t);
+                const float r = x[i] - f0[i], ratio = f0[i] > 0 ? r / f0[i] : nan;
+                x[i] = baselineMode == DffPercentile ? (finiteBits(ratio) ? ratio : nan) : r;  // dF/F undefined for nonpositive F0
+            }
+            neo2p::restoreMissing(x.data(), 1, n, missing);
+        } else {
         neo2p::ExtractOptions o = baseline;
         o.threads = 1;
         if (!finiteBits(o.fs) || o.fs <= 0) o.fs = 1;  // when unknown, count the window in frames
@@ -141,7 +160,15 @@ inline std::vector<float> makeMember(const float* f, const float* neu, const flo
             }
         } else x.swap(residual);
         neo2p::restoreMissing(x.data(), 1, n, missing);
+        }
     }
+    return filtered(std::move(x), n, filter, widthFrames, cancel);
+}
+
+// The centred filter over widthFrames (Mean / Median: the window, Gaussian: sigma) of x (n frames, gaps NaN).
+inline std::vector<float> filtered(std::vector<float> x, int n, int filter, double widthFrames, const std::atomic<bool>* cancel) {
+    using neo2p::core::finiteBits;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
     if (filter == None || !finiteBits(widthFrames) || widthFrames <= 0 || n == 1) return x;
     const double width = std::min(widthFrames, kMaxFilterFrames);
     const int radius = filter == Gaussian ? int(std::ceil(3 * width)) : int(width / 2);
@@ -227,9 +254,10 @@ inline std::vector<float> makeMember(const float* f, const float* neu, const flo
 
 inline std::vector<float> make(const float* f, const float* neu, const float* spks, int n, int signal,
                                float c, const neo2p::ExtractOptions& baseline, int baselineMode, int filter, double widthFrames,
-                               const std::vector<int>& members = {}, const std::atomic<bool>* cancel = nullptr) {
+                               const std::vector<int>& members = {}, const std::atomic<bool>* cancel = nullptr,
+                               const Extra& pct = {}) {
     if (n <= 0 || cancelled(cancel)) return {};
-    if (members.empty()) return makeMember(f, neu, spks, n, signal, c, baseline, baselineMode, filter, widthFrames, cancel);
+    if (members.empty()) return makeMember(f, neu, spks, n, signal, c, baseline, baselineMode, filter, widthFrames, cancel, pct);
     int remaining = n;
     for (int len : members) {
         if (len <= 0 || len > remaining) return {};
@@ -237,13 +265,13 @@ inline std::vector<float> make(const float* f, const float* neu, const float* sp
     }
     if (remaining != 0) return {};
     if (members.size() == 1 || (baselineMode == Unchanged && filter == None))
-        return makeMember(f, neu, spks, n, signal, c, baseline, baselineMode, filter, widthFrames, cancel);
+        return makeMember(f, neu, spks, n, signal, c, baseline, baselineMode, filter, widthFrames, cancel, pct);
     std::vector<float> out;
     out.reserve(size_t(n));
     int offset = 0;
     for (int len : members) {
         const auto at = [offset](const float* p) { return p ? p + offset : nullptr; };
-        auto y = makeMember(at(f), at(neu), at(spks), len, signal, c, baseline, baselineMode, filter, widthFrames, cancel);
+        auto y = makeMember(at(f), at(neu), at(spks), len, signal, c, baseline, baselineMode, filter, widthFrames, cancel, pct);
         if (y.size() != size_t(len)) return {};
         out.insert(out.end(), y.begin(), y.end());
         offset += len;

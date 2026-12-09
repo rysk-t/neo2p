@@ -317,6 +317,33 @@ int main() {
         check(makeTrace(Corrected, Mean, 3, 0.5f, Subtract) == avg, "baseline before filter");
         check(makeTrace(Fneu, None, 0, 0.5f, Subtract) == std::vector<float>({0, 0, 0, 0, 0}), "Fneu baseline independent");
         check(makeTrace(Spks, None, 0, 0.5f, Subtract) == spks, "spks have no baseline processing");
+        {  // the percentile F0 and the median before the filter 
+            const auto withExtra = [&](int signal, int base, int filter, double width, Extra x) {
+                return make(f.data(), neu.data(), spks.data(), int(f.size()), signal, 0.5f, eo, base, filter, width, {}, nullptr, x);
+            };
+            check(withExtra(Corrected, SubtractPercentile, None, 0, {20, 0}) == std::vector<float>({0, 0, 6, 0, 0}), "percentile 20 of the whole trace");
+            const auto pdff = withExtra(Corrected, DffPercentile, None, 0, {20, 0});
+            near(pdff[2], 0.6, "percentile dF/F");
+            check(withExtra(Corrected, SubtractPercentile, None, 0, {100, 0}) == std::vector<float>({-6, -6, 0, -6, -6}), "percentile 100: the maximum");
+            const float ramp[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+            const auto rp = make(ramp, nullptr, nullptr, 12, F, 0, eo, SubtractPercentile, None, 0, {}, nullptr, Extra{50, 5});
+            const auto ref = s2p::post::runningPercentile(ramp, 12, 5, 50);
+            bool same = rp.size() == 12;
+            for (int i = 0; i < 12 && same; ++i) same = std::abs(rp[size_t(i)] - (ramp[i] - ref[size_t(i)])) < 1e-6f;
+            check(same, "running percentile as the post-process window's");
+        }
+        {  // post-process: the median just before the smoothing , and in the spec
+            s2p::post::Options po;po.signal=s2p::post::kF;po.baseline=s2p::post::kNoBaseline;po.scale=s2p::post::kNoScale;po.fs=1;po.threads=1;
+            const std::vector<float> jump{1, 1, 9, 1, 1, 1, 2, 3, 4, 5};
+            check(s2p::post::process(jump, {}, {}, 1, 10, po) == jump, "post: none by default");
+            po.smoothMedianFrames = 3;
+            check(s2p::post::process(jump, {}, {}, 1, 10, po) == std::vector<float>({1, 1, 1, 1, 1, 1, 2, 3, 4, 4}), "post: median before the smoothing (the ends over the end frames)");
+            po.smoothS = 3;  // then the moving mean over 3
+            const auto both = s2p::post::process(jump, {}, {}, 1, 10, po);
+            near(both[1], 1, "post: the jump gone before the mean"), near(both[7], 3, "post: the mean after the median");
+            s2p::post::Options back;s2p::post::Selection sel;std::string e;
+            check(s2p::post::fromJson(s2p::post::toJson(po, sel), back, sel, e) && back.smoothMedianFrames == 3, "post: smoothing_median_frames in the spec");
+        }
         eo.sigBaseline = 0.7, eo.winBaseline = 1.5;
         auto corrected = makeTrace(Corrected), residual = corrected;
         neo2p::baselineMaximin(residual, 1, int(f.size()), eo);

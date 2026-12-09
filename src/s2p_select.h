@@ -265,6 +265,18 @@ struct Selection {
         return true;
     }
 
+    // Many removed at once (sorted, no repeats): the rest renumbered in one pass (removed(i) for each of
+    // thousands was slow).
+    void removed(const std::vector<int>& gone) {
+        const auto below = [&gone](int k) { return int(std::lower_bound(gone.begin(), gone.end(), k) - gone.begin()); };
+        const auto isGone = [&gone](int k) { return std::binary_search(gone.begin(), gone.end(), k); };
+        std::set<int> next;
+        for (int k : chosen)
+            if (!isGone(k)) next.insert(next.end(), k - below(k));
+        chosen.swap(next);
+        active = active < 0 || isGone(active) ? -1 : active - below(active);
+        anchor = anchor < 0 || isGone(anchor) ? -1 : anchor - below(anchor);
+    }
     // Called after each removal, highest number first, so remaining ROI identities are preserved.
     void removed(int i) {
         std::set<int> next;

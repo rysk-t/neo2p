@@ -261,7 +261,7 @@ struct PlaneRun {
     std::unique_ptr<BinnedDetectionNoise> rawNoise;
     std::map<int, std::vector<int>> binInvalidCount;
     std::vector<int> invalidCount;
-    std::vector<float> mx;                   // the maximum over the bins done
+    std::vector<float> mx, mn;               // the maximum, the minimum over the bins done (mn: minImg, )
     std::vector<int> binCount;               // each bin's frames in the files
     int flushed = 0;                         // the bins done (written to binned.npy, in order)
     NpyWriter binned, movie, rawScaleBinned;
@@ -726,7 +726,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         if(motionUsed.empty()||!mt->save(motionUsed,err,true,motionRecordingFingerprint(session)))return false;
         artifacts.firstAlias(motionUsed,motionName,true);
     } else {
-        report += "motion correction: none\n";
+        report += "motion correction: none (skipped: Registration None, the frames used as recorded)\n";  // 
     }
     // Measure can succeed with a correctly sized but entirely null lane,
     // or without a table for one path. Keep the historical output values,
@@ -1093,6 +1093,16 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         std::vector<uint8_t> valid;
     };
     const bool needRawFrames=!detectOnly&&rawNoiseGuard&&std::any_of(runs.begin(),runs.end(),[](const PlaneRun& p){return p.given.empty();});
+    if(rawNoiseGuard&&o.detect.highpassTime<10){
+        // The Gaussian's pre-denoise noise reference holds (2 radius + 1) bins a plane detected (high_pass below 10): said
+        // before any file is opened, the planes with given ROIs not counted.
+        const size_t detected=size_t(std::count_if(runs.begin(),runs.end(),[](const PlaneRun& p){return p.given.empty();}));
+        const uint64_t need=BinnedDetectionNoise::bytes(px,o.detect.highpassTime)*uint64_t(detected),
+            room=2*binningMemoryBudget(o.binningTestHooks?o.binningTestHooks->availableBytes:UINT64_MAX);
+        if(need>room)
+            return err=fmt("high_pass %d: the pre-denoise noise reference needs %.1f GB for %zu planes, more than the memory free for it (%.1f GB); "
+                           "set high_pass to 10 or more, or run without denoise",o.detect.highpassTime,need/1e9,detected,room/1e9),false;
+    }
     const int floatArrays=1+int(detectOnly&&!directBins)+int(needRawFrames)+int(streamFilter&&finite.needsPrepared());
     const size_t overhead=floatArrays*sizeof(std::vector<float>)+sizeof(std::vector<uint64_t>)+sizeof(uint8_t)+
         (streamFilter?sizeof(preprocess::FilterCounts):0);
@@ -1200,6 +1210,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         return err = fmt("not enough space: %.1f GB to write, %.1f GB free on %s", needBytes / 1e9, sp.available / 1e9, u8(outDir).c_str()), false;
     const double freeAfter = ec ? -1 : (double(sp.available) - double(needBytes)) / 1e9;
 
+    // The pre-denoise noise references, allocated before any file is opened or emptied
+    for (PlaneRun& p : runs)
+        if(rawNoiseGuard&&p.given.empty())p.rawNoise=std::make_unique<BinnedDetectionNoise>(nb,px,o.detect.highpassTime);
     // The files, opened before the pass
     for (PlaneRun& p : runs) {
         fs::create_directories(p.dir, ec);
@@ -1214,7 +1227,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         p.sum.assign(px, 0.0), p.sq.assign(px, 0.0), p.binCount.assign(size_t(nb), 0), p.there.assign(size_t(T), 0);
         p.invalidCount.assign(px, 0);
         p.mx.assign(px, -std::numeric_limits<float>::infinity());
-        if(rawNoiseGuard&&p.given.empty())p.rawNoise=std::make_unique<BinnedDetectionNoise>(nb,px,o.detect.highpassTime);
+        p.mn.assign(px, std::numeric_limits<float>::infinity());
     }
 
     // The pass, a batch of frames at a time.
@@ -1416,7 +1429,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     for (size_t i = begin; i < end; ++i) {
                         const int c = frames - (invalid ? invalid[i] : 0);
                         b[i] = c ? b[i] / float(c) : std::numeric_limits<float>::quiet_NaN();
-                        if (c) p.mx[i] = std::max(p.mx[i], b[i]);
+                        if (c) p.mx[i] = std::max(p.mx[i], b[i]), p.mn[i] = std::min(p.mn[i], b[i]);
                     }
                 });
                 if(p.rawNoise){
@@ -1495,8 +1508,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         };
         std::vector<float> mean(px, 0.f);
 
-        for (float& v : p.mx)
-            if (!neo2p::core::finiteBits(v)) v = 0;
+        for (std::vector<float>* m : {&p.mx, &p.mn})
+            for (float& v : *m)
+                if (!neo2p::core::finiteBits(v)) v = 0;
         std::vector<float> sdi(px, 0.f);  // the Std image (n - 1) over every frame read
         for (size_t i = 0; i < px; ++i) {
             const double nu = p.frames - p.invalidCount[i];
@@ -1506,7 +1520,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             sdi[i] = float(std::sqrt(std::max(0.0, (p.sq[i] - nu * m * m) / (nu - 1))));
         }
         if (!writeNpy(dir / L"stdImg.npy", "<f4", {H, Wo}, sdi) || !writeNpy(dir / L"meanImg.npy", "<f4", {H, Wo}, mean) ||
-            !writeNpy(dir / L"maxImg.npy", "<f4", {H, Wo}, p.mx))
+            !writeNpy(dir / L"maxImg.npy", "<f4", {H, Wo}, p.mx) || !writeNpy(dir / L"minImg.npy", "<f4", {H, Wo}, p.mn))
             return err = "Cannot write:" + u8(dir), false;
         PlaneOutput po;
         po.plane = k, po.path = ps.path, po.channel = ps.channel, po.name = ps.name, po.bins = nb, po.referenceSeconds = refSeconds[size_t(ps.path)];

@@ -658,18 +658,55 @@ void roiStats(std::vector<RoiStat>& stat, int Ly, int Lx, const DetectOptions& o
 
 // ------------------------------------------------------------------ detection_wrapper + sparsery
 
+// suite2p's temporal high-pass for highpass_time below 10 (detection/utils.py hp_gaussian_filter; for
+// one-photon recordings): each pixel's bins less themselves smoothed by scipy's gaussian_filter1d (sigma = w bins, the
+// kernel to 4 sigma + 0.5, mode reflect: d c b a | a b c d | d c b a), its sums in double, the result a float as
+// suite2p's float32. Pixels [p0, p1) of the time-major movie.
+static void gaussianHighpass(float* mov, int nb, size_t px, size_t p0, size_t p1, int w) {
+    const double sigma = w;
+    const int radius = int(4.0 * sigma + 0.5);
+    std::vector<double> k(size_t(2 * radius + 1));
+    double sum = 0;
+    for (int x = -radius; x <= radius; ++x) sum += k[size_t(x + radius)] = std::exp(-0.5 / (sigma * sigma) * double(x) * x);
+    for (double& v : k) v /= sum;
+    const auto reflect = [nb](int i) {
+        const int period = 2 * nb;
+        int j = i % period;
+        if (j < 0) j += period;
+        return j < nb ? j : period - 1 - j;
+    };
+    constexpr size_t kBlock = 64;  // pixels at a time: their bins gathered, smoothed along time, written back
+    std::vector<float> series(size_t(nb) * kBlock);
+    std::vector<double> smooth(kBlock);
+    for (size_t b0 = p0; b0 < p1; b0 += kBlock) {
+        const size_t n = std::min(kBlock, p1 - b0);
+        for (int t = 0; t < nb; ++t) std::copy_n(mov + size_t(t) * px + b0, n, series.data() + size_t(t) * kBlock);
+        for (int t = 0; t < nb; ++t) {
+            std::fill(smooth.begin(), smooth.begin() + long(n), 0.0);
+            for (int x = -radius; x <= radius; ++x) {
+                const double kx = k[size_t(x + radius)];
+                const float* s = series.data() + size_t(reflect(t + x)) * kBlock;
+                for (size_t i = 0; i < n; ++i) smooth[i] += kx * s[i];
+            }
+            float* dst = mov + size_t(t) * px + b0;
+            for (size_t i = 0; i < n; ++i) dst[i] -= float(smooth[i]);
+        }
+    }
+}
+
 static bool highpassNoise(std::vector<float>& mov, int nb, int Lyc, int Lxc, const DetectOptions& o,
                           ThreadPool& pool, std::vector<float>& sd, std::string& err,
                           std::vector<float>* meanImg, std::vector<float>* maxProj) {
     const size_t px = size_t(Lyc) * Lxc;
     if (nb < 2 || Lyc<1 || Lxc<1 || mov.size() != size_t(nb) * px) return err = "detection: the binned movie is too short or not the size given", false;
     if (std::any_of(mov.begin(),mov.end(),[](float v){return !core::finiteBits(v);}))return err="detection: non-finite binned movie",false;
-    // meanImg, the temporal high-pass (each run of highpass_time bins less its mean), max_proj, sdmov:
+    // meanImg, the temporal high-pass (each run of highpass_time bins less its mean; below 10 bins the Gaussian
+    // above), max_proj, sdmov:
     // parallelized over pixel strips while preserving exact frame summation order per pixel.
     const int strips = std::min<int>(pool.size() * 4, std::max(1, int(px / 4096)));
     const size_t stripLen = (px + size_t(strips) - 1) / size_t(strips);
     const int w = o.highpassTime;
-    if (w < 10) return err = "detection: highpass_time < 10 (the Gaussian high-pass) is not ported", false;
+    if (w < 1) return err = "detection: highpass_time must be at least 1", false;
     if (meanImg) meanImg->assign(px, 0.f);
     if (maxProj) maxProj->assign(px, -std::numeric_limits<float>::infinity());
     sd.assign(px, 0.f);
@@ -686,7 +723,8 @@ static bool highpassNoise(std::vector<float>& mov, int nb, int Lyc, int Lxc, con
             for (size_t i = 0; i < len; ++i) mImg[i] /= float(nb);
         }
         std::vector<float> m(len);
-        for (int i0 = 0; i0 < nb; i0 += w) {
+        if (w < 10) gaussianHighpass(mov.data(), nb, px, p0, p1, w);  // (as suite2p: the Gaussian below 10 bins)
+        else for (int i0 = 0; i0 < nb; i0 += w) {
             const int n = std::min(w, nb - i0);
             std::fill(m.begin(), m.end(), 0.f);
             for (int t = i0; t < i0 + n; ++t) {
@@ -733,11 +771,58 @@ bool detectionNoiseMap(std::vector<float>& mov, int nb, int Lyc, int Lxc, const 
 }
 
 BinnedDetectionNoise::BinnedDetectionNoise(int nb, size_t pixels, int highpassTime)
-    : nb_(nb), highpass_(highpassTime), pixels_(pixels), previous_(pixels), first_(pixels),
-      blockSum_(pixels), lastCentered_(pixels), square_(pixels, 0.) {}
+    : nb_(nb), highpass_(highpassTime), pixels_(pixels), square_(pixels, 0.) {
+    if (highpass_ >= 10) {
+        previous_.resize(pixels), first_.resize(pixels), blockSum_.resize(pixels), lastCentered_.resize(pixels);
+        return;
+    }
+    if (highpass_ < 1) return;
+    const double sigma = highpass_;  // as gaussianHighpass
+    radius_ = int(4.0 * sigma + 0.5);
+    kernel_.resize(size_t(2 * radius_ + 1));
+    double sum = 0;
+    for (int x = -radius_; x <= radius_; ++x) sum += kernel_[size_t(x + radius_)] = std::exp(-0.5 / (sigma * sigma) * double(x) * x);
+    for (double& v : kernel_) v /= sum;
+    ring_.resize(size_t(2 * radius_ + 1) * pixels);
+    previous_.resize(pixels);
+    smooth_.resize(pixels);
+}
+
+// The Gaussian: bin t high-passed as soon as bins up to t + radius (or the last) are in the ring of the last 2 radius + 1
+// bins (reflect at both ends stays inside it), then its difference from bin t - 1's, the 1000-bin chunks as sparsery.
+void BinnedDetectionNoise::emitGaussian(int t) {
+    const int R = 2 * radius_ + 1;
+    const auto reflect = [this](int i) {
+        const int period = 2 * nb_;
+        int j = i % period;
+        if (j < 0) j += period;
+        return j < nb_ ? j : period - 1 - j;
+    };
+    std::fill(smooth_.begin(), smooth_.end(), 0.0);
+    for (int x = -radius_; x <= radius_; ++x) {
+        const double kx = kernel_[size_t(x + radius_)];
+        const float* s = ring_.data() + size_t(reflect(t + x) % R) * pixels_;
+        for (size_t p = 0; p < pixels_; ++p) smooth_[p] += kx * s[p];
+    }
+    const float* bin = ring_.data() + size_t(t % R) * pixels_;
+    for (size_t p = 0; p < pixels_; ++p) {
+        const float hp = bin[p] - float(smooth_[p]);
+        if (t % 1000) {
+            const double d = double(hp) - previous_[p];
+            square_[p] += d * d;
+        }
+        previous_[p] = hp;
+    }
+}
 
 bool BinnedDetectionNoise::add(const float* bin) {
-    if (!bin || highpass_ < 10 || count_ >= nb_ || !pixels_) return false;
+    if (!bin || highpass_ < 1 || count_ >= nb_ || !pixels_) return false;
+    if (highpass_ < 10) {
+        std::copy_n(bin, pixels_, ring_.data() + size_t(count_ % (2 * radius_ + 1)) * pixels_);
+        ++count_;
+        while (emitted_ < nb_ && count_ - 1 >= std::min(nb_ - 1, emitted_ + radius_)) emitGaussian(emitted_++);
+        return true;
+    }
     const int i = count_, blockStart = i / highpass_ * highpass_;
     if (i == blockStart) {
         std::copy_n(bin, pixels_, first_.data());
@@ -768,6 +853,7 @@ bool BinnedDetectionNoise::add(const float* bin) {
 
 bool BinnedDetectionNoise::finish(std::vector<float>& sd) const {
     if (count_ != nb_ || nb_ < 2) return false;
+    if (highpass_ < 10 && emitted_ != nb_) return false;
     sd.resize(pixels_);
     for (size_t p = 0; p < pixels_; ++p)
         sd[p] = core::finiteBits(square_[p]) ? std::max(1e-10f, float(std::sqrt(square_[p] / nb_))) : 0.f;

@@ -308,15 +308,20 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
         motion::ThreadPool pool(0);
         if (progress) progress->set("Motion", int(measure.size()) * T);
         std::atomic<int> done{0};
+        std::vector<int> measured;  // (those not measured said above, not in the line below)
         for (int s : measure) {
             if (cancel) break;
             std::vector<vproc::PlaneMotion> pm;
             std::string e2;
             auto frameOf = [&get, s](int t, int z, Frame& f) { return get(t, z, s, f); };
             std::atomic<int>& counter = progress ? progress->done : done;
-            if (!vproc::measureLanes(s, T, r->Z, false, o, lanes, frameOf, pool, pm, cancel, counter, e2)) continue;
+            if (!vproc::measureLanes(s, T, r->Z, false, o, lanes, frameOf, pool, pm, cancel, counter, e2)) {
+                if (!cancel) report += fmt("path %d: motion not measured (%s): its frames used as recorded\n", s, e2.c_str());  // (a skip said)
+                continue;
+            }
             mt->planes.erase(std::remove_if(mt->planes.begin(), mt->planes.end(), [s](const vproc::PlaneMotion& p) { return p.plane == s; }), mt->planes.end());
             for (vproc::PlaneMotion& p : pm) mt->planes.push_back(std::move(p));
+            measured.push_back(s);
         }
         if (cancel) return err = "Canceled", false;
         if(wrongScan)for(int s:need){
@@ -333,12 +338,13 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
         std::string e2;
         const bool saved = neo2p::ensureCacheDirectory(saveTo.parent_path(),e2)&&mt->save(saveTo, e2);
         std::string which;
-        for (int s : measure) which += fmt("%s%d", which.empty() ? "" : ",", s);
+        for (int s : measured) which += fmt("%s%d", which.empty() ? "" : ",", s);
+        if (which.empty()) which = "none";
         report += fmt("motion correction measured for path %s (%s%s, block %s px%s), %s\n", which.c_str(), mc.nonrigid ? "nonrigid" : "rigid",
                       lanes.size() > 1 ? ", lanes apart" : "", o.blockPx().c_str(), members.size() > 1 ? ", one reference for every recording" : "",
                       saved ? ("kept in " + u8(saveTo)).c_str() : ("not kept: " + e2).c_str());
     }
-    if (!mt) report += "motion correction: none\n";
+    if (!mt) report += "motion correction: none (skipped: Registration None, the frames used as recorded)\n";  // 
     const std::string used = !mt ? "" : !measure.empty() ? u8(saveTo) : u8(mf);  // the file the frames are corrected by
     src = s2p::Source{};
     src.recording = u8(r->firstFile());
