@@ -1,6 +1,6 @@
 # Benchmark
 
-Measured on 2026-12-08 and 09 with neo2p v0.9.0 (the Windows download) on two public recordings and one Windows PC. Each time is the median of three runs (the file cache warm), all cores.
+Measured on 2026-12-08 and 09 with neo2p v0.9.0 (the Windows download) on two public recordings and one Windows PC. Each time is the median of three runs (the file cache warm), all cores, unless said otherwise.
 
 ## The recordings
 
@@ -24,7 +24,7 @@ neo2p runs on the CPU alone. The Windows download is built without Intel MKL (it
 
 Motion correction alone, nonrigid, by `tools/compare_mc_suite2p.py`, against suite2p 1.1.0's registration (default settings, no detection, without its registration metrics) on its GPU and on the CPU. suite2p was run on the GPU and on the CPU in turn, three rounds (2026-12-08); neo2p, three rounds (2026-12-09).
 
-Each bar is in two parts: the motion correction, and the writing of the corrected movie. suite2p cannot correct without writing: it first converts the TIFFs to its binary (the second part: the command's time less its `registration` time), then corrects the binary in place (the first part, which includes writing the corrected frames back). neo2p writes the corrected movie (`data.bin`) only when asked (`--data-bin`), which an ordinary run does not; that part is drawn dashed and left out of the time at the tip. It is the difference between neo2p's pass with `data.bin` and the same pass of an ordinary run (the stages, below); neo2p's first part is the rest of its command: the motion measured, the frames corrected and binned, and the recordings opened.
+Each bar is in two parts: the motion correction, and the writing of the corrected movie. suite2p cannot correct without writing: it first converts the TIFFs to its binary (the second part: the command's time less its `registration` time), then corrects the binary in place (the first part, which includes writing the corrected frames back). neo2p writes the corrected movie (`data.bin`) only when asked (`--data-bin`), which an ordinary run does not; that part is drawn dashed and left out of the time at the tip. It is the difference between neo2p's pass with `data.bin` and the same pass of an ordinary run (`neo2p --run FOLDER OUTDIR --fs FS --mc file --motion-file MOTION.json`, the motion table from the comparison run, the default settings otherwise): 38.2 s and 21.7 s on recording 1, 7.2 s and 3.5 s on recording 2. neo2p's first part is the rest of its command: the motion measured, the frames corrected and binned, and the recordings opened.
 
 Frame corr: the frames' mean correlation with the mean image (larger is better); residual px: the motion left, from means of 20 frames phase-correlated with the mean image (smaller is better). They did not change from one round to another, and suite2p's are the same on the GPU and the CPU.
 
@@ -62,21 +62,66 @@ From one round to another: neo2p 14.8 to 18.5 s (its motion measured in 6.3 to 6
 
 ## The stages of a run
 
-`neo2p --run` of the same recordings with neo2p's motion table from above (`--mc file`), the default settings otherwise, no `data.bin`. The default settings are not tuned for these recordings, so the detection is a measure of time here, not a checked result.
+neo2p and suite2p 1.1.0 on its GPU, recording 1, by `tools/bench_stages.py` (2026-12-09). The settings are the same for both and given explicitly, not left to the defaults:
 
-| stage, seconds | recording 1 | recording 2 |
+| setting | value |
+|---|---|
+| fs | 7.65 Hz |
+| tau (the bin size and the spike deconvolution) | 1 s |
+| nbins | 5000 |
+| diameter | 12 px |
+| threshold_scaling | 1 |
+| spatial_scale | 0 (estimated) |
+| the limit of ROIs (neo2p's `maxRois`, suite2p's `max_ROIs`) | 20000 |
+| spatial_hp_detect (suite2p's `highpass_neuropil`) / high_pass | 25 px / 100 |
+| max_overlap | 0.75 |
+| neuropil (inner radius / minimum pixels / coefficient) | 2 px / 350 / 0.7 |
+| baseline | maximin (σ 10, 60 s) |
+| motion correction | nonrigid, blocks of 128 px (each tool its own method) |
+| classifier | suite2p's builtin `classifier.npy` (neo2p: the same converted to its json) |
+
+neo2p's limit of ROIs, spatial_hp_detect, max_overlap, neuropil and baseline are its defaults (its command line does not set them), checked in its `ops.json`. suite2p's limit is raised from its default of 5000 (`settings["detection"]["sparsery_settings"]["max_ROIs"]`); its registration metrics are off, as neo2p has no such step. The detection is not compared: the ROIs it finds cannot be made the same in both.
+
+### Traces and spike deconvolution of the same ROIs
+
+The 17642 ROIs neo2p's classifier took as cells in its whole run (below) are given to both. neo2p: `--rois` with the whole run's motion table (`--mc file`); it reads the TIFFs again and corrects them. suite2p: its extraction and deconvolution, the calls and timers of its pipeline, on the whole run's `data.bin` (`run_plane(stat=...)` ends in an error in 1.1.0 when the ROIs are given). The times are neo2p's `mask_trace_s` and `dcnv_s` (`ops.json`) and suite2p's `plane_times` `extraction` and `deconvolution`; neo2p then suite2p in each round, three rounds, each step's input (neo2p's TIFFs, suite2p's `data.bin`, 42 GB each) read once just before it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/benchmark_extract1_dark.svg">
+  <img src="images/benchmark_extract1.svg" alt="Traces and spike deconvolution of the same 17642 ROIs, recording 1: neo2p (CPU only) traces 29.1 s, spike deconvolution 0.54 s; suite2p 1.1.0 on the GPU traces 254.5 s, spike deconvolution 2.03 s">
+</picture>
+
+| | traces, s | spike deconvolution, s |
 |---|---|---|
-| motion table read | 1.2 | 0.3 |
-| the pass: the frames corrected and binned for the detection | 21.7 | 3.5 |
-| detection | 49.9 | 3.3 |
-| traces (the recording read again) | 30.7 | 7.6 |
-| spike deconvolution | 0.5 | 0.3 |
-| the rest (the recordings opened, the scan direction checked, the results written) | 9.7 | 2.0 |
-| **whole run** | **113.7** (112.7 to 124.4) | **17.0** (16.8 to 17.1) |
-| ROIs found (cells) | 19813 (17642) | 3225 (401) |
+| neo2p (CPU only) | 29.1 (28.8 to 29.2) | 0.54 (0.49 to 0.55) |
+| suite2p 1.1.0, GPU (CUDA) | 254.5 (247.9 to 265.6) | 2.03 (1.98 to 2.15) |
+
+They read different inputs: neo2p the TIFFs, suite2p its corrected binary, each the way the tool ordinarily runs. suite2p is given neo2p's pixels with the weight 1 (`lam`), as neo2p's `--rois` does not read the weights; the traces are then a little different from an ordinary run's, not their time. neo2p's spike deconvolution, too short to see at the chart's scale, is drawn 4 px wide.
+
+### The whole run (a reference)
+
+`neo2p --run` (the motion measured, no `data.bin`) and suite2p's whole pipeline (the TIFFs converted to its binary, registration, detection, extraction, classification, deconvolution), the TIFFs read once just before each. Two runs each; the second is shown. In the first, neo2p's pass took 35.1 s (24.7 s in the second, 18.5 to 25.7 s in the rounds above) and its whole run 162.4 s; suite2p's took 1191.7 s. Both found the same ROIs and cells in the two runs. The two tools divide the stages a little differently; the table says what each stage holds.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/benchmark_stages1_dark.svg">
+  <img src="images/benchmark_stages1.svg" alt="The whole run, recording 1, the second of two runs each: neo2p (CPU only) 148.5 s: motion correction 49.4 s, detection 58.3 s, traces 30.8 s, deconvolution and classification 3.5 s, the rest 6.7 s; 19813 ROIs, 17642 cells. suite2p 1.1.0 on the GPU 1170.1 s: TIFF to binary 159.7 s, motion correction 225.3 s, detection 527.4 s, traces 255.4 s, deconvolution and classification 2.3 s; 19809 ROIs, 17461 cells">
+</picture>
+
+| stage, seconds | neo2p (CPU only) | suite2p 1.1.0, GPU (CUDA) |
+|---|---|---|
+| the TIFFs converted to a binary | - (none) | 159.7 (the command less its `plane_times` steps: the conversion and about 2 s outside the steps) |
+| motion correction | 49.4: the motion measured 24.7, the pass (the frames corrected and binned for the detection) 24.7 | 225.3: registration (the corrected frames written back) |
+| detection | 58.3 | 527.4 (the binning included) |
+| traces | 30.8 (the recording read again) | 255.4 (from its binary) |
+| spike deconvolution, classification | 3.5 (deconvolution 0.5; the results written) | 2.3 (deconvolution 2.2) |
+| the rest (the recordings opened, the scan direction checked) | 6.7 | - |
+| **whole run** | **148.5** | **1170.1** |
+| ROIs found (cells) | 19813 (17642) | 19809 (17461) |
+
+A stage too short to see at the chart's scale (spike deconvolution and classification) is drawn 4 px wide. neo2p's detection reached the limit of 20000 (its warning in `run.txt`), and suite2p found about as many. With a motion table already measured (`--mc file`), neo2p leaves out the motion measured.
 
 ## Making these again
 
 - Motion correction: `python tools/compare_mc_suite2p.py FOLDER WORK --fs FS --neo2p PATH/neo2p` in the Python environment where suite2p 1.1.0 is installed, FOLDER holding the recording's TIFFs (FS 7.65 and 29.965): once with `--skip-suite2p` and once each with `--skip-neo2p --suite2p-device cuda` / `cpu`, in turn, three rounds.
-- The stages: `neo2p --run FOLDER OUTDIR --fs FS --mc file --motion-file MOTION.json`, MOTION.json being the motion table a neo2p comparison run wrote; the times are at the end of `OUTDIR/run.txt`.
+- The stages: `python tools/bench_stages.py FOLDER WORK --fs 7.65 --neo2p PATH/neo2p --classifier PATH/neo2p_classifier.json` in the same environment (torch with CUDA), the classifier being suite2p's converted by `tools/suite2p_classifier.py`; every step's times go to `WORK/stages.json`, and a step already there is not run again.
 - The charts in `docs/images/` summarize the measurements in the tables above (`python tools/plot_benchmark.py`).
