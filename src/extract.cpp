@@ -19,6 +19,10 @@
 
 #include <nlohmann/json.hpp>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "motion_correct.h"
 #include "neo2p_suite2p_classifier.h"  // (CMakeLists.txt: res/suite2p_classifier.json)
 #include "s2p_math.h"
@@ -237,7 +241,107 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
     });
 }
 
-void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, int threads, std::vector<float>& F, std::vector<float>& Fneu) {
+namespace {
+
+// Exact neuropil sums (2026-12-09). When every finite value of a frame is a multiple of 1/4 within a bound (the frames
+// of a recording stored as integers are: warped to int16, less an integer zero level; halves and quarters when 2 or 4
+// columns are averaged), the sum of any of its pixels in double is exact whatever the order they are added in: every
+// partial sum is a multiple of 1/4 far below 2^53. Such a frame's neuropil is summed as integers, 8 pixels at a time,
+// to the very bits the loop in the list's order gives; a frame with any other value (filtered, aligned, a float
+// recording) is summed in the list's order as before. F, weighted by lam, is always summed in the list's order.
+
+// The neuropil pixels of all ROIs as blocks of 8 consecutive pixels (the first pixel, and which of the 8 are the
+// ROI's: bit i for pixel first + i), ROI after ROI in the order given. A pixel listed twice starts a block, so it counts
+// twice as in the list.
+struct NeuropilBlocks {
+    std::vector<uint32_t> first;
+    std::vector<uint8_t> bits;
+    std::vector<size_t> begin;  // ROI order[i]'s blocks: [begin[i], begin[i + 1])
+    size_t most = 0;            // the most blocks of one ROI
+};
+
+[[maybe_unused]] NeuropilBlocks neuropilBlocks(const std::vector<std::vector<uint32_t>>& neuropil, const std::vector<uint32_t>& order) {
+    NeuropilBlocks b;
+    b.begin.reserve(neuropil.size() + 1);
+    for (const uint32_t roi : order) {
+        const auto& np = neuropil[roi];
+        b.begin.push_back(b.first.size());
+        uint32_t start = 0;
+        unsigned bits = 0;
+        for (const uint32_t p : np) {
+            const uint32_t d = p - start;  // (unsigned: a pixel before start is not within 8 of it)
+            if (bits && d < 8 && !(bits >> d & 1)) {
+                bits |= 1u << d;
+                continue;
+            }
+            if (bits) b.first.push_back(start), b.bits.push_back(uint8_t(bits));
+            start = p, bits = 1;
+        }
+        if (bits) b.first.push_back(start), b.bits.push_back(uint8_t(bits));
+        b.most = std::max(b.most, b.first.size() - b.begin.back());
+    }
+    b.begin.push_back(b.first.size());
+    return b;
+}
+
+#if defined(__AVX2__)
+// Whether every finite value of f is a multiple of 1/4 with |f| <= bound. (Only finite values reach the float
+// comparisons: the compiler may assume there are no others.)
+bool quarterFrame(const float* f, size_t px, float bound) {
+    const __m256 four = _mm256_set1_ps(4.f), limit = _mm256_set1_ps(bound);
+    const __m256 magnitude = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256i exponent = _mm256_set1_epi32(0x7f800000);
+    size_t i = 0;
+    for (; i + 8 <= px; i += 8) {
+        const __m256 v = _mm256_loadu_ps(f + i);
+        const __m256i other = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exponent), exponent);
+        const __m256 finite = _mm256_andnot_ps(_mm256_castsi256_ps(other), v);  // 0 for NaN and Inf
+        const __m256 small = _mm256_cmp_ps(_mm256_and_ps(finite, magnitude), limit, _CMP_LE_OQ);
+        const __m256 q = _mm256_mul_ps(_mm256_and_ps(finite, small), four);
+        const __m256 whole = _mm256_cmp_ps(_mm256_round_ps(q, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), q, _CMP_EQ_OQ);
+        if (_mm256_movemask_ps(_mm256_and_ps(small, whole)) != 0xff) return false;
+    }
+    for (; i < px; ++i) {
+        if (!neo2p::core::finiteBits(f[i])) continue;
+        if (!(std::fabs(f[i]) <= bound)) return false;
+        const float q = f[i] * 4.f;
+        if (q != std::trunc(q)) return false;
+    }
+    return true;
+}
+
+// The sum of the finite pixels of nb blocks in a frame quarterFrame() accepted, and how many they are. Reads up to 7
+// floats after a block's last pixel (the frame buffers are 8 floats longer than the image). A lane adds at most nb
+// values of at most 4 bound: within int32 by the bound extractTraces() gives.
+inline void quarterSum(const float* f, const uint32_t* first, const uint8_t* bits, size_t nb, double& sum, size_t& count) {
+    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i exponent = _mm256_set1_epi32(0x7f800000);
+    const __m256 four = _mm256_set1_ps(4.f);
+    __m256i acc = _mm256_setzero_si256(), cnt = _mm256_setzero_si256();
+    for (size_t b = 0; b < nb; ++b) {
+        const __m256 v = _mm256_loadu_ps(f + first[b]);
+        const __m256i in = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(bits[b]), bit), bit);
+        const __m256i other = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exponent), exponent);
+        const __m256i use = _mm256_andnot_si256(other, in);
+        acc = _mm256_add_epi32(acc, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_and_ps(v, _mm256_castsi256_ps(use)), four)));
+        cnt = _mm256_sub_epi32(cnt, use);
+    }
+    const __m256i wide = _mm256_add_epi64(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc)),
+                                          _mm256_cvtepi32_epi64(_mm256_extracti128_si256(acc, 1)));
+    const __m256i many = _mm256_add_epi64(_mm256_cvtepu32_epi64(_mm256_castsi256_si128(cnt)),
+                                          _mm256_cvtepu32_epi64(_mm256_extracti128_si256(cnt, 1)));
+    alignas(32) int64_t s[4], c[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(s), wide);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(c), many);
+    sum = double(s[0] + s[1] + s[2] + s[3]) * 0.25;
+    count = size_t(c[0] + c[1] + c[2] + c[3]);
+}
+#endif
+
+}  // namespace
+
+void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, int threads, std::vector<float>& F, std::vector<float>& Fneu,
+                   bool exactSums) {
     const size_t n = m.cell.size();
     F.assign(n * size_t(T), std::numeric_limits<float>::quiet_NaN());
     Fneu.assign(n * size_t(T), std::numeric_limits<float>::quiet_NaN());
@@ -263,6 +367,24 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
         }
         runs.push_back({s, len});
     }
+    // The ROIs by their first pixel in the image, each frame's sums taken in that order: ROIs after one another read rows
+    // near one another, which are then in the cache (in the order found they are anywhere in the image).
+    std::vector<uint32_t> order(n), firstPixel(n, 0);
+    for (size_t k = 0; k < n; ++k) {
+        order[k] = uint32_t(k);
+        const auto& list = m.neuropil[k].empty() ? m.cell[k] : m.neuropil[k];
+        if (!list.empty()) firstPixel[k] = *std::min_element(list.begin(), list.end());
+    }
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return firstPixel[a] < firstPixel[b]; });
+#if defined(__AVX2__)
+    const NeuropilBlocks blocks = exactSums ? neuropilBlocks(m.neuropil, order) : NeuropilBlocks{};
+    // the largest |v| of a frame summed as integers: 4 |v| within 2^24, and a lane of quarterSum() within int32
+    const float bound = blocks.most ? float(std::min<uint64_t>(uint64_t(1) << 24, uint64_t(0x7fffffff) / blocks.most)) / 4 : 0.f;
+    auto exactFrame = [&](const float* buf) { return bound > 0 && quarterFrame(buf, px, bound); };
+#else
+    (void)exactSums;
+    auto exactFrame = [](const float*) { return false; };
+#endif
     ThreadPool pool(threads);
     const int K = pool.size();
     std::atomic<int> next{0};
@@ -274,11 +396,14 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
     constexpr size_t kQuadBudget = size_t(128) << 20;
     const bool quad = size_t(K) * 4 * px * sizeof(float) <= kQuadBudget;
     pool.run(K, [&](int) {
-        std::vector<float> buf0(px), buf1, buf2, buf3;
-        if (quad) buf1.resize(px), buf2.resize(px), buf3.resize(px);
-        auto extract = [&](int t, const auto& frames) {
+        const size_t padded = px + 8;  // (quarterSum() reads past a block's pixels)
+        std::vector<float> buf0(padded), buf1, buf2, buf3;
+        if (quad) buf1.resize(padded), buf2.resize(padded), buf3.resize(padded);
+        // exact: exactFrame() of every frame of frames (their neuropil summed as integers)
+        auto extract = [&](int t, const auto& frames, [[maybe_unused]] bool exact) {
             constexpr size_t lanes = std::tuple_size_v<std::decay_t<decltype(frames)>>;
-            for (size_t k = 0; k < n; ++k) {
+            for (size_t at = 0; at < n; ++at) {
+                const size_t k = order[at];
                 double sum[lanes]{}, weights[lanes]{}, neuropil[lanes]{};
                 size_t cells[lanes]{}, counts[lanes]{};
                 for (size_t i = 0; i < m.cell[k].size(); ++i) {
@@ -293,6 +418,13 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
                         }
                     }
                 }
+#if defined(__AVX2__)
+                if (exact) {
+                    const size_t b0 = blocks.begin[at], nb = blocks.begin[at + 1] - b0;
+                    for (size_t j = 0; j < lanes; ++j)
+                        quarterSum(frames[j], blocks.first.data() + b0, blocks.bits.data() + b0, nb, neuropil[j], counts[j]);
+                } else
+#endif
                 for (const Run& r : npRuns[k])
                     for (uint32_t i = 0; i < r.len; ++i)
                         for (size_t j = 0; j < lanes; ++j) {
@@ -308,26 +440,32 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
                 }
             }
         };
-        auto singleFrame = [&](int t, const float* buf) { extract(t, std::array<const float*, 1>{buf}); };
+        auto singleFrame = [&](int t, const float* buf, bool exact) { extract(t, std::array<const float*, 1>{buf}, exact); };
+        // A frame summed as integers is taken alone (2026-12-09: four at once were slower then, their four buffers not in
+        // the cache together), and after one the frames are read one at a time until one is not.
+        bool alone = false;
         for (int t0; (t0 = next.fetch_add(kRun)) < T;) {
             const int tEnd = std::min(T, t0 + kRun);
-            int t = t0;
-            for (; quad && t + 4 <= tEnd; t += 4) {
-                const bool ok0 = frame(t, buf0.data());
-                const bool ok1 = frame(t + 1, buf1.data());
-                const bool ok2 = frame(t + 2, buf2.data());
-                const bool ok3 = frame(t + 3, buf3.data());
-                if (ok0 && ok1 && ok2 && ok3) {
-                    extract(t, std::array<const float*, 4>{buf0.data(), buf1.data(), buf2.data(), buf3.data()});
+            for (int t = t0; t < tEnd;) {
+                if (quad && !alone && t + 4 <= tEnd) {
+                    const bool ok0 = frame(t, buf0.data()), exact0 = ok0 && exactFrame(buf0.data());
+                    const bool ok1 = frame(t + 1, buf1.data()), exact1 = ok1 && exactFrame(buf1.data());
+                    const bool ok2 = frame(t + 2, buf2.data()), exact2 = ok2 && exactFrame(buf2.data());
+                    const bool ok3 = frame(t + 3, buf3.data()), exact3 = ok3 && exactFrame(buf3.data());
+                    alone = exact0 || exact1 || exact2 || exact3;
+                    if (ok0 && ok1 && ok2 && ok3 && !alone) {
+                        extract(t, std::array<const float*, 4>{buf0.data(), buf1.data(), buf2.data(), buf3.data()}, false);
+                    } else {
+                        if (ok0) singleFrame(t, buf0.data(), exact0);
+                        if (ok1) singleFrame(t + 1, buf1.data(), exact1);
+                        if (ok2) singleFrame(t + 2, buf2.data(), exact2);
+                        if (ok3) singleFrame(t + 3, buf3.data(), exact3);
+                    }
+                    t += 4;
                 } else {
-                    if (ok0) singleFrame(t, buf0.data());
-                    if (ok1) singleFrame(t + 1, buf1.data());
-                    if (ok2) singleFrame(t + 2, buf2.data());
-                    if (ok3) singleFrame(t + 3, buf3.data());
+                    if (frame(t, buf0.data())) singleFrame(t, buf0.data(), alone = exactFrame(buf0.data()));
+                    ++t;
                 }
-            }
-            for (; t < tEnd; ++t) {
-                if (frame(t, buf0.data())) singleFrame(t, buf0.data());
             }
         }
     });

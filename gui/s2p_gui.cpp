@@ -298,6 +298,7 @@ public:
         if (!s2pview::inspectSession(next, info, err)) return void(sessionErr_ = err);
         sessionErr_.clear();
         prepPath_.clear(); prepSummary_.clear(); prepErr_.clear(); prepInput_.clear(); handoff_.clear(), handoffAt_ = -10;
+        if (session_ != next) ro_.detectArea = {}, areaDraft_.clear();  // (an area is its recordings' own)
         session_ = next;
         s2pview::keepOnlyMembers(session_);  // the others' files let go
         const bool samePlanes = info.planes.size() == info_.planes.size();
@@ -332,6 +333,7 @@ public:
     void frame(float scale) {
         scale_ = scale;
         pollJob();
+        applyAreaDemo();
         traceCache_.beginFrame();
         struct EndTraceFrame {
             scatter_trace::DisplayCache& cache;
@@ -374,6 +376,7 @@ public:
         }
         ImGui::End();
         quickConfigWindow();
+        areaWindow();
     }
 
 private:
@@ -533,6 +536,7 @@ private:
             if(preset&&saved.value("xSquare",false))xb=info_.scaleKnown?squareXbin():1;
             auto j=preset?neo2p::presetGeometry(saved,info_.scaleKnown,info_.umPerPxX*std::abs(xb),umY()):saved;
             j["xbin"]=xb;neo2p::readSignalSettings(j,o,xb);
+            if(!preset&&!saved.contains("detectArea"))o.detectArea={};  // (a run from before the area: the whole image)
             if(j.contains("registration")){
                 const auto& m=j.at("registration");mc.mode=m.at("mode");mc.nonrigid=m.at("nonrigid");
                 mc.block=m.at("block");mc.blockUm=m.at("blockUm");
@@ -879,6 +883,245 @@ private:
         ImGui::End();
     }
 
+    // ---- Define area (「ROIをとるためのROI」, a stage after the motion correction): the area ROIs are
+    // looked for in, drawn on an image; kept in ro_.detectArea as fractions of the image (the same after x is binned)
+    // and handed to the run, which detects inside it from the start (detect.h: DetectArea). The image: the result shown
+    // (its mean or max image, motion-corrected), else the mean of 100 frames, corrected when the recording has a cached
+    // motion table. The margins (Detection) are drawn too: the detection reads the area inside them.
+    struct AreaStatus { std::string key, text, error; double fraction = 1; };
+    int runW() const { return std::max(1, info_.W / std::max(1, std::abs(xbin_))); }
+    const AreaStatus& areaStatus() {
+        const int w = runW(), h = std::max(1, info_.H);
+        std::string key = nlohmann::json{ro_.detectArea.polygons, ro_.margin, w, h}.dump();
+        if (key != areaStatus_.key) {
+            AreaStatus s;
+            s.key = std::move(key);
+            neo2p::DetectRegion region;
+            std::string err;
+            if (w >= 16 && h >= 16) {
+                if (neo2p::detectRegion(h, w, 0, 0, ro_.margin, ro_.detectArea, region, err)) s.fraction = region.fraction;
+                else s.error = err;
+            }
+            const size_t n = ro_.detectArea.polygons.size();
+            s.text = n ? fmt("%d polygon%s: %.1f%% of the image", int(n), n > 1 ? "s" : "", 100 * s.fraction) : std::string("Whole image");
+            areaStatus_ = std::move(s);
+        }
+        return areaStatus_;
+    }
+    void areaImage(const std::vector<float>& image, int w, int h, double ux, double uy, const std::string& label) {
+        if (w <= 0 || h <= 0 || image.size() != size_t(w) * h) return;
+        std::vector<uint32_t> pixels;
+        grayscale(image, pixels, image.size(), .01, .995, 1.f);
+        areaTex_.upload(pixels, w, h);
+        areaW_ = w, areaH_ = h, areaUx_ = ux, areaUy_ = uy, areaImageLabel_ = label;
+    }
+    bool areaResultImage(int which) {  // the result shown: 0 its mean image, 1 its max image
+        double ux = 1, uy = 1;
+        pdUm(ux, uy);
+        const auto& image = which == 1 ? pd_.maxImg : pd_.meanImg;
+        if (pd_.W <= 0 || image.size() != size_t(pd_.W) * pd_.H) return false;
+        areaImage(image, pd_.W, pd_.H, ux, uy, which == 1 ? "Max image of the result shown (motion-corrected)" : "Mean image of the result shown (motion-corrected)");
+        return true;
+    }
+    // Offscreen-only demo hook for automated pictures of Define area (as NEO2P_WAND_DEMO: never writes to disk).
+    // NEO2P_AREA_DEMO: "poly=x,y,x,y,...;poly=...;draft=x,y,x,y,...;margins=t,b,l,r;tool=0|1;image=0|1" (fractions of
+    // the image); the window opened (open=0: not), its category too. clicks=x,y,x,y,... and drag=x0,y0,x1,y1: the left
+    // button's clicks and one drag on the image, fed to ImGui one event a frame (the window's own handling is what runs).
+    void applyAreaDemo() {
+        if (areaDemoDone_) return;
+        areaDemoDone_ = true;
+        const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN");
+        const wchar_t* specW = _wgetenv(L"NEO2P_AREA_DEMO");
+        if (!off || !*off || !specW || !*specW) return;
+        const std::string spec = fs::path(specW).u8string();
+        std::vector<std::array<double, 2>> draft;
+        bool show = true;
+        for (size_t pos = 0; pos < spec.size();) {
+            size_t end = spec.find(';', pos);
+            if (end == std::string::npos) end = spec.size();
+            const std::string tok = spec.substr(pos, end - pos);
+            pos = end + 1;
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+            std::vector<std::array<double, 2>> polygon;
+            if (k == "poly" && neo2p::parseDetectPolygon(v, polygon)) ro_.detectArea.polygons.push_back(std::move(polygon));
+            else if (k == "draft" && neo2p::parseDetectPolygon(v, polygon)) draft = std::move(polygon);
+            else if (k == "margins") std::sscanf(v.c_str(), "%d,%d,%d,%d", &ro_.margin[0], &ro_.margin[1], &ro_.margin[2], &ro_.margin[3]);
+            else if (k == "tool") areaTool_ = std::clamp(std::atoi(v.c_str()), 0, 1);
+            else if (k == "image") areaImage_ = std::clamp(std::atoi(v.c_str()), 0, 1);
+            else if (k == "open") show = std::atoi(v.c_str()) != 0;
+            else if (k == "clicks" || k == "drag") {
+                std::vector<double> n;
+                for (size_t a = 0; a < v.size();) {
+                    size_t b = v.find(',', a);
+                    if (b == std::string::npos) b = v.size();
+                    n.push_back(std::atof(v.substr(a, b - a).c_str()));
+                    a = b + 1;
+                }
+                for (size_t i = 0; i + 1 < n.size(); i += 2) {
+                    areaDemoEvents_.push_back({0., n[i], n[i + 1]});
+                    if (k == "clicks") areaDemoEvents_.push_back({1., 0., 0.}), areaDemoEvents_.push_back({2., 0., 0.});
+                    else areaDemoEvents_.push_back({i ? 2. : 1., 0., 0.});
+                }
+            }
+        }
+        areaDemo_ = true;
+        if (show) openArea();
+        areaDraft_ = std::move(draft);
+    }
+    void openArea() {
+        areaOpen_ = true, areaDown_ = false, areaAwaitPreview_ = false, areaSession_ = session_;
+        areaDraft_.clear(), areaView_.reset();
+        areaTex_.release(), areaW_ = areaH_ = 0, areaFromResult_ = false;
+        if (areaResultImage(areaImage_) || areaResultImage(areaImage_ = 0)) areaFromResult_ = true;
+        else if (!job_.joinable()) areaAwaitPreview_ = true, startPreview(true);
+    }
+    void areaWindow() {
+        if (!areaOpen_) return;
+        {  // first beside the settings, which stay in view (the margins are set there)
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + (leftHidden_ ? 0.f : leftW_ * scale_) + 24 * scale_, vp->WorkPos.y + 48 * scale_), ImGuiCond_FirstUseEver);
+        }
+        ImGui::SetNextWindowSize(ImVec2(760 * scale_, 840 * scale_), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("Define area", &areaOpen_)) { ImGui::End(); return; }
+        auto& polygons = ro_.detectArea.polygons;
+        const bool locked = historyViewing() || job_.joinable() || areaSession_ != session_;  // shown, not changed
+        const auto close = [&] {
+            if (areaDraft_.size() >= 3) polygons.push_back(areaDraft_);
+            areaDraft_.clear();
+        };
+        ImGui::BeginDisabled(locked);
+        ImGui::RadioButton("Polygon", &areaTool_, 0);
+        tip("Click the corners; close with a click on the first corner, a double-click, Enter or a right-click. Esc: this polygon away.",
+            "角をクリックしていく。最初の角をクリック、ダブルクリック、Enter、右クリックのどれかで閉じる。Esc: 描きかけを消す");
+        ImGui::SameLine();
+        ImGui::RadioButton("Rectangle", &areaTool_, 1);
+        tip("Drag from one corner to the opposite one.", "角から対角までドラッグする");
+        if (areaTool_ == 1) areaDraft_.clear();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(areaDraft_.empty() && polygons.empty());
+        if (ImGui::Button("Undo##area")) {
+            if (!areaDraft_.empty()) areaDraft_.pop_back();
+            else polygons.pop_back();
+        }
+        tip("The last corner, or the last polygon, away.", "最後の角、または最後の多角形を取り消す");
+        ImGui::SameLine();
+        if (ImGui::Button("Clear##area")) polygons.clear(), areaDraft_.clear();
+        tip("No area: ROIs are looked for in the whole image again.", "領域なしに戻す (画像全体で検出)");
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if (areaFromResult_ && pd_.maxImg.size() == size_t(pd_.W) * pd_.H && pd_.W > 0) {
+            ImGui::SameLine();
+            int which = areaImage_;
+            ImGui::SetNextItemWidth(90 * scale_);
+            if (ImGui::Combo("##areaimagekind", &which, "Mean\0Max\0") && areaResultImage(which)) areaImage_ = which;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Reset view##area")) areaView_.reset();
+        const AreaStatus& status = areaStatus();
+        if (areaTex_.srv) {
+            ImGui::TextDisabled("%s", areaImageLabel_.c_str());
+            const float below = 3.2f * ImGui::GetTextLineHeightWithSpacing();
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            const auto fit = s2p::curation::View::fit(areaW_, areaH_, areaUx_, areaUy_, std::max(64.f, avail.x), std::max(64.f, avail.y - below));
+            const float w = float(fit.x), h = float(fit.y);
+            const ImVec2 p = ImGui::GetCursorScreenPos(), m = ImGui::GetMousePos();
+            ImGui::InvisibleButton("##areaimage", ImVec2(w, h), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+            ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+            const bool hovered = ImGui::IsItemHovered();
+            const auto& io = ImGui::GetIO();
+            if (hovered && io.MouseWheel != 0) areaView_.wheel(io.MouseWheel, (m.x - p.x) / w, (m.y - p.y) / h);
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.f) && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0))
+                areaView_.pan(io.MouseDelta.x / w, io.MouseDelta.y / h);
+            const auto fraction = [&](const ImVec2& s) {  // the screen's point as a fraction of the image
+                return std::array<double, 2>{std::clamp(areaView_.u((s.x - p.x) / w), 0.0, 1.0), std::clamp(areaView_.v((s.y - p.y) / h), 0.0, 1.0)};
+            };
+            const auto screen = [&](const std::array<double, 2>& f) {
+                return ImVec2(p.x + float((f[0] - areaView_.x) * areaView_.zoom * w), p.y + float((f[1] - areaView_.y) * areaView_.zoom * h));
+            };
+            const std::array<double, 2> at = fraction(m);
+            if (!locked) {
+                if (areaTool_ == 0) {
+                    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        bool atFirst = false;
+                        if (areaDraft_.size() >= 3) {
+                            const ImVec2 first = screen(areaDraft_.front());
+                            atFirst = std::hypot(first.x - m.x, first.y - m.y) < 8 * scale_;
+                        }
+                        if (atFirst || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) close();
+                        else areaDraft_.push_back(at);
+                    } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !areaDraft_.empty()) close();
+                    if (!areaDraft_.empty() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !io.WantTextInput) {
+                        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) areaDraft_.clear();
+                        else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) close();
+                    }
+                } else {
+                    if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) areaDown_ = true, areaStart_ = m, areaRectFrom_ = at;
+                    if (areaDown_ && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                        if (std::abs(m.x - areaStart_.x) >= 4 * scale_ && std::abs(m.y - areaStart_.y) >= 4 * scale_) {
+                            const double x0 = std::min(areaRectFrom_[0], at[0]), x1 = std::max(areaRectFrom_[0], at[0]);
+                            const double y0 = std::min(areaRectFrom_[1], at[1]), y1 = std::max(areaRectFrom_[1], at[1]);
+                            polygons.push_back({{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}});
+                        }
+                        areaDown_ = false;
+                    }
+                }
+            }
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) areaDown_ = false;
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(p, ImVec2(p.x + w, p.y + h), true);
+            draw->AddImage(ImTextureID(areaTex_.srv), p, ImVec2(p.x + w, p.y + h), ImVec2(float(areaView_.x), float(areaView_.y)),
+                           ImVec2(float(areaView_.u(1)), float(areaView_.v(1))));
+            // the margins (Detection): what they leave out darker, their rectangle outlined
+            const double mt = ro_.margin[0] / double(std::max(1, info_.H)), mb = ro_.margin[1] / double(std::max(1, info_.H));
+            const double ml = ro_.margin[2] / double(runW()), mr = ro_.margin[3] / double(runW());
+            if (mt > 0 || mb > 0 || ml > 0 || mr > 0) {
+                const ImVec2 o0 = screen({0., 0.}), o1 = screen({1., 1.}), i0 = screen({ml, mt}), i1 = screen({1 - mr, 1 - mb});
+                const ImU32 dark = IM_COL32(0, 0, 0, 120), line = IM_COL32(255, 150, 40, 255);
+                draw->AddRectFilled(o0, ImVec2(o1.x, i0.y), dark);
+                draw->AddRectFilled(ImVec2(o0.x, i1.y), o1, dark);
+                draw->AddRectFilled(ImVec2(o0.x, i0.y), ImVec2(i0.x, i1.y), dark);
+                draw->AddRectFilled(ImVec2(i1.x, i0.y), ImVec2(o1.x, i1.y), dark);
+                draw->AddRect(i0, i1, line, 0, 0, 1.5f * scale_);
+            }
+            const ImU32 edge = IM_COL32(90, 220, 255, 255), fill = IM_COL32(90, 220, 255, 45);
+            std::vector<ImVec2> pts;
+            for (const auto& polygon : polygons) {
+                pts.clear();
+                for (const auto& v : polygon) pts.push_back(screen(v));
+                if (pts.size() >= 3) draw->AddConcavePolyFilled(pts.data(), int(pts.size()), fill);
+                draw->AddPolyline(pts.data(), int(pts.size()), edge, ImDrawFlags_Closed, 2.f * scale_);
+            }
+            if (!areaDraft_.empty()) {  // the polygon being drawn, and its next side to the pointer
+                pts.clear();
+                for (const auto& v : areaDraft_) pts.push_back(screen(v));
+                if (hovered && !locked) pts.push_back(m);
+                draw->AddPolyline(pts.data(), int(pts.size()), IM_COL32(255, 235, 90, 255), ImDrawFlags_None, 2.f * scale_);
+                for (size_t i = 0; i < areaDraft_.size(); ++i)
+                    draw->AddCircleFilled(screen(areaDraft_[i]), (i ? 3.f : 5.f) * scale_, IM_COL32(255, 235, 90, 255));
+            }
+            if (areaDown_ && areaTool_ == 1 && !locked) draw->AddRect(screen(areaRectFrom_), screen(at), IM_COL32(255, 235, 90, 255), 0, 0, 2.f * scale_);
+            draw->PopClipRect();
+            if (areaDemoAt_ < areaDemoEvents_.size() && ++areaDemoWait_ > 10 && areaDemoWait_ % 3 == 0) {  // (applyAreaDemo)
+                const auto& e = areaDemoEvents_[areaDemoAt_++];
+                if (e[0] == 0) {
+                    const ImVec2 s = screen({e[1], e[2]});
+                    ImGui::GetIO().AddMousePosEvent(s.x, s.y);
+                } else ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, e[0] == 1);
+            }
+        } else {
+            ImGui::TextWrapped("%s", areaAwaitPreview_ ? "Loading a sampled mean image..." : "No image available (a run in progress, or the frames cannot be read).");
+        }
+        if (!status.error.empty()) ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", status.error.c_str());
+        else ImGui::Text("%s%s", status.text.c_str(), polygons.empty() ? ": ROIs are looked for everywhere (inside the margins)" : ", ROIs are looked for there only");
+        ImGui::TextDisabled("%s", gui::scanText("Wheel: zoom. Middle-drag: pan. Orange: the margins (Detection). The motion's edges are left out at Run.",
+                                                 "ホイール: 拡大。中ボタンのドラッグ: 移動。橙: margins (Detection)。揺れ補正の縁は Run のときに除かれる"));
+        if (locked) ImGui::TextDisabled("%s", gui::scanText("Shown only: a past run is selected, a job is running, or the recordings changed (open it again).",
+                                                             "表示のみ: 過去の Run を選択中、処理中、または記録の選択が変わった (開き直す)"));
+        ImGui::End();
+    }
+
     void settings() {
         historyControls();
         if(historyViewing()&&!selectedEntry_.contains("settings"))return;
@@ -1125,6 +1368,25 @@ private:
             }
             ImGui::EndDisabled();
             ImGui::EndDisabled();
+        }
+        {
+            // Define area: a stage of its own between the registration and the detection
+            const AreaStatus& area = areaStatus();
+            if (category("Define area", !area.error.empty() || areaDemo_)) {
+                if (!area.error.empty()) ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", area.error.c_str());
+                else ImGui::TextUnformatted(area.text.c_str());
+                if (ImGui::Button("Draw area...")) openArea();
+                tip("The area ROIs are looked for in, drawn on the (motion-corrected) image: polygons or rectangles, their union. The detection\n"
+                    "reads that area only from the start (Suite2p: no candidate and no ROI pixel outside; LCCD and NeoSoma: no cell whose middle is outside),\n"
+                    "inside the margins below (Detection) and the motion's edges. No area: the whole image. Kept with the run, not in a preset.",
+                    "ROI を探す領域を (揺れ補正後の) 画像の上に描く: 多角形か矩形、いくつ描いてもその合わせた範囲。検出ははじめからそこだけを読む\n"
+                    "(Suite2p: 領域の外には候補も ROI の画素もできない。LCCD と NeoSoma: 中心が外にある細胞を作らない)。\n"
+                    "下の margins (Detection) と揺れ補正の縁の内側で。領域なし: 画像全体。Run の設定として残り、プリセットには入らない");
+                ImGui::SameLine();
+                ImGui::BeginDisabled(ro_.detectArea.empty());
+                if (ImGui::Button("Clear##definearea")) ro_.detectArea = {}, areaDraft_.clear();
+                ImGui::EndDisabled();
+            }
         }
         if (category("Detection")) {
             const char* detectorNames[] = {"Suite2p (default)", "LCCD (fast soma)", "Hybrid (Suite2p + LCCD) (beta)", "NeoSoma (low SNR) (beta)"};
@@ -1959,6 +2221,12 @@ private:
                     rgba[i] = 0xFF000000u | (g << 16) | (g << 8) | g;
                 }
                 previewTex_[previewN_++].upload(rgba, previewW_, previewH_);
+            }
+            if(areaAwaitPreview_){
+                if(areaSession_==session_&&jobErr_.empty()&&!previewMeans_.empty())
+                    areaImage(previewMeans_.front(),previewW_,previewH_,info_.umPerPxX,info_.umPerPxY,
+                        previewCorrected_?"Mean of 100 frames (motion-corrected with the cached table)":"Mean of 100 frames (not motion-corrected: no cached motion yet)");
+                areaAwaitPreview_=false;
             }
             if(quickAwaitPreview_){
                 if(quickSession_==session_&&jobErr_.empty()&&!previewMeans_.empty())
@@ -2984,6 +3252,20 @@ private:
         }
         ImGui::GetWindowDrawList()->AddImage(ImTextureID(tex_.srv), p0, ImVec2(p0.x + w, p0.y + h),
                                            ImVec2(float(view_.x), float(view_.y)), ImVec2(float(view_.u(1)), float(view_.v(1))));
+        if (showRois_ && pd_.ops.is_object() && pd_.ops.contains("detect_area")) {  // the area this result was detected in (Define area)
+            try {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->PushClipRect(p0, ImVec2(p0.x + w, p0.y + h), true);
+                std::vector<ImVec2> pts;
+                for (const auto& polygon : pd_.ops.at("detect_area").get<std::vector<std::vector<std::array<double, 2>>>>()) {
+                    pts.clear();
+                    for (const auto& v : polygon) pts.push_back(imgToScreen(ImVec2(float(v[0] * pd_.W), float(v[1] * pd_.H)), p0, w, h));
+                    dl->AddPolyline(pts.data(), int(pts.size()), IM_COL32(90, 220, 255, 190), ImDrawFlags_Closed, 1.5f * scale_);
+                }
+                dl->PopClipRect();
+            } catch (const std::exception&) {
+            }
+        }
         auto drawWandContour = [&](const s2p::MagicWandResult& wr, ImU32 lineCol, ImU32 fillCol, bool drawBounds) {
             if (!wr.ok || wr.contourX.size() < 3) return;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -5108,16 +5390,18 @@ private:
         if (sessionErr_.empty()) startPreview();
     }
     // Each plane's mean image as the session is split now (100 frames over the whole of it, uncorrected), on a thread.
-    void startPreview() {
+    // corrected (Define area): with the recording's cached motion table when there is one and Registration is not None.
+    void startPreview(bool corrected = false) {
         if (job_.joinable()) return;
         jobErr_.clear(), cancel_ = false, jobKind_ = kPreview, previewN_ = 0;
+        previewCorrected_ = corrected && info_.motionFile && mc_.mode != s2pview::Motion::kNone;
         previewNames_.clear();
         for (const s2p::PlaneSpec& p : info_.planes) previewNames_.push_back(p.name);
-        job_ = gui::jobThread("Preview", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, paths = session_] {
+        job_ = gui::jobThread("Preview", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, paths = session_, useMotion = previewCorrected_] {
             std::string err, report;
             s2p::Source src;
             std::vector<std::vector<float>> means;
-            if (s2pview::prepareSession(paths, s2pview::Motion{s2pview::Motion::kNone, true, 128, {}}, src, report, err, cancel_, &prog_, 1)) {
+            if (s2pview::prepareSession(paths, s2pview::Motion{useMotion ? s2pview::Motion::kAuto : s2pview::Motion::kNone, true, 128, {}}, src, report, err, cancel_, &prog_, 1)) {
                 const size_t P = std::min(src.planes.size(), size_t(kMaxPreview)), px = size_t(src.W) * src.H;
                 std::vector<int> which;
                 for (size_t k = 0; k < P; ++k) which.push_back(int(k));
@@ -5206,6 +5490,21 @@ private:
     s2p::curation::View quickView_;
     bool quickDown_=false,quickDragged_=false;
     std::string quickName_,quickError_,quickImageLabel_;
+    // Define area: the window, its image, the polygon being drawn (the area itself: ro_.detectArea)
+    bool areaOpen_=false,areaAwaitPreview_=false,areaDown_=false,areaFromResult_=false,previewCorrected_=false,areaDemo_=false,areaDemoDone_=false;
+    int areaTool_=0,areaW_=0,areaH_=0,areaImage_=0;  // the tool: 0 a polygon, 1 a rectangle; the result's image: 0 mean, 1 max
+    double areaUx_=1,areaUy_=1;
+    gui::Texture areaTex_;
+    s2p::curation::View areaView_;
+    std::vector<std::array<double,2>> areaDraft_;
+    std::array<double,2> areaRectFrom_={};
+    ImVec2 areaStart_={};
+    std::string areaImageLabel_;
+    std::vector<fs::path> areaSession_;
+    AreaStatus areaStatus_;
+    std::vector<std::array<double,3>> areaDemoEvents_;  // (applyAreaDemo: 0 move to x y, 1 button down, 2 up)
+    size_t areaDemoAt_=0;
+    int areaDemoWait_=0;
     fs::path selectedHistory_;
     std::string historyOutput_, historyNote_, presetNote_, presetName_, presetAction_;
     nlohmann::json draftSettings_, selectedEntry_;

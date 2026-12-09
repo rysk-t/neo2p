@@ -538,7 +538,7 @@ static void historyPresetTests(const fs::path& dir){
     ::s2p::RunOptions o;o.tau=1.7;o.fs=47;o.nbinned=1777;o.binSize=5;o.denoise=true;o.denoiseBlock=32;o.minDiameterUm=4.2;
     o.detect.method=DetectMethod::Hybrid;o.detect.diameter[0]=11;o.detect.diameter[1]=9;o.detect.thresholdScaling=.65;
     o.detect.lccdRadius=4;o.detect.lccdThreshold=3.1;o.extract.neuropilCoefficient=.8;o.extract.winBaseline=73;o.extract.allowOverlap=true;
-    o.margin[0]=5;o.classifier="builtin:suite2p";o.preprocessing.filters.llr=denoise::Method::Optimal;o.preprocessing.filters.gat=true;
+    o.margin[0]=5;o.detectArea.polygons={{{.1,.1},{.5,.125},{.3,.6}}};o.classifier="builtin:suite2p";o.preprocessing.filters.llr=denoise::Method::Optimal;o.preprocessing.filters.gat=true;
     auto settings=signalSettings(o,o.nbinned,2);settings["registration"]={{"mode",1},{"nonrigid",false},{"block",64},{"blockUm",true},{"interpolation",1}};
     settings["fs"]=o.fs;settings["output"]="recording/output";settings["planes"]={1};
     const auto presetDir=dir/"presets";json loaded;
@@ -554,6 +554,13 @@ static void historyPresetTests(const fs::path& dir){
     check("Preset micrometre roundtrip and different pixel size conversion",sameScale["detection"]["diameter"]==settings["detection"]["diameter"]&&
         converted["detection"]["diameter"][0]==22&&converted["detection"]["diameter"][1]==18&&converted["margin"][0]==10);
     check("Preset excludes recording-dependent classifier and model",!physical.contains("classifier")&&physical["filters"]["deepcad"]["model"]=="");
+    {
+        // The detection area: kept by the settings (a history's), not a preset's; settings without one leave the area set
+        ::s2p::RunOptions kept=o;int x2=1;auto before=settings;before.erase("detectArea");readSignalSettings(before,kept,x2);
+        check("Detection area: in the settings, left out of a portable preset, kept when the settings have none",
+            settings.at("detectArea").size()==1&&restored.detectArea.polygons==o.detectArea.polygons&&!physical.contains("detectArea")&&
+            kept.detectArea.polygons==o.detectArea.polygons);
+    }
     check("Unknown scale preset explicitly retains pixels",portableSignalSettings(settings,false,1,1,{root})["geometry"]["units"]=="px");
     check("Preset creation cannot overwrite without explicit overwrite",!saveSignalPreset(presetDir,u8"my calcium 設定",settings,false,err));
     check("Reserved presets and traversal names are rejected",!saveSignalPreset(presetDir,"RCaMP3",settings,true,err)&&!saveSignalPreset(presetDir,"../escape",settings,false,err));
@@ -1899,6 +1906,48 @@ int main(int argc,char** argv){
         check("identical raw reference preserves legacy detection",ok&&da.Vmax==db.Vmax&&da.Vcorr==db.Vcorr&&da.noiseSelf==db.noiseUsed&&db.noiseFloorRatioUsed==1,err);
         auto limited=raw;DetectOptions cap=o;cap.maxRois=1;cap.thresholdScaling=.01;cap.rawNoiseFloorQuantile=-1;DetectOutput one;
         check("detection iteration cap reported before roi_stats",detect(limited,nb,H,W,0,0,H,W,cap,one,err)&&one.found==1&&one.limitReached,err);
+        // the cap reports the candidate it cut off: no stronger than the one kept, and named in the warning with the
+        // threshold; a search that ends by itself reports none
+        check("detection cap reports the strongest candidate left",one.nextScore>0&&one.Vmax.size()==1&&one.nextScore<=double(one.Vmax[0])&&
+              detectionLimitWarning(1,one.nextScore,one.energyThreshold).find("The strongest candidate left scored")!=std::string::npos&&
+              detectionLimitWarning(1).find("candidate left")==std::string::npos&&!da.limitReached&&da.nextScore==0,
+              "next "+std::to_string(one.nextScore)+" kept "+std::to_string(one.Vmax.empty()?0.f:one.Vmax[0]));
+        {
+            // The detection area: the region read and the mask, then sparsery inside the area only.
+            const int none[4]={0,0,0,0},wide[4]={8,8,8,8};DetectRegion all,rect,tri,tiny,bad;DetectArea area;std::string e;
+            bool ok=detectRegion(H,W,2,3,none,area,all,e)&&all.y0==2&&all.y1==H-2&&all.x0==3&&all.x1==W-3&&!all.mask;
+            area.polygons={{{.25,.25},{.75,.25},{.75,.875},{.25,.875}}};  // on the pixel grid (x 8 .. 24, y 8 .. 28): the crop alone
+            ok=ok&&detectRegion(H,W,0,0,none,area,rect,e)&&rect.y0==8&&rect.y1==28&&rect.x0==8&&rect.x1==24&&!rect.mask&&
+                std::abs(rect.fraction-20.*16/(H*W))<1e-12;
+            area.polygons={{{0.,0.},{1.,0.},{0.,1.}}};  // the upper left half: the pixels whose middle is above the diagonal
+            ok=ok&&detectRegion(H,W,0,0,none,area,tri,e)&&tri.mask&&tri.y0==0&&tri.x0==0&&tri.y1==31&&tri.x1==31&&tri.mask->size()==31u*31u;
+            size_t inside=0;if(ok)for(uint8_t v:*tri.mask)inside+=v;
+            ok=ok&&inside==496&&std::abs(tri.fraction-496./(H*W))<1e-12;
+            area.polygons={{{.5,.5},{.6,.5},{.6,.6},{.5,.6}}};  // 3 x 3 px: a box of 16 px round it, the mask the 9 pixels
+            ok=ok&&detectRegion(H,W,0,0,none,area,tiny,e)&&tiny.mask&&tiny.y1-tiny.y0==16&&tiny.x1-tiny.x0==16&&tiny.y0<=16&&tiny.y1>=19&&
+                std::count(tiny.mask->begin(),tiny.mask->end(),uint8_t(1))==9;
+            check("detection region: margins, a rectangle as a crop, a polygon's mask, a small area's box",ok,e);
+            area.polygons={{{0.,0.},{.1,0.},{.1,.1},{0.,.1}}};
+            const bool outside=!detectRegion(H,W,0,0,wide,area,bad,e);
+            area.polygons={{{0.,0.},{1.,1.}}};
+            const bool twoVertices=!detectRegion(H,W,0,0,none,area,bad,e);
+            std::vector<std::array<double,2>> parsed;
+            check("detection area: an area in the margins and a polygon of two vertices refused; the list parsed",outside&&twoVertices&&
+                parseDetectPolygon("0,0,1,0,0.5,1",parsed)&&parsed.size()==3&&parsed[2][0]==.5&&parsed[2][1]==1&&
+                !parseDetectPolygon("0,0,1,0",parsed)&&!parseDetectPolygon("0,0,1,0,2,1",parsed)&&!parseDetectPolygon("0,0,1,0,0.5",parsed)&&
+                !parseDetectPolygon("0,0,1,0,0.5,x",parsed)&&!parseDetectPolygon("",parsed),e);
+            // sparsery with the triangle's mask (the active square is across its edge): ROIs found, no pixel outside
+            DetectOptions inArea=o;inArea.thresholdScaling=.01;inArea.rawNoiseFloorQuantile=-1;inArea.retainNoiseMaps=false;inArea.area=tri.mask;
+            std::vector<float> crop(size_t(nb)*31*31);
+            for(int t=0;t<nb;++t)for(int y=0;y<31;++y)std::copy_n(raw.data()+size_t(t)*px+size_t(y)*W,31,crop.data()+(size_t(t)*31+y)*31);
+            DetectOutput din;size_t pixels=0,out=0;
+            ok=tri.mask&&detect(crop,nb,31,31,0,0,H,W,inArea,din,err);
+            if(ok)for(const auto& s:din.stat)for(size_t i=0;i<s.ypix.size();++i){++pixels;out+=!(s.ypix[i]<31&&s.xpix[i]<31&&(*tri.mask)[size_t(s.ypix[i])*31+s.xpix[i]]);}
+            check("sparsery inside the detection area only",ok&&!din.stat.empty()&&pixels>0&&out==0,
+                  err+" rois "+std::to_string(din.stat.size())+" pixels "+std::to_string(pixels)+" outside "+std::to_string(out));
+            auto whole=raw;DetectOutput wrong;std::string sizeErr;
+            check("an area mask of another size is refused",tri.mask&&!detect(whole,nb,H,W,0,0,H,W,inArea,wrong,sizeErr)&&sizeErr.find("area")!=std::string::npos,sizeErr);
+        }
         for(float& v:c)v*=.1f;
         ok=detect(c,nb,H,W,0,0,H,W,o,dc,err,nullptr,&da.noiseSelf);
         bool floor=ok&&dc.noiseFloorRatioUsed==kDenoiseNoiseFloorMin&&dc.noiseUsed.size()==da.noiseSelf.size();

@@ -420,6 +420,7 @@ bool detectLccdFromBlocks(const LccdBlocks& blocks, int y0, int x0, int h, int w
     const size_t px = size_t(ch) * cw;
     if (ch < 1 || cw < 1 || y0 < 0 || x0 < 0 || ch > h - y0 || cw > w - x0 || blocks.maps.empty())
         return err = "LCCD: invalid crop", false;
+    if (o.area && o.area->size() != px) return err = "LCCD: the area's mask is not the movie's size", false;
     if (!(o.lccdThreshold > 0) || !core::finiteBits(o.lccdThreshold) ||
         !(o.diameter[0] > 0 && o.diameter[0] <= 200 && o.diameter[1] > 0 && o.diameter[1] <= 200) ||
         !(o.lccdRadius >= 0 && o.lccdRadius <= 100))
@@ -503,6 +504,8 @@ bool detectLccdFromBlocks(const LccdBlocks& blocks, int y0, int x0, int h, int w
     const double distance = std::max(4.0, 0.70 * radius);
     for (auto& blob : blobs) {
         if (canceled(cancel)) return err = "Canceled", false;
+        // (2026-12-10) the area: a candidate whose middle is outside left out before it counts
+        if (!inDetectArea(o, blob.roi.med[0] - y0, blob.roi.med[1] - x0, ch, cw)) continue;
         if (int(accepted.size()) >= o.maxRois) break;
         Mask mask = maskOf(blob.roi, w);
         if (accepted.matches(mask, distance, 0.35)) continue;

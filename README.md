@@ -48,6 +48,7 @@ The first time only, get past the OS security check (the binaries carry no publi
 Workflow helpers in `Signal Extraction`:
 
 - **Quick config...**: Place the target-diameter circle on the maximum/mean projection, choose an indicator timescale, frame rate, and target structure (soma, dendrite, axon boutons, or 1p — detection tuning only, not a 1p registration pipeline), review the exact parameter diff, and apply or save as a preset.
+- **Define area** (between Registration and Detection): `Draw area...` opens the image (the current result's mean/max image, or a 100-frame mean) to draw polygons or rectangles on. ROIs are then looked for only inside them, from the start of the detection; the `margins [px]` of Detection are shown on the same image. No area: the whole image.
 - **Presets (`Save preset...`)**: Store Main / Registration / Detection / Extraction / Deconvolution / Classification settings in `~/.neo2p/presets/<name>.json` (omitting frame rate, output path, and recording-specific files; geometry is saved in µm when pixel size is known). Right-click a custom preset button to overwrite or delete it.
 - **Run history**: Every completed run saves its settings and lightweight results (excluding large movies such as `data.bin`, `binned.npy`, `mov.npy`) to `detection_history/<UTC>/`. Pick an entry from the top-left drop-down to inspect read-only, copy settings to **New run** (**Use these settings**), or restore it (**Restore this result**, automatically backing up the current state as `before-restore`).
 
@@ -164,6 +165,7 @@ Main `--run` options (defaults in brackets):
 | `--denoise` | suite2p PCA denoising before detection [off] (Suite2p and Hybrid Suite2p pass only) |
 | `--high-pass N` | Temporal high-pass window for detection, in bins [100] |
 | `--margins T,B,L,R` | Excluded border margins, in px |
+| `--detect-area X,Y,X,Y,...` | Polygon ROIs are looked for in, its corners as fractions (0..1) of the image; repeat for more polygons (their union). The GUI's `Define area` stage draws it |
 | `--xbin N` | Average every N columns along x after motion correction |
 | `--auto` | Estimate cell size from the mean image and set diameter, spatial scale, `spatial_hp_detect`, and minimum ROI size |
 | `--min-size UM` | Mark ROIs smaller than this diameter as non-cells |
@@ -272,7 +274,7 @@ neo2p is an independent C++ codebase; only functional detection and downstream e
 
 If you use neo2p in your research, please cite this repository (`CITATION.cff`):
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.2). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.3). https://github.com/rysk-t/neo2p (2026).
 
 We also recommend citing the methods used in your pipeline:
 

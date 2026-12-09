@@ -110,7 +110,7 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 
 // --run PATH OUTDIR [--planes K,K..] [--paths N,N..] [--channel C] [--mc none|rigid|nonrigid|file|PATH] [--mc-interpolation bilinear|bicubic] [--mc-block N] [--mc-block-um]
 //     [--mc-method neo2p|suite2p] [--mc-whiten P] [--mc-sigma S] [--mc-ref first|spread] [--mc-passes N]
-//     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
+//     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
 //     [--data-bin] [--rois FILE] [--threads N] [--no-cells] [--denoise|--no-denoise] [--high-pass N] [--diameter D] [--spatial-scale N] [--optimize]
 //     [--threshold S] [--connected] [--classifier FILE] [--preset rcamp3|jgcamp7f] [--min-size UM] [--auto] [--planes-by-frame N]
 //     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z]
@@ -140,7 +140,8 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 // recording or --fs; --bin N frames instead; --keep-binned: kept), the corrected movie (--movie); then the cells
 // (--no-cells: not): suite2p 1.1's detection on the binned movie (--diameter px, 12; --spatial-scale 1 .. 4, estimated
 // when not given; --threshold, threshold_scaling 1; --high-pass; --denoise, PCA blocks of 64 px; --margins left out
-// besides the motion's crop), or the ROIs given (--rois, neo2p::loadRois), their F / Fneu from the recording read again,
+// besides the motion's crop; --detect-area, a polygon as fractions of the image, more than one: their union, ROIs looked
+// for inside it only), or the ROIs given (--rois, neo2p::loadRois), their F / Fneu from the recording read again,
 // spks (OASIS, tau), iscell (--classifier FILE from tools/suite2p_classifier.py, else neo2p_classifier.json beside the exe
 // when there, else every ROI a cell). --preset rcamp3|jgcamp7f: the RCaMP3 or jGCaMP7f settings (rcamp3Preset, jgcamp7fPreset; later options override it);
 // --min-size UM: smaller ROIs made not cells (markSmall); --auto: diameter, spatial_scale and min_size from the cells'

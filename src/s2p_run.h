@@ -109,6 +109,9 @@ struct RunOptions {
     bool denoise = false;
     int denoiseBlock = 64;
     int margin[4] = {0, 0, 0, 0};
+    // The area ROIs are looked for in (the window's Define area; detect.h: DetectArea), inside the motion crop and the
+    // margins; none: all of that.
+    neo2p::DetectArea detectArea;
     DetectOptions detect;
     ExtractOptions extract;
     std::string classifier;   // tools/suite2p_classifier.py's json; "": no classifier (every ROI a cell)

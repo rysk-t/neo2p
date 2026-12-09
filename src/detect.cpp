@@ -699,7 +699,18 @@ static bool highpassNoise(std::vector<float>& mov, int nb, int Lyc, int Lxc, con
                           std::vector<float>* meanImg, std::vector<float>* maxProj) {
     const size_t px = size_t(Lyc) * Lxc;
     if (nb < 2 || Lyc<1 || Lxc<1 || mov.size() != size_t(nb) * px) return err = "detection: the binned movie is too short or not the size given", false;
-    if (std::any_of(mov.begin(),mov.end(),[](float v){return !core::finiteBits(v);}))return err="detection: non-finite binned movie",false;
+    {  // (2026-12-10: looked through on the pool's threads; one thread took 0.24 s for a movie of 3 GB)
+        std::atomic<bool> bad{false};
+        const int parts = int(std::clamp<size_t>(mov.size() >> 16, 1, size_t(pool.size()) * 4));
+        const size_t part = (mov.size() + size_t(parts) - 1) / size_t(parts);
+        pool.run(parts, [&](int i) {
+            const size_t a = std::min(mov.size(), size_t(i) * part), b = std::min(mov.size(), a + part);
+            if (!bad.load(std::memory_order_relaxed) &&
+                std::any_of(mov.begin() + a, mov.begin() + b, [](float v) { return !core::finiteBits(v); }))
+                bad.store(true, std::memory_order_relaxed);
+        });
+        if (bad) return err = "detection: non-finite binned movie", false;
+    }
     // meanImg, the temporal high-pass (each run of highpass_time bins less its mean; below 10 bins the Gaussian
     // above), max_proj, sdmov:
     // parallelized over pixel strips while preserving exact frame summation order per pixel.
@@ -911,6 +922,17 @@ bool prepareDetection(std::vector<float>& mov, int nb, int Lyc, int Lxc, const D
             lo.resize(px);
             uniformFilter2d(f, lo.data(), Lyc, Lxc, o.highpassNeuropil);
             for (size_t p = 0; p < px; ++p) f[p] = float(double(f[p]) - double(lo[p]) / c1[p]);
+        });
+    }
+    // The area: outside it the movie is 0 from here on, so that no scale has a candidate there and no
+    // ROI grows there (a pixel of no signal has no weight). After the noise and the neuropil are taken off, which read
+    // the pixels round the area's edge as they are.
+    if (o.area) {
+        if (o.area->size() != px) return err = "detection: the area's mask is not the movie's size", false;
+        const uint8_t* in = o.area->data();
+        pool.run(nb, [&](int t) {
+            float* f = &mov[size_t(t) * px];
+            for (size_t p = 0; p < px; ++p) if (!in[p]) f[p] = 0.f;
         });
     }
     if (canceled()) return err = "Canceled", false;
@@ -1259,6 +1281,9 @@ bool extractPrepared(std::vector<float>& mov, std::array<std::vector<float>, 5>&
     }
     out.found = int(out.stat.size());
     out.limitReached=o.maxRois>0&&out.found>=o.maxRois;
+    if (out.limitReached)  // what the cap cut off: the candidate the next turn of the loop would have taken
+        for (const auto& rows : rowMax)
+            for (float v : rows) out.nextScore = std::max(out.nextScore, double(v));
     for (RoiStat& s : out.stat) {  // to the full image
         for (int& y : s.ypix) y += y0;
         for (int& x : s.xpix) x += x0;
@@ -1294,6 +1319,88 @@ bool estimateDetectionScale(std::vector<float>& mov,int nb,int Lyc,int Lxc,const
 void useDetectionScale(DetectOutput& out,const DetectionScale& scale){
     out.scaleEstimated=scale.estimated;
     std::copy_n(scale.votes,5,out.scaleVotes);
+}
+
+bool detectRegion(int Ly, int Lx, int ycut, int xcut, const int margin[4], const DetectArea& area, DetectRegion& region, std::string& err) {
+    region = {};
+    const char* small = "the detection's region is too small (margins or area: 16 px across at least)";
+    if (Ly < 16 || Lx < 16) return err = small, false;
+    int y0 = std::max({0, ycut, margin[0]}), y1 = Ly - std::max({0, ycut, margin[1]});
+    int x0 = std::max({0, xcut, margin[2]}), x1 = Lx - std::max({0, xcut, margin[3]});
+    if (y1 - y0 < 16 || x1 - x0 < 16) return err = small, false;
+    if (area.empty()) {
+        region.y0 = y0, region.y1 = y1, region.x0 = x0, region.x1 = x1;
+        region.fraction = double(y1 - y0) * (x1 - x0) / (double(Ly) * Lx);
+        return true;
+    }
+    // Each polygon filled by rows: at the row's middle, its edges' crossings in order, the pixels whose middle is
+    // between an odd one and the next (even-odd); then the union.
+    const int h = y1 - y0, w = x1 - x0;
+    std::vector<uint8_t> in(size_t(h) * w);
+    std::vector<double> xs;
+    for (const auto& polygon : area.polygons) {
+        if (polygon.size() < 3) return err = "the detection area: a polygon needs 3 vertices at least", false;
+        for (const auto& v : polygon)
+            if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || std::fabs(v[0]) > 1e3 || std::fabs(v[1]) > 1e3)
+                return err = "the detection area: a vertex is not a number", false;
+        for (int y = y0; y < y1; ++y) {
+            const double yc = y + 0.5;
+            xs.clear();
+            for (size_t i = 0; i < polygon.size(); ++i) {
+                const auto& a = polygon[i];
+                const auto& b = polygon[(i + 1) % polygon.size()];
+                const double ay = a[1] * Ly, by = b[1] * Ly;
+                if ((ay <= yc) == (by <= yc)) continue;
+                xs.push_back(a[0] * Lx + (yc - ay) * (b[0] * Lx - a[0] * Lx) / (by - ay));
+            }
+            std::sort(xs.begin(), xs.end());
+            for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+                const int xa = int(std::clamp(std::ceil(xs[i] - 0.5), double(x0), double(x1)));
+                const int xb = int(std::clamp(std::ceil(xs[i + 1] - 0.5), double(x0), double(x1)));
+                if (xb > xa) std::fill_n(in.begin() + (size_t(y - y0) * w + size_t(xa - x0)), size_t(xb - xa), uint8_t(1));
+            }
+        }
+    }
+    int by0 = h, by1 = 0, bx0 = w, bx1 = 0;
+    size_t count = 0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (in[size_t(y) * w + x]) ++count, by0 = std::min(by0, y), by1 = std::max(by1, y + 1), bx0 = std::min(bx0, x), bx1 = std::max(bx1, x + 1);
+    if (!count) return err = "the detection area has no pixel inside the image (less the motion's edges and the margins)", false;
+    // a box under 16 px (the detection's least) widened inside the margins' rectangle; the mask keeps the area
+    const auto widen = [](int& a, int& b, int limit) {
+        if (b - a >= 16) return;
+        a = std::max(0, std::min(a - (16 - (b - a)) / 2, limit - 16));
+        b = a + 16;
+    };
+    widen(by0, by1, h), widen(bx0, bx1, w);
+    const int bh = by1 - by0, bw = bx1 - bx0;
+    region.y0 = y0 + by0, region.y1 = y0 + by1, region.x0 = x0 + bx0, region.x1 = x0 + bx1;
+    region.fraction = double(count) / (double(Ly) * Lx);
+    if (count != size_t(bh) * bw) {  // (a rectangle on the pixel grid: the crop alone)
+        auto mask = std::make_shared<std::vector<uint8_t>>(size_t(bh) * bw);
+        for (int y = 0; y < bh; ++y) std::copy_n(in.begin() + (size_t(y + by0) * w + size_t(bx0)), size_t(bw), mask->begin() + size_t(y) * bw);
+        region.mask = std::move(mask);
+    }
+    return true;
+}
+
+bool parseDetectPolygon(const std::string& list, std::vector<std::array<double, 2>>& polygon) {
+    polygon.clear();
+    std::vector<double> v;
+    const char* s = list.c_str();
+    while (*s) {
+        char* end = nullptr;
+        const double d = std::strtod(s, &end);
+        if (end == s || !std::isfinite(d) || d < 0 || d > 1) return false;
+        v.push_back(d);
+        s = end;
+        if (*s == ',') { if (!*++s) return false; }
+        else if (*s) return false;
+    }
+    if (v.size() < 6 || v.size() % 2) return false;
+    for (size_t i = 0; i < v.size(); i += 2) polygon.push_back({v[i], v[i + 1]});
+    return true;
 }
 
 }  // namespace neo2p

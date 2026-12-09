@@ -21,9 +21,12 @@
 // products are summed in double here, so a value can differ in its last bits.
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 #include <string>
 #include <limits>
 #include <vector>
@@ -118,7 +121,36 @@ struct DetectOptions {
     // set this once the bin size and frame rate are known). Neither setting is used by Suite2p, LCCD or Hybrid.
     double somaThreshold = 3.5;  // robust spatial Z on the anatomy and activity seed maps
     double somaTauBins = 1;
+    // The detection's area inside the movie given (DetectRegion::mask: Lyc x Lxc, 1 inside), or null: all of it. Set by
+    // the runners from the run's DetectArea, never saved. sparsery takes its movie as 0 outside from the start (no
+    // candidate, no ROI pixel there); for every method detectWithMethod drops a ROI whose middle is outside.
+    std::shared_ptr<const std::vector<uint8_t>> area;
 };
+
+// The area ROIs are looked for in (「ROIをとるためのROI」, drawn after the motion correction): polygons,
+// their union, each vertex {x, y} as a fraction of the run's image (x / Lx, y / Ly; so the same after x is binned).
+// No polygon: the whole image. A pixel is inside when its middle is (even-odd rule).
+struct DetectArea {
+    std::vector<std::vector<std::array<double, 2>>> polygons;
+    bool empty() const { return polygons.empty(); }
+};
+// The region the detection reads: y0 .. y1, x0 .. x1 of the Ly x Lx image, and the area's mask there (null: all inside).
+struct DetectRegion {
+    int y0 = 0, y1 = 0, x0 = 0, x1 = 0;
+    std::shared_ptr<const std::vector<uint8_t>> mask;
+    double fraction = 1;  // of the image's pixels, those looked at
+};
+// The motion crop (ycut, xcut) and the margins (top, bottom, left, right), the larger at each side; then, with an area,
+// its bounding box inside that and its mask. false (err): a polygon of fewer than 3 vertices or not finite, no pixel of
+// the area inside, or a region under 16 px across.
+bool detectRegion(int Ly, int Lx, int ycut, int xcut, const int margin[4], const DetectArea& area, DetectRegion& region, std::string& err);
+// One polygon from a list "x,y,x,y,..." (--detect-area): 3 or more vertices, each number finite and in 0 .. 1.
+bool parseDetectPolygon(const std::string& list, std::vector<std::array<double, 2>>& polygon);
+// Whether the pixel (y, x) of the region's ch x cw movie is in o.area (true without one). LCCD and NeoSoma leave out a
+// candidate whose middle is not (before it counts towards max_iterations); sparsery has no signal there at all.
+inline bool inDetectArea(const DetectOptions& o, int y, int x, int ch, int cw) {
+    return !o.area || (o.area->size() == size_t(ch) * size_t(cw) && y >= 0 && x >= 0 && y < ch && x < cw && (*o.area)[size_t(y) * size_t(cw) + size_t(x)]);
+}
 
 struct DetectOutput {
     std::vector<RoiStat> stat;
@@ -129,14 +161,23 @@ struct DetectOutput {
     bool scaleEstimated = false;
     int found = 0;  // ROIs sparsery found (roi_stats may drop some)
     bool limitReached = false; // the iteration cap, before roi_stats
+    // Sparsery stopped by the cap: the score of the strongest candidate it left, to set beside energyThreshold
+    // (the score a candidate has to reach). 0 when the search ended by itself, and for the other methods.
+    double nextScore = 0;
     int scaleVotes[5] = {0, 0, 0, 0, 0};  // the 50 strongest peaks by the scale they are strongest at
     float activityThreshold = 0;
     double energyThreshold = 0;
     double noiseFloorRatioUsed = 0;
     std::vector<float> noiseSelf, noiseUsed; // only when requested; units of the binned movie
 };
-inline std::string detectionLimitWarning(int limit){
-    return "WARNING: ROI detection reached max_iterations ("+std::to_string(limit)+"); more ROIs may remain. Review threshold / spatial scale or increase the limit.";
+inline std::string detectionLimitWarning(int limit, double nextScore = 0, double threshold = 0){
+    std::string left;  // (2026-12-10) how far above the threshold the search was cut: says whether the cap decided the result
+    if (nextScore > 0 && threshold > 0) {
+        char b[112];
+        std::snprintf(b, sizeof b, " The strongest candidate left scored %.1f; the threshold is %.1f.", nextScore, threshold);
+        left = b;
+    }
+    return "WARNING: ROI detection reached max_iterations ("+std::to_string(limit)+"); more ROIs may remain."+left+" Review threshold / spatial scale or increase the limit.";
 }
 
 // Opt-in denoised detection: local sdmov must not collapse far below the

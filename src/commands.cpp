@@ -633,6 +633,10 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
             int m[4] = {};
             ok = std::swscanf(v.c_str(), L"%d,%d,%d,%d", &m[0], &m[1], &m[2], &m[3]) == 4 && std::min({m[0], m[1], m[2], m[3]}) >= 0;
             for (int k = 0; k < 4; ++k) ro.margin[k] = m[k];
+        } else if (a == L"--detect-area") {  // a polygon ROIs are looked for in: x,y,x,y,... as fractions of the image (again: one more)
+            std::vector<std::array<double, 2>> polygon;
+            ok = parseDetectPolygon(u8(v), polygon);
+            if (ok) ro.detectArea.polygons.push_back(std::move(polygon));
         } else if (a == L"--high-pass") {
             ok = number(1, 1e6, d) && d == std::floor(d), ro.detect.highpassTime = int(d);
         } else if (a == L"--min-size") {  // [um]
@@ -894,7 +898,8 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
     if (!neo2p::writeStatJson(outDir / L"stat.json", d.stat, err) || !neo2p::writeStatNpy(outDir / L"stat.npy", d.stat, err)) return o << err << "\n", 1;
     nlohmann::json j = {{"Vmax", d.Vmax}, {"ihop", d.ihop}, {"Vsplit", d.Vsplit}, {"spatscale_pix", d.spatscalePix}, {"estimated", d.scaleEstimated}, {"found", d.found}, {"scale_votes", d.scaleVotes}};
     j["detection_limit_reached"]=d.limitReached;j["max_iterations"]=c.det.maxRois;
-    if(d.limitReached){const auto warning=neo2p::detectionLimitWarning(c.det.maxRois);j["detection_warning"]=warning;o<<warning<<"\n";std::cerr<<warning<<std::endl;}
+    if(d.limitReached){const auto warning=neo2p::detectionLimitWarning(c.det.maxRois,d.nextScore,d.energyThreshold);j["detection_warning"]=warning;o<<warning<<"\n";std::cerr<<warning<<std::endl;}
+    if(d.limitReached&&d.nextScore>0)j["detection_next_score"]=d.nextScore,j["detection_score_threshold"]=d.energyThreshold;
     if(rawSelected)j["scale_source"]="raw";
     if (c.det.retainNoiseMaps || !c.noiseReference.empty()) {
         j["activity_threshold"] = d.activityThreshold;

@@ -1656,12 +1656,20 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 // The detection's region: the motion crop (the largest rigid shift either way, as suite2p) and the margins
                 // asked for (yrange / xrange), the larger of the two at each side.
                 const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, Wo / 4);
-                y0 = std::max(ycut, o.margin[0]), y1 = H - std::max(ycut, o.margin[1]);
-                x0 = std::max(xcut, o.margin[2]), x1 = Wo - std::max(xcut, o.margin[3]);
-                if (y1 - y0 < 16 || x1 - x0 < 16) return err = ps.name + ": the detection's region is too small (margins)", false;
+                // With an area (--detect-area): its bounding box inside that, and its mask for the detection.
+                DetectRegion region;
+                if (!detectRegion(H, Wo, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+                y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
                 Lyc = y1 - y0, Lxc = x1 - x0;
+                ops["detect_region"] = {y0, y1, x0, x1};
+                if (!o.detectArea.empty()) {
+                    ops["detect_area"] = o.detectArea.polygons;
+                    ops["detect_area_fraction"] = region.fraction;
+                    report += fmt("%s: detection area %.1f%% of the image, rows %d .. %d, columns %d .. %d\n", ps.name.c_str(), 100 * region.fraction, y0, y1, x0, x1);
+                }
                 DetectOptions dop = o.detect;
                 dop.threads = o.threads;
+                dop.area = region.mask;
                 DetectionScale rawScale;
                 const bool rawSelected=!p.rawScalePath.empty();
                 if(rawSelected){
@@ -1733,7 +1741,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     if(o.optimized)*o.optimized=search;
                 }
                 if(o.detect.method!=DetectMethod::NeoSoma)fillNonFiniteBins(cm, nb, Lyc, Lxc);
-                if (!rawSelected) { dop = o.detect; dop.threads = o.threads; }
+                if (!rawSelected) { dop = o.detect; dop.threads = o.threads; dop.area = region.mask; }
                 const bool appliedDenoise = o.denoise && usesSuite2p(o.detect.method);
                 ops["denoise"] = appliedDenoise;
                 LccdBlocks originalBlocks;
@@ -1755,9 +1763,10 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 }
                 const auto* blocks = originalBlocks.maps.empty() ? nullptr : &originalBlocks;
                 if (!detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, Wo, dop, det, err, &cancel, blocks, rawNoise.empty()?nullptr:&rawNoise)) return err = ps.name + ": " + err, false;
-                if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop.maxRois);report+=warning+"\n";std::cerr<<warning<<std::endl;}
+                if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
                 ops["detection_limit_reached"]=det.limitReached;
-                if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop.maxRois);
+                if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
+                if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
                 if(rawSelected)useDetectionScale(det,rawScale);
                 if(!rawNoise.empty()){
                     ops["detect_noise_reference"]={{"mode","raw_floor"},{"ratio_used",det.noiseFloorRatioUsed},{"activity_threshold",det.activityThreshold}};
@@ -1946,6 +1955,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                                       {"frames_per_recording", frames},
                                       {"decimate_x", o.xbin < 0},
                                       {"margins_px", o.margin},
+                                      {"detect_area", o.detectArea.polygons},
                                       {"max_bins", o.nbins},
                                       {"denoise_block_px", o.denoiseBlock},
                                       {"threads", o.threads},

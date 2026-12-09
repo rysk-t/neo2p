@@ -18,6 +18,7 @@ inline nlohmann::json portableSignalSettings(nlohmann::json j,bool known,double 
         for(int i=0;i<4;++i)margin[i]=margin[i].get<double>()*(i<2?uy:ux);
     }
     j["geometry"]={{"units",known?"um":"px"},{"diameter",diameter},{"margin",margin},{"source_pixel_um",{uy,ux}}};
+    j.erase("detectArea");  // a recording's own (drawn on its image): not a preset's
     if(j.contains("registration"))j["registration"].erase("file");
     const auto normalized=[](const std::filesystem::path& path){
             auto text=std::filesystem::absolute(path).lexically_normal().generic_u8string();
@@ -111,7 +112,7 @@ inline preprocess::Filters readFilterSettings(const nlohmann::json& j){
 }
 template<class Options> nlohmann::json signalSettings(const Options& o,int maxBins,int xbin){
     return {{"version",1},{"tau",o.tau},{"nbinned",maxBins},{"binSize",o.binSize},{"xbin",xbin},
-        {"denoise",o.denoise},{"denoiseBlock",o.denoiseBlock},{"margin",o.margin},{"minDiameterUm",o.minDiameterUm},
+        {"denoise",o.denoise},{"denoiseBlock",o.denoiseBlock},{"margin",o.margin},{"detectArea",o.detectArea.polygons},{"minDiameterUm",o.minDiameterUm},
         {"classifier",o.classifier},{"detection",detectionSettings(o.detect)},{"extraction",extractionSettings(o.extract)},
         {"filters",filterSettings(o.preprocessing.filters)}};
 }
@@ -121,6 +122,15 @@ template<class Options> void readSignalSettings(const nlohmann::json& j,Options&
     o.denoise=j.at("denoise");o.denoiseBlock=j.at("denoiseBlock");o.minDiameterUm=j.at("minDiameterUm");
     if(j.contains("classifier"))o.classifier=j.at("classifier");
     for(int i=0;i<4;++i)o.margin[i]=j.at("margin").at(i).get<int>();
+    // (settings from before the area, and presets, have none: the area set stays)
+    if(j.contains("detectArea")){
+        DetectArea area;j.at("detectArea").get_to(area.polygons);
+        for(const auto& polygon:area.polygons){
+            if(polygon.size()<3)throw std::runtime_error("Invalid detection area");
+            for(const auto& v:polygon)if(!std::isfinite(v[0])||!std::isfinite(v[1]))throw std::runtime_error("Invalid detection area");
+        }
+        o.detectArea=std::move(area);
+    }
     readDetectionSettings(j.at("detection"),o.detect);readExtractionSettings(j.at("extraction"),o.extract);
     o.preprocessing.filters=readFilterSettings(j.at("filters"));
     if(!(o.tau>0)||o.nbinned<1||std::abs(xbin)<1||std::abs(xbin)>4)throw std::runtime_error("Invalid main settings");

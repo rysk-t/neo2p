@@ -316,7 +316,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         if(progress)p.deepCadProgress=[progress](const std::string& s){progress->recordDeepCad(s);};
         p.xbin=src.xbin;p.fs=o.fs>0?o.fs:src.fs;p.tau=o.tau;p.nbins=o.nbinned;p.binSize=o.binSize;
         p.keepBinned=o.keepBinned;p.dataBin=o.writeBin;p.denoise=o.denoise;p.denoiseBlock=o.denoiseBlock;
-        std::copy_n(o.margin,4,p.margin);p.detect=o.detect;p.extract=o.extract;p.classifier=o.classifier;
+        std::copy_n(o.margin,4,p.margin);p.detectArea=o.detectArea;p.detect=o.detect;p.extract=o.extract;p.classifier=o.classifier;
         p.binningTestHooks=o.binningTestHooks;
         p.minDiameterUm=o.minDiameterUm;p.threads=o.threads;p.mc=o.rawMotionOptions;p.interpolation=o.rawInterpolation;
         p.optimize=o.optimizePlane>=0&&o.optimized;p.optimizePlane=o.optimizePlane;p.optimized=o.optimized;
@@ -710,9 +710,9 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             if (which[size_t(q)] == o.optimizePlane) qo = q;
         const PlaneSpec& ps = src.planes[size_t(which[size_t(qo)])];
         const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, W / 4);
-        const int y0 = std::max(ycut, o.margin[0]), y1 = H - std::max(ycut, o.margin[1]);
-        const int x0 = std::max(xcut, o.margin[2]), x1 = W - std::max(xcut, o.margin[3]);
-        if (y1 - y0 < 16 || x1 - x0 < 16) return err = ps.name + ": detection region too narrow (margins)", false;
+        neo2p::DetectRegion region;  // (with an area: its bounding box inside the crop and the margins, and its mask)
+        if (!neo2p::detectRegion(H, W, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+        const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
         const int Lyc = y1 - y0, Lxc = x1 - x0;
         std::vector<float> cm;
         std::vector<int64_t> sh;
@@ -763,9 +763,9 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // The detection's region: the motion crop (the largest rigid shift either way, as suite2p) and the margins asked
         // for (yrange / xrange), the larger of the two at each side.
         const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, W / 4);
-        const int y0 = std::max(ycut, o.margin[0]), y1 = H - std::max(ycut, o.margin[1]);
-        const int x0 = std::max(xcut, o.margin[2]), x1 = W - std::max(xcut, o.margin[3]);
-        if (y1 - y0 < 16 || x1 - x0 < 16) return err = ps.name + ": detection region too narrow (margins)", false;
+        neo2p::DetectRegion region;  // (with an area: its bounding box inside the crop and the margins, and its mask)
+        if (!neo2p::detectRegion(H, W, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+        const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
         const int Lyc = y1 - y0, Lxc = x1 - x0;
         std::vector<float> cm;
         std::vector<int64_t> sh;
@@ -787,6 +787,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         }
         DetectOptions dop = o.detect;
         dop.threads = o.threads;
+        dop.area = region.mask;
+        if (!o.detectArea.empty()) report += fmt("%s: detection area %.1f%% of the image, rows %d .. %d, columns %d .. %d\n", ps.name.c_str(), 100 * region.fraction, y0, y1, x0, x1);
         DetectOutput det;
         std::vector<float> rawSd;
         if(filtered&&neo2p::usesSuite2p(dop.method)){
@@ -798,7 +800,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         }
         const auto* blocks = originalBlocks.maps.empty() ? nullptr : &originalBlocks;
         if (!neo2p::detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, W, dop, det, err,&cancel,blocks,rawSd.empty()?nullptr:&rawSd)) return err = ps.name + ": " + err, false;
-        if(det.limitReached){const auto warning=ps.name+": "+neo2p::detectionLimitWarning(dop.maxRois);report+=warning+"\n";std::cerr<<warning<<std::endl;}
+        if(det.limitReached){const auto warning=ps.name+": "+neo2p::detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
         if(!rawSd.empty())report+=fmt("%s: raw detection noise floor %.3f, activity threshold %.2f\n",ps.name.c_str(),det.noiseFloorRatioUsed,det.activityThreshold);
         cm.clear(), cm.shrink_to_fit();
         std::vector<RoiStat> stat = std::move(det.stat);
@@ -880,7 +882,10 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             ops["motion_warning"]=motionWarnings[size_t(k)];
         }
         ops["detection_limit_reached"]=det.limitReached;
-        if(det.limitReached)ops["detection_warning"]=neo2p::detectionLimitWarning(dop.maxRois);
+        ops["detect_region"]={y0,y1,x0,x1};
+        if(!o.detectArea.empty())ops["detect_area"]=o.detectArea.polygons,ops["detect_area_fraction"]=region.fraction;
+        if(det.limitReached)ops["detection_warning"]=neo2p::detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
+        if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
         if(o.preprocessing.scanEvidence.is_array())ops["preprocessing"]["scan_direction"]=o.preprocessing.scanEvidence;
         if(o.preprocessing.scanPreview.is_array())ops["preprocessing"]["scan_preview"]=o.preprocessing.scanPreview;
         if(!rawSd.empty())ops["detect_noise_reference"]={{"mode","raw_floor"},{"ratio_used",det.noiseFloorRatioUsed},{"activity_threshold",det.activityThreshold}};
@@ -981,6 +986,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                                              {"motion_paths", src.motionPaths},
                                              {"decimate_x", src.decimateX},
                                              {"margins_px", o.margin},
+                                             {"detect_area", o.detectArea.polygons},
                                              {"max_bins", o.nbinned},
                                              {"denoise_block_px", o.denoiseBlock},
                                              {"threads", o.threads},

@@ -800,8 +800,10 @@ bool optimizeDetect(const Source& src, int planeIndex, const RunOptions& base, O
     if (!(fps > 0) || src.T < 2) return err = "Auto-optimize: a time series with a frame rate is required", false;
     const PlaneSpec& spec = src.planes[size_t(planeIndex)];
     const int ycut = std::min(spec.ycut, src.H / 4), xcut = std::min(spec.xcut, src.W / 4);
-    const int y0 = std::max(ycut, base.margin[0]), y1 = src.H - std::max(ycut, base.margin[1]);
-    const int x0 = std::max(xcut, base.margin[2]), x1 = src.W - std::max(xcut, base.margin[3]);
+    // (with an area: searched in its bounding box, without its mask; the run that follows detects inside the area)
+    neo2p::DetectRegion region;
+    if (!neo2p::detectRegion(src.H, src.W, ycut, xcut, base.margin, base.detectArea, region, err)) return err = "Auto-optimize: " + err, false;
+    const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
     const int h = y1 - y0, w = x1 - x0;
     const int bin = neo2p::suite2pBinSize(src.T, base.nbinned, base.tau, fps, base.binSize);
     const int nb = neo2p::binCount(src.T, base.nbinned, bin);

@@ -645,6 +645,7 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
         return err = "NeoSoma: invalid crop or evidence", false;
     if (!(o.somaThreshold > 0 && core::finiteBits(o.somaThreshold)) || !(o.maxOverlap >= 0 && core::finiteBits(o.maxOverlap)))
         return err = "NeoSoma: invalid threshold or overlap", false;
+    if (o.area && o.area->size() != px) return err = "NeoSoma: the area's mask is not the movie's size", false;
     std::vector<uint8_t> blocked(px);
     // -1: free, -2: already shared, >=0: index of the sole owning ROI. Protect earlier
     // anatomical masks as well as new ones against aggregate overlap from several other masks.
@@ -660,6 +661,7 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
             if (canceled(cancel)) return err = "Canceled", false;
             if (int(out.stat.size()) >= o.maxRois) break;
             if (blocked[size_t(seed.y) * cw + seed.x]) continue;
+            if (!inDetectArea(o, seed.y, seed.x, ch, cw)) continue;  // (2026-12-10) the area: no cell seeded outside
             RoiStat roi;
             std::vector<size_t> mask, background;
             if (!makeMask(e, seed, anatomy, o.connected, roi, mask, background)) continue;

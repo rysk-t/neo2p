@@ -49,9 +49,10 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
 // A frame's signal (Ly x Lx floats) into buf; false if the frame is not there (its F and Fneu are then NaN). Called
 // from several threads at once.
 using FrameSource = std::function<bool(int t, float* buf)>;
-// F and Fneu: n x T.
+// F and Fneu: n x T. exactSums false: every frame's neuropil summed in the list's order (the same values; for the tests
+// to compare).
 void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, int threads, std::vector<float>& F,
-                   std::vector<float>& Fneu);
+                   std::vector<float>& Fneu, bool exactSums = true);
 
 // Frames that are not there (NaN: a block the acquisition software filled with zeros, left out by the extraction; 2026-11-01)
 // in n traces of T: put in by the straight line between their neighbours (at an end, the nearest there; a trace with none,

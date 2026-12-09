@@ -44,6 +44,7 @@ x86-64 環境では **AVX2 と FMA に対応する CPU** が必要です（Intel
 `Signal Extraction` の補助機能:
 
 - **Quick config...**: 最大投影（または平均像）上で対象サイズの円を合わせ、指示薬の目安 `tau`・フレームレート・対象構造（soma / dendrite / axon boutons / 1p。※1p は検出設定の調整のみで専用の 1 光子位置合わせは行いません）を選ぶと、変更点の差分を確認して適用・プリセット保存できます。
+- **Define area**（Registration と Detection の間）: `Draw area...` で画像（今の結果の平均像・最大像、なければ 100 フレームの平均像）を開き、多角形か矩形を描く。検出ははじめからその中だけで ROI を探す。Detection の `margins [px]` も同じ画像に表示される。領域なしなら画像全体。
 - **プリセット（`Save preset...`）**: Main / Registration / Detection / Extraction / Deconvolution / Classification の設定を `~/.neo2p/presets/<名前>.json` に保存できます（フレームレート・出力先・記録固有ファイルは除外。画素サイズが既知ならサイズ設定を µm で保存）。独自プリセットボタンは右クリックで上書き・削除できます。
 - **実行履歴**: 検出が完了するたび、設定と結果ファイル（`data.bin`、`binned.npy`、`mov.npy` などの大きな動画は除外）が `detection_history/<UTC日時>/` に保存されます。左上のドロップダウンから読み取り専用で比較でき、**Use these settings** で設定を **New run** にコピー、**Restore this result** で現在の状態を `before-restore` として退避したうえで結果を復元できます。
 
@@ -160,6 +161,7 @@ neo2p --run PATH OUTDIR [options]
 | `--denoise` | 検出前に suite2p の PCA denoise を適用 [オフ]（Suite2p および Hybrid の Suite2p 側のみ） |
 | `--high-pass N` | 検出用の時間ハイパス窓（ビン数）[100] |
 | `--margins T,B,L,R` | 検出から除外する縁の幅（px） |
+| `--detect-area X,Y,X,Y,...` | ROI を探す多角形。角を画像に対する割合（0〜1）で並べる。繰り返すと多角形を足せる（合わせた範囲）。GUI では `Define area` の段で描く |
 | `--xbin N` | 揺れ補正後に x 方向を N 列ずつ平均 |
 | `--auto` | 平均像から細胞径を推定し、直径・空間スケール・`spatial_hp_detect`・最小 ROI サイズを設定 |
 | `--min-size UM` | 指定径未満の ROI を非細胞に設定 |
@@ -268,7 +270,7 @@ neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを
 
 研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.2). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.3). https://github.com/rysk-t/neo2p (2026).
 
 使用した手法の原論文の引用も推奨します。
 

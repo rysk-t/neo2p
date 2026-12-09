@@ -22,6 +22,7 @@
 #include <cstring>
 #include <iterator>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -162,6 +163,72 @@ void testMaskedExtraction(const fs::path& dir) {
         for (int t = 0; t < 5; ++t)
             require(std::isnan(out.F[t]) == (t == 1) && std::isnan(out.Fneu[t]) == (t == 2) &&
                     std::isnan(out.spks[t]) == (t == 1 || (coeff && t == 2)), "spike dependency mask");
+    }
+}
+
+// The neuropil summed as integers gives the bits of the sums in the list's order: frames of integers, halves and
+// quarters (with NaN, Inf and -0), of other values, some of each, and of the largest values taken (and just past them);
+// neuropil lists sorted, whole, shuffled, with repeats, empty and at the image's end; frames not there; one frame at a
+// time and four, one thread and several.
+void testExactNeuropil() {
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    std::mt19937 rng(20261209);
+    auto below = [&](uint32_t n) { return uint32_t(rng() % n); };
+    for (int px : {1, 7, 8, 9, 64, 1000, 4096}) {
+        neo2p::Masks m, sorted;  // sorted: no ROI of more blocks of 8 pixels than the whole image
+        for (int k = 0; k < 7; ++k) {
+            std::vector<uint32_t> cell, np;
+            std::vector<float> lam;
+            for (int i = 0, c = 1 + int(below(5)); i < c; ++i) cell.push_back(below(uint32_t(px))), lam.push_back(float(1 + below(100)));
+            const float sum = std::accumulate(lam.begin(), lam.end(), 0.f);
+            for (float& w : lam) w /= sum;
+            if (k == 1) for (int i = 0; i < px; ++i) np.push_back(uint32_t(i));           // whole
+            else if (k == 4) np = {uint32_t(px - 1)};                                     // the last pixel
+            else if (k == 5) for (int i = std::max(0, px - 11); i < px; ++i) np.push_back(uint32_t(i));
+            else if (k != 6) for (int i = 0; i < px; ++i) if (below(2)) np.push_back(uint32_t(i));  // (6: none)
+            if (k == 2) std::shuffle(np.begin(), np.end(), rng);
+            if (k == 3) for (int i = 0, c = int(np.size()); i < c; i += 3) {
+                const uint32_t again = np[size_t(i)];
+                np.insert(np.begin() + below(uint32_t(np.size())), again);
+            }
+            m.cell.push_back(cell), m.lam.push_back(lam), m.neuropil.push_back(np);
+            if (k != 2 && k != 3) sorted.cell.push_back(cell), sorted.lam.push_back(lam), sorted.neuropil.push_back(np);
+        }
+        // the whole image is ceil(px / 8) blocks of 8 pixels: the largest value extractTraces() sums as integers
+        const float largest = float(std::min<uint64_t>(uint64_t(1) << 24, uint64_t(0x7fffffff) / uint64_t((px + 7) / 8))) / 4;
+        for (int kind = 0; kind < 9; ++kind) for (int T : {3, 17, 40}) {
+            std::vector<float> movie(size_t(T) * px);
+            for (int t = 0; t < T; ++t) for (int i = 0; i < px; ++i) {
+                float& v = movie[size_t(t) * px + i];
+                const float whole = float(int(below(65536 * 2)) - 65536);
+                const int k = kind == 4 ? t % 4 : kind;
+                v = k == 0 ? whole : k == 1 ? whole / 2 : k == 2 ? whole / 4 : k == 3 ? whole / 3 :
+                    kind == 5 ? largest : kind == 6 ? -largest : kind == 7 ? (below(2) ? largest : -largest) :
+                    below(50) ? largest : std::nextafter(largest, inf);
+                if (kind < 5) {
+                    const uint32_t r = below(40);
+                    if (r < 3) v = nan;
+                    else if (r == 3) v = inf;
+                    else if (r == 4) v = -inf;
+                    else if (r == 5) v = -0.f;
+                    if (t % 9 == 7) v = i % 2 ? nan : -0.f;  // a frame of nothing but -0 and NaN
+                }
+            }
+            auto frame = [&](int t, float* buf) {
+                std::copy_n(movie.data() + size_t(t) * px, px, buf);
+                return t % 11 != 5;
+            };
+            const neo2p::Masks& masks = kind < 5 ? m : sorted;
+            for (int threads : {1, 3}) {
+                std::vector<float> F, N, listF, listN;
+                neo2p::extractTraces(masks, T, size_t(px), frame, threads, F, N);
+                neo2p::extractTraces(masks, T, size_t(px), frame, threads, listF, listN, false);
+                require(F.size() == listF.size() && N.size() == listN.size() &&
+                        !std::memcmp(F.data(), listF.data(), F.size() * sizeof(float)) &&
+                        !std::memcmp(N.data(), listN.data(), N.size() * sizeof(float)),
+                        "exact neuropil sums: px " + std::to_string(px) + ", kind " + std::to_string(kind) + ", T " + std::to_string(T));
+            }
+        }
     }
 }
 
@@ -1133,6 +1200,7 @@ int main(int argc, char** argv) {
             testBinning();
             testPackedNaNMask();
             testMaskedExtraction(temp.path / "cells");
+            testExactNeuropil();
             testRedeconvolution(temp.path / "cells");
             testPipelineSupport(temp.path);
             testMeasures(temp.path);

@@ -105,6 +105,9 @@ struct RunOptions {
     bool denoise = false;
     int denoiseBlock = 64;
     int margin[4] = {0, 0, 0, 0};
+    // The area ROIs are looked for in (--detect-area; detect.h: DetectArea), inside the motion crop and the margins; none:
+    // all of that. The same for every plane.
+    DetectArea detectArea;
     ExtractOptions extract;      // suite2p's extraction settings (fs and tau from above)
     std::string classifier;      // tools/suite2p_classifier.py's json; "": no classifier (every ROI a cell)
     // ROIs whose cell body is smaller across than this [um] made not cells after the run (markSmall; 0: none); the
