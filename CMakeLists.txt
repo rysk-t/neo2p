@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS the programs run on")
 # The release's version: in the windows' title, neo2p --version and the app's Info.plist as
 # v<VERSION> (<commit>). Raise it for each release, before its tag vX.Y.Z (the release workflow checks the two agree).
-project(neo2p VERSION 0.9.0 LANGUAGES CXX)
+project(neo2p VERSION 0.9.1 LANGUAGES CXX)
 
 option(NEO2P_ENABLE_DEEPCAD "Build the experimental standalone DeepCAD-RT training/inference tool" OFF)
 option(NEO2P_PUBLIC_BUILD "Disable laboratory-only DeepCAD execution in the public build" OFF)

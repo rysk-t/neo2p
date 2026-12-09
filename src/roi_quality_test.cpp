@@ -208,6 +208,8 @@ void checkStats(const fs::path& dir) {
     require(bins.size() == 2048 && bins[24] == 2 && bins[1024 + 24] == 6 && std::isnan(bins[31]), "per-pixel bin counts");
     require(mean[24] == 6 && std::abs(sd[24] - std::sqrt(40./3)) < 1e-6 && mx[24] == 6, "tail contributes only to mean and variance");
     require(mean[31] == 0 && sd[31] == 0 && mx[31] == 0, "finite unsupported images");
+    const auto mn = readFloats(dir / "minImg.npy");  // (Max - Min, )
+    require(mn.size() == mx.size() && mn[24] == 2 && mn[31] == 0, "minImg: the binned movie's minimum");
 }
 
 void testPipelineSupport(const fs::path& dir) {
@@ -943,6 +945,37 @@ void testAtomicRoiEdit(const fs::path& baseDir,size_t length=0) {
             sameStat(a.junk.stat,b.junk.stat)&&sameVector(a.junk.F,b.junk.F)&&sameVector(a.junk.Fneu,b.junk.Fneu)&&sameVector(a.junk.spks,b.junk.spks)&&
             sameVector(a.junk.iscell,b.junk.iscell)&&a.junk.removedAt==b.junk.removedAt;
     };
+    { // many at once (one pass, not one erase each): the rest and the junk in ROI order, the selection renumbered
+        const auto dir=root/"many";fs::create_directory(dir);
+        std::string err;
+        s2p::PlaneData seed;seed.dir=dir;seed.W=seed.H=16;seed.T=4;seed.fs=10;const int n=7;
+        seed.ops={{"Ly",16},{"Lx",16},{"nframes",4},{"fs",10.0},{"rois",n},{"cells",n}};
+        seed.stat.resize(n);
+        for(int i=0;i<n;++i){auto& s=seed.stat[i];s.xpix={i*2};s.ypix={i};s.lam={1.f};s.npix=1;seed.iscell.push_back(1);seed.iscell.push_back(i/10.);
+            for(int t=0;t<4;++t)seed.F.push_back(float(100*i+t)),seed.Fneu.push_back(float(i)),seed.spks.push_back(float(t));}
+        require(s2p::saveAll(seed,err),err);
+        for(const auto* f:{L"meanImg.npy",L"meanImgE.npy",L"Vcorr.npy",L"max_proj.npy"})
+            require(neo2p::writeNpy(dir/f,"<f4",{16,16},std::vector<float>(256,1.f)),"seed image");
+        require(neo2p::writeOpsNpy(dir,seed.ops,err),err);
+        s2p::PlaneData p;require(s2p::loadPlane(dir,p,err),err);
+        require(s2p::removeRois(p,{6,1,4,3,4},err),err);
+        const auto rowsOf=[](const std::vector<float>& F,size_t T){std::vector<int> r;for(size_t i=0;i*T<F.size();++i)r.push_back(int(F[i*T]/100));return r;};
+        const auto xs=[](const std::vector<s2p::RoiStat>& st){std::vector<int> r;for(auto& s:st)r.push_back(s.xpix.at(0)/2);return r;};
+        const std::vector<int> kept{0,2,5},gone{1,3,4,6};
+        bool ok=rowsOf(p.F,4)==kept&&xs(p.stat)==kept&&rowsOf(p.junk.F,4)==gone&&xs(p.junk.stat)==gone&&p.iscell.size()==6&&std::abs(p.iscell[3]-.2)<1e-9&&
+            p.junk.iscell.size()==8&&std::abs(p.junk.iscell[7]-.6)<1e-9&&p.Fneu.size()==12&&p.Fneu[8]==5.f&&p.junk.removedAt.size()==4;
+        require(ok,"removeRois: many at once, the rest and the junk in ROI order");
+        require(s2p::restoreJunk(p,{3,0},err),err);
+        ok=rowsOf(p.F,4)==std::vector<int>{0,2,5,1,6}&&rowsOf(p.junk.F,4)==std::vector<int>{3,4}&&xs(p.junk.stat)==std::vector<int>{3,4}&&
+            p.junk.removedAt.size()==2&&p.junk.iscell.size()==4&&std::abs(p.junk.iscell[1]-.3)<1e-9;
+        require(ok,"restoreJunk: several at once, the junk left in order");
+        s2p::curation::Selection one,many;one.chosen=many.chosen={0,1,2,3,4,5,6,9};one.active=many.active=5;one.anchor=many.anchor=4;
+        for(int i:{6,4,3,1})one.removed(i);
+        many.removed(std::vector<int>{1,3,4,6});
+        require(one.chosen==many.chosen&&one.active==many.active&&one.anchor==many.anchor&&
+            many.chosen==std::set<int>{0,1,2,5}&&many.active==2&&many.anchor==-1,"Selection: removed all at once as one by one");
+        std::puts("  PASS  many ROIs to the junk and back in one pass, the selection renumbered");
+    }
     for(int operation=0;operation<4;++operation){ // remove, add, restore final, restore one of two
         const auto dir=root/("op-"+std::to_string(operation));fs::create_directory(dir);
         std::string err;

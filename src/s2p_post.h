@@ -9,7 +9,8 @@
 //   baseline  F0: suite2p's maximin (Gaussian sigma [frames], then the minimum and the maximum over a window [s]: the
 //             extraction's own, s2p::baselineMaximin), a running percentile (window [s]; 0 = the whole trace), or none
 //             (F0 = 0, and ΔF/F is then F - c Fneu)
-//   smooth    a centred moving mean or Savitzky-Golay (polynomial order) over a window [s] (0 = none), after the signal
+//   smooth    a centred median (frames; none by default), then a centred moving mean or Savitzky-Golay (polynomial order)
+//             over a window [s] (0 = none), after the signal
 //   scale     none, z-score, or each trace to 0 .. 1 (min - max), last
 #pragma once
 
@@ -54,6 +55,9 @@ struct Options {
     double winS = 60, sigFrames = 10;  // maximin
     double percentile = 20, pctWinS = 60;  // [%], [s] (0: the whole trace)
     double smoothS = 0;        // [s] the window
+    // A centred median over this many frames just before the smoothing, after the baseline ("a median
+    // filter in front of the smoothing"). Made odd; <= 1: none. Not on Spikes (it would take the events away).
+    int smoothMedianFrames = 0;
     int smoothMethod = 0;      // 0 the moving mean, 1 Savitzky-Golay 
     int sgOrder = 3;           // Savitzky-Golay's polynomial order
     int threads = 0;

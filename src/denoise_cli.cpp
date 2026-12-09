@@ -207,7 +207,7 @@ int denoiseTestCheck(const fs::path& input,const fs::path& givenOut,int argc,wch
             for(int t=0;t<T;++t)if(!page(t,z,c))valid[t]=0;
             read=[&](int t,float* p){
                 const size_t k=(size_t(t)*rec.Z+z)*rec.C+c;
-                if(k>=rec.pagePtr.size()||!rec.pagePtr[k]) {std::fill_n(p,size_t(H)*W,0.f); return true;}
+                if(k>=rec.pagePtr.size()||!rec.pagePtr[k]||rec.missing(t,z,c/rec.adCh)) {std::fill_n(p,size_t(H)*W,0.f); return true;}
                 return rec.readScanPlane(t,z,c,p,scratch,own);
             };
         } else return fail("input must be a TIFF, .npy, or .bin");

@@ -73,7 +73,7 @@ struct TiffMapping {
 bool signedTiff(const fs::path& p,const InputOptions& o,Movie& m) {
     using namespace neo2p::core::vproc;
     TiffMapping map;TiffInfo t;std::string err;
-    if(!map.open(p)||!readTiff(map.data,map.size,t,err,false)||t.sampleFormat!=2)return false;
+    if(!map.open(p)||!readTiff(map.data,map.size,t,err,false)||t.sampleFormat!=2||t.compression!=1)return false;  // (PackBits: through Recording)
     // Hierarchies specific to ScanImage remain the responsibility of
     // Recording; do not guess their axes in this fallback.
     if(t.description.find("SI.")!=std::string::npos||t.software.find("SI.")!=std::string::npos||
@@ -104,7 +104,7 @@ bool signedTiff(const fs::path& p,const InputOptions& o,Movie& m) {
     std::vector<uint64_t> offsets(nt,UINT64_MAX);
     for(int i=0;i<nt;++i) {
         const uint64_t k=(uint64_t(i)*z+slice)*c+channel;
-        const uint64_t off=t.pages.size()==1&&images>1?t.pages[0]+k*pageBytes:
+        const uint64_t off=t.pages.size()==1&&images>1&&!t.stopped?t.pages[0]+k*pageBytes:
                            k<t.pages.size()?t.pages[size_t(k)]:map.size;
         if(off>map.size||pageBytes>map.size-off){m.valid[i]=0;continue;}
         offsets[i]=off;
@@ -198,7 +198,7 @@ Movie readMovie(const fs::path& p,const InputOptions& o) {
         m.reader=[recOwner,state,z,c,w=m.w,h=m.h](int t,int y,int x,int nh,int nw,float* dst){
             auto& rec=*recOwner;
             const auto k=(size_t(t)*rec.Z+z)*rec.C+c;
-            if(k>=rec.pagePtr.size()||!rec.pagePtr[k]){std::fill_n(dst,size_t(nh)*nw,0.f);return;}
+            if(k>=rec.pagePtr.size()||!rec.pagePtr[k]||rec.missing(t,z,c/rec.adCh)){std::fill_n(dst,size_t(nh)*nw,0.f);return;}
             if(nh==h&&nw==w){
                 require(rec.readScanPlane(t,z,c,dst,state->scratch,state->own),"TIFF frame read failed");return;
             }

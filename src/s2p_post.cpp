@@ -711,6 +711,7 @@ std::vector<float> process(const std::vector<float>& F, const std::vector<float>
         std::vector<float> sgScratch;
         for (int k = wid; k < n; k += nw) {
             float* xk = &x[size_t(k) * T];
+            if (o.signal != kSpikes && o.smoothMedianFrames > 1) median(xk, T, o.smoothMedianFrames);  // (the gaps filled: missing)
             if (o.smoothMethod == 1) {
                 if (sgW > 0) applySavitzkyGolay(xk, T, sgW, sgP, sgScratch);
             } else {
@@ -884,12 +885,13 @@ bool fromJson(const nlohmann::json& j, Options& o, Selection& s, std::string& er
         o.winS = j.value("win_baseline_s", o.winS), o.sigFrames = j.value("sig_baseline_frames", o.sigFrames);
         o.percentile = j.value("percentile", o.percentile), o.pctWinS = j.value("percentile_window_s", o.pctWinS);
         o.smoothS = j.value("smoothing_window_s", o.smoothS), o.sgOrder = j.value("savgol_order", o.sgOrder);
+        o.smoothMedianFrames = j.value("smoothing_median_frames", o.smoothMedianFrames);
         if (smoothing == 0) o.smoothS = 0;
         else o.smoothMethod = smoothing - 1;
         s.plane = j.value("plane", s.plane), s.average = j.value("plane_mean", s.average), s.mix = j.value("mix_planes", s.mix);
         s.clusters = std::max(0, j.value("clusters", s.clusters));
         if (o.winS <= 0 || o.sigFrames <= 0 || o.percentile < 0 || o.percentile > 100 || o.pctWinS < 0 || o.smoothS < 0 || o.sgOrder < 0 ||
-            o.medianFrames < 0 || o.medianFrames > 999 || !(std::fabs(o.offset) <= 65535) ||
+            o.medianFrames < 0 || o.medianFrames > 999 || o.smoothMedianFrames < 0 || o.smoothMedianFrames > 999 || !(std::fabs(o.offset) <= 65535) ||
             !(o.dffFloor >= 0 && o.dffFloor <= 1000))
             return err = "a setting out of range", false;
         return true;
@@ -911,6 +913,7 @@ nlohmann::json toJson(const Options& o, const Selection& s) {
             {"percentile_window_s", o.pctWinS},
             {"smoothing", o.smoothS > 0 ? (o.smoothMethod == 1 ? "savgol" : "mean") : "none"},
             {"smoothing_window_s", o.smoothS},
+            {"smoothing_median_frames", o.smoothMedianFrames},
             {"savgol_order", o.sgOrder},
             {"scale", kScales[o.scale]},
             {"plane", s.plane},

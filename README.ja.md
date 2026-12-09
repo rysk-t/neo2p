@@ -49,7 +49,7 @@ x86-64 環境では **AVX2 と FMA に対応する CPU** が必要です（Intel
 
 ## 対応データ形式
 
-- **TIFF**（非圧縮 16 ビット）: ScanImage、ImageJ ハイパースタック（ビッグエンディアンおよび 4 GB 超の単一 IFD を含む）、通常の複数ページ TIFF。
+- **TIFF**（16 ビット、非圧縮または PackBits）: ScanImage、ImageJ ハイパースタック（ビッグエンディアンおよび 4 GB 超の単一 IFD を含む）、通常の複数ページ TIFF。
 - **Nikon ND2**（非圧縮）。
 - **浜松ホトニクス DCIMG**（1 ファイル 1 チャンネルの時系列。カメラカウントは 1/2 スケール）。
 - **`.dat` + `Config_*.txt`**（生データ、分割ファイル、複数パス・チャンネル、タイムマルチプレクス対応）。
@@ -268,7 +268,7 @@ neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを
 
 研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.0). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.1). https://github.com/rysk-t/neo2p (2026).
 
 使用した手法の原論文の引用も推奨します。
 

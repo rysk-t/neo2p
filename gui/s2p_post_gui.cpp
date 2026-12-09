@@ -152,6 +152,7 @@ public:
             if (a.rfind(L"--floor=", 0) == 0) o_.dffFloor = std::clamp(_wtof(a.c_str() + 8), 0.0, 20.0);
             if (a.rfind(L"--offset=", 0) == 0) o_.offset = std::clamp(_wtof(a.c_str() + 9), -65535.0, 65535.0);
             if (a.rfind(L"--median=", 0) == 0) o_.medianFrames = std::clamp(_wtoi(a.c_str() + 9), 0, 99);
+            if (a.rfind(L"--smooth-median=", 0) == 0) o_.smoothMedianFrames = std::clamp(_wtoi(a.c_str() + 16), 0, 99);
             if (a.rfind(L"--savgol=", 0) == 0) {
                 o_.smoothMethod = 1, o_.smoothS = std::max(0.0, _wtof(a.c_str() + 9));
                 const size_t comma = a.find(L',');
@@ -586,6 +587,17 @@ private:
 
         ImGui::Spacing();  // a small gap between the categories
         ImGui::SeparatorText("Smoothing and Scale");
+        ImGui::BeginDisabled(o_.signal == s2p::post::kSpikes);
+        ImGui::SetNextItemWidth(120 * scale_);
+        if (ImGui::DragInt("Median first [frames]", &o_.smoothMedianFrames, 0.05f, 0, 99, o_.smoothMedianFrames > 1 ? "%d" : "off", ImGuiSliderFlags_AlwaysClamp))
+            dirty_ = true;
+        tip(fmt("A median over this window just before the smoothing below (after the baseline): each sample replaced by the median of the frames around it.\n"
+                "0 or 1 = off; even values round up to odd (currently %d frames). Unused for Spikes. (Median [frames] above is the one before the baseline.)",
+                s2p::post::medianWindow(T_, o_.smoothMedianFrames)),
+            fmt("下の平滑化の直前 (baseline の後) にかける中央値: 各点を前後あわせてこの数のフレームの中央値に置き換える。\n"
+                "0 か 1 でなし。偶数は 1 つ増やして奇数にする (いまは %d フレーム)。Spikes には使わない (上の Median [frames] は baseline の前にかけるもの)",
+                s2p::post::medianWindow(T_, o_.smoothMedianFrames)));
+        ImGui::EndDisabled();
         const char* methods[] = {"Moving mean", "Savitzky-Golay"};
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##smooth", &o_.smoothMethod, methods, 2)) dirty_ = true;

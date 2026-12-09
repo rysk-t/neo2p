@@ -112,7 +112,7 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
     while (ifd && ifd + head <= n && t.pages.size() < 8000000) {
         const uint64_t count = big ? u64(ifd) : u16(ifd);
         if (ifd + head + count * entry + fit > n) break;
-        uint64_t W = 0, H = 0, bits = 0, comp = 1, spp = 1, sfmt = 1;
+        uint64_t W = 0, H = 0, bits = 0, comp = 1, spp = 1, sfmt = 1, predictor = 1, rowsPerStrip = 0;
         std::vector<uint64_t> offs, lens;
         const bool first = t.pages.empty();
         for (uint64_t k = 0; k < count; ++k) {
@@ -141,6 +141,8 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
             case 259: comp = value(0); break;
             case 277: spp = value(0); break;
             case 339: sfmt = value(0); break;
+            case 317: predictor = value(0); break;
+            case 278: rowsPerStrip = value(0); break;
             case 273: for (uint64_t i = 0; i < cnt && i < 100000; ++i) offs.push_back(value(i)); break;
             case 279: for (uint64_t i = 0; i < cnt && i < 100000; ++i) lens.push_back(value(i)); break;
             case 270: if (first) t.description = text(); break;
@@ -151,17 +153,52 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
             }
         }
         const uint64_t next = big ? u64(ifd + head + count * entry) : u32(ifd + head + count * entry);
+        // PackBits (32773) as well as none (1), not for an external preview TIFF (read page by page from the file)
+        const bool packBits = comp == 32773 && !previewFloat;
         if (first) {
-            if (!((bits == 16 && sfmt != 3) || (previewFloat && bits == 32 && sfmt == 3)) || comp != 1 || spp != 1)
-                return err = fmt("Only uncompressed 16-bit integer, 1-sample TIFFs can be read (this one: %llu bit, compression %llu, %llu samples)",
+            if (!((bits == 16 && sfmt != 3) || (previewFloat && bits == 32 && sfmt == 3)) || !(comp == 1 || packBits) || spp != 1)
+                return err = fmt("Only uncompressed or PackBits 16-bit integer, 1-sample TIFFs can be read (this one: %llu bit, compression %llu, %llu samples)",
                                  (unsigned long long)bits, (unsigned long long)comp, (unsigned long long)spp),
                        false;
+            if (packBits && predictor != 1) return err = fmt("PackBits TIFF with a predictor (%llu): not read", (unsigned long long)predictor), false;
             if (!W || !H) return err = "TIFF has no image dimensions", false;
             t.W = int(W), t.H = int(H), t.sampleFormat = int(sfmt);
             t.bits = int(bits);
+            t.compression = int(comp);
             pageBytes = W * H * (bits/8);
         } else if (W != uint64_t(t.W) || H != uint64_t(t.H)) {
             break;  // another image (a thumbnail): the stack ends here
+        } else if (!previewFloat) {
+            // A page of the same size stored otherwise (compressed differently, other bits, samples or a predictor; a
+            // page that omits BitsPerSample is 1 bit, as TIFF 6.0 says, unless its uncompressed bytes are a 16-bit
+            // page's): the stack ends before it, said in the note
+            uint64_t bytes = 0;
+            for (uint64_t len : lens) bytes += len;
+            const uint64_t b = bits ? bits : (comp == 1 && bytes == pageBytes ? uint64_t(t.bits) : 1);
+            if (comp != uint64_t(t.compression) || b != uint64_t(t.bits) || spp != 1 || predictor != 1 ||
+                sfmt != uint64_t(t.sampleFormat)) {
+                t.cut = fmt("TIFF page %zu stored otherwise than the first (compression %llu, %llu bits): the stack ends before it. ",
+                            t.pages.size() + 1, (unsigned long long)comp, (unsigned long long)b);
+                t.stopped = true;
+                break;
+            }
+        }
+        if (t.compression == 32773) {  // its strips anywhere in the file, each decoded on reading
+            const uint64_t rps = rowsPerStrip && rowsPerStrip < uint64_t(t.H) ? rowsPerStrip : uint64_t(t.H);
+            bool inside = !offs.empty() && offs.size() == lens.size() && offs.size() == (uint64_t(t.H) + rps - 1) / rps;
+            std::vector<std::pair<uint64_t, uint64_t>> s;
+            for (size_t i = 0; inside && i < offs.size(); ++i) {
+                inside = offs[i] < n && lens[i] <= n - offs[i];
+                s.emplace_back(offs[i], lens[i]);
+            }
+            if (!inside) return err = fmt("PackBits TIFF page %zu: strips outside the file or not one a %llu rows", t.pages.size() + 1,
+                                          (unsigned long long)rps), false;
+            t.pages.push_back(offs[0]);
+            t.rowsPerStrip.push_back(int(rps));
+            t.strips.push_back(std::move(s));
+            t.ifds.push_back(ifd);
+            ifd = next;
+            continue;
         }
         bool together = !offs.empty() && offs.size() == lens.size();
         for (size_t i = 0; together && i + 1 < offs.size(); ++i) together = offs[i + 1] == offs[i] + lens[i];
@@ -173,6 +210,7 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
         }
         if (!together || offs[0] + pageBytes > n) {
             if (first) return err = "TIFF pixel data is not contiguous (unsupported layout)", false;
+            t.stopped = true;
             break;
         }
         t.oddPages = t.oddPages || offs[0] % 2;  // (read through a copy: Recording::openTiff)
@@ -181,7 +219,34 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
         ifd = next;
     }
     if (t.pages.empty()) return err = "No pages in the TIFF", false;
+    if (t.compression == 32773) {  // a page is known by its first strip: two pages sharing one are not read
+        std::vector<uint64_t> first = t.pages;
+        std::sort(first.begin(), first.end());
+        if (std::adjacent_find(first.begin(), first.end()) != first.end())
+            return err = "PackBits TIFF pages sharing their first strip: not read", false;
+    }
     return true;
+}
+
+size_t unpackBits(const uint8_t* src, size_t n, uint8_t* dst, size_t room) {
+    // Each run starts with a byte h: 0 .. 127 the next h + 1 bytes as they are, -127 .. -1 the next byte 1 - h times,
+    // -128 nothing (the TIFF 6.0 specification, section 9).
+    size_t i = 0, o = 0;
+    while (i < n && o < room) {
+        const int h = int(int8_t(src[i++]));
+        if (h >= 0) {
+            const size_t c = std::min({size_t(h) + 1, n - i, room - o});
+            if (dst) std::memcpy(dst + o, src + i, c);
+            i += size_t(h) + 1, o += c;
+        } else if (h != -128) {
+            if (i >= n) break;
+            const size_t c = std::min(size_t(1 - h), room - o);
+            if (dst) std::memset(dst + o, src[i], c);
+            ++i;
+            o += c;
+        }
+    }
+    return o;
 }
 
 std::string tiffValue(const std::string& text, const std::string& key) {
@@ -306,8 +371,11 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         if (!ok) return false;
         TiffInfo t;
         if (!readTiff(m.data, m.size, t, err)) return err = u8(path.filename()) + ": " + err, false;
+        if (!t.cut.empty()) note += u8(path.filename()) + ": " + t.cut;
         if (!info.empty() && (t.W != info[0].W || t.H != info[0].H)) return err = "TIFF size mismatch: " + u8(path.filename()), false;
         if (!info.empty() && t.bigEndian != info[0].bigEndian) return err = "TIFF byte order mismatch (II and MM): " + u8(path.filename()), false;
+        if (!info.empty() && t.compression != info[0].compression)
+            return err = "TIFF compression mismatch (uncompressed and PackBits): " + u8(path.filename()), false;
         mapped_.back().pages = t.pages, mapped_.back().ifds = t.ifds;
         info.push_back(std::move(t));
     }
@@ -368,7 +436,8 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         T = std::max(1, intOf(tiffValue(desc, "frames"), 1));
         const uint64_t images = uint64_t(std::max(1, intOf(tiffValue(desc, "images"), 1)));
         // ImageJ's own large stacks have one IFD: the pixels follow one another.
-        if (info.size() == 1 && t0.pages.size() == 1 && images > 1) {
+        // (not when the stack ended before a page stored otherwise: its one page is not the single IFD)
+        if (info.size() == 1 && t0.pages.size() == 1 && images > 1 && t0.compression == 1 && !t0.stopped) {
             if (W <= 0 || H <= 0) return err = "Invalid ImageJ stack dimensions", false;
             const uint64_t pb = uint64_t(W) * uint64_t(H) * 2;
             Mapped& m = mapped_[0];
@@ -462,9 +531,20 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         cfg.adZero = 16384;
         note += "ScanImage 4 int16: read with 16384 added (0 V at 16384). ";
     }
-    if (t0.bigEndian || odd || sub || signed16) {
-        if (!copyTiffPages(t0.bigEndian, sub, err, signed16)) return false;
-        if (t0.bigEndian || odd)
+    // A PackBits TIFF: each page's strips decoded into the temporary file the first time it is handed out.
+    const bool packBits = t0.compression == 32773;
+    PackedPages packed;
+    if (packBits)
+        for (size_t f = 0; f < info.size(); ++f)
+            for (size_t k = 0; k < info[f].pages.size() && k < info[f].strips.size(); ++k) {
+                PackedPage& s = packed[mapped_[f].data + info[f].pages[k]];
+                s.stripBytes = uint64_t(info[f].rowsPerStrip[k]) * uint64_t(W) * 2;
+                for (const auto& [off, len] : info[f].strips[k]) s.strips.emplace_back(mapped_[f].data + off, len);
+            }
+    if (t0.bigEndian || odd || sub || signed16 || packBits) {
+        if (!copyTiffPages(t0.bigEndian, sub, err, signed16, packBits ? &packed : nullptr)) return false;
+        if (packBits) note += "PackBits TIFF: decoded into a temporary file. ";
+        else if (t0.bigEndian || odd)
             note += t0.bigEndian ? "Big-endian TIFF: read through a temporary file. " : "TIFF pixels at odd bytes: read through a temporary file. ";
     }
     double umX = um(t0.res[0]), umY = um(t0.res[1]);
@@ -855,7 +935,45 @@ bool Recording::makeUnpack(uint64_t bytes, size_t frames, const char* what, std:
     return false;
 }
 
-bool Recording::copyTiffPages(bool swap, uint16_t sub, std::string& err, bool signed16) {
+bool Recording::packedBroken(const uint16_t* page) const {
+    const size_t px = size_t(W) * size_t(H);
+    if (!page || !unpack_ || !unpack_->packedState || !px) return false;
+    const size_t k = size_t(page - unpack_->data) / px;
+    if (k >= unpack_->packed.size()) return false;
+    std::atomic<uint8_t>& state = unpack_->packedState[k];
+    uint8_t s = state.load(std::memory_order_acquire);
+    if (!s) {  // each strip's runs walked (the bytes not written) against the bytes its rows need
+        const PackedPage& pg = unpack_->packed[k];
+        const size_t total = px * 2;
+        size_t at = 0;
+        bool whole = pg.stripBytes > 0;
+        for (const auto& [src, len] : pg.strips) {
+            if (!whole || at >= total) break;
+            const size_t need = std::min<size_t>(size_t(pg.stripBytes), total - at);
+            whole = unpackBits(src, size_t(len), nullptr, need) == need;
+            at += size_t(pg.stripBytes);
+        }
+        s = whole && at >= total ? 1 : 2;
+        state.store(s, std::memory_order_release);
+    }
+    return s == 2;
+}
+
+void Recording::decodePacked(size_t k, uint8_t* out) const {
+    const size_t total = size_t(W) * size_t(H) * 2;
+    std::memset(out, 0, total);
+    if (!unpack_ || k >= unpack_->packed.size()) return;
+    const PackedPage& pg = unpack_->packed[k];
+    size_t at = 0;
+    for (const auto& [src, len] : pg.strips) {
+        if (at >= total || !pg.stripBytes) break;
+        unpackBits(src, size_t(len), out + at, std::min<size_t>(size_t(pg.stripBytes), total - at));
+        VirtualUnlock(const_cast<uint8_t*>(src), size_t(len));
+        at += size_t(pg.stripBytes);
+    }
+}
+
+bool Recording::copyTiffPages(bool swap, uint16_t sub, std::string& err, bool signed16, const PackedPages* packed) {
     std::unordered_map<const uint16_t*, size_t> index;  // each page once, in pagePtr's order
     std::vector<const uint8_t*> from;
     for (const uint16_t* p : pagePtr)
@@ -863,8 +981,8 @@ bool Recording::copyTiffPages(bool swap, uint16_t sub, std::string& err, bool si
     if (from.empty()) return true;
     const size_t px = size_t(W) * size_t(H);
     // Pages at even bytes: fixed in place in each file's copy-on-write view (nothing written to disk, the file left as
-    // it is); the temporary file only if a view cannot be made (or for pages at odd bytes).
-    bool even = true;
+    // it is); the temporary file only if a view cannot be made (or for pages at odd bytes, or PackBits pages).
+    bool even = !packed;
     for (const uint8_t* p : from) even = even && (reinterpret_cast<uintptr_t>(p) % 2 == 0);
     if (even) {
         bool views = true;
@@ -889,6 +1007,15 @@ bool Recording::copyTiffPages(bool swap, uint16_t sub, std::string& err, bool si
     }
     if (!makeUnpack(uint64_t(from.size()) * px * 2, from.size(), "the TIFF's pages", err)) return false;
     Unpack& u = *unpack_;
+    if (packed) {
+        u.packed.resize(from.size());
+        u.packedState.reset(new std::atomic<uint8_t>[from.size()]());
+        for (size_t k = 0; k < from.size(); ++k) {
+            const auto it = packed->find(from[k]);
+            if (it == packed->end()) return unpack_.reset(), err = "PackBits TIFF: a page without its strips", false;
+            u.packed[k] = std::move(it->second);
+        }
+    }
     u.from = std::move(from), u.swap = swap, u.sub = sub, u.signed16 = signed16, u.comp = 1, u.widthBytes = W * 2, u.bytes = 2, u.W = W, u.H = H;
     for (const uint16_t*& p : pagePtr)
         if (p) p = u.data + index[p] * px;
@@ -927,6 +1054,12 @@ void Recording::unpackFor(const uint16_t* p) const {
     if (u.ready[k].load(std::memory_order_relaxed)) return;
     const uint8_t* s = u.source(k);
     uint16_t* d = u.data + k * px * size_t(u.comp);
+    if (!u.packed.empty()) {  // a PackBits TIFF's page: its strips decoded, each at its own rows
+        decodePacked(k, reinterpret_cast<uint8_t*>(d));
+        u.fix(d, px);
+        u.ready[k].store(1, std::memory_order_release);
+        return;
+    }
     if (!u.from.empty()) {  // a TIFF's page: copied (from any byte), each value's two bytes the other way round when MM
         std::memcpy(d, s, px * 2);
         u.fix(d, px);
@@ -1076,9 +1209,12 @@ void Recording::readFilled(const fs::path& sessionFile) {
             for (uint64_t off : g.at) {
                 const size_t k = pageIndex(off);
                 if (k + per > m.pages.size()) continue;
+                // (a PackBits page: its first strip's byte alone, as the pages are smaller than px * 2 and the next
+                // page may begin within that)
+                const bool packedPages = unpack_ && !unpack_->packed.empty();
                 for (size_t j = k; j < k + per; ++j) {
                     const uintptr_t a = reinterpret_cast<uintptr_t>(m.data + m.pages[j]);
-                    filled_.push_back({a, a + px * 2});
+                    filled_.push_back({a, a + (packedPages ? 1 : px * 2)});
                 }
                 ++filledFound;
             }
@@ -1452,6 +1588,8 @@ bool Recording::readScanPlane(int t, int z, int c, float* dst, std::vector<uint1
         const Recording* k = memberAt(t);
         return k && k->readScanPlane(t,z,c,dst,scratch,own,timing,shortPhase,ordinal);
     }
+    // A PackBits page whose strips do not give the whole page: not read
+    if (tiff && unpack_ && unpack_->packedState && packedBroken(pageAddress(t,z,c))) return false;
     using Clock=std::chrono::steady_clock;
     const auto start=Clock::now();
     auto conversionStart=start;
@@ -1470,10 +1608,14 @@ bool Recording::readScanPlane(int t, int z, int c, float* dst, std::vector<uint1
         // reads the original bytes (also for odd-offset TIFFs) so neither is clipped.
         const uint16_t* p = pageAddress(t,z,c);
         if (!p) return false;
-        const uint8_t* src = unpack_->inPlace ? reinterpret_cast<const uint8_t*>(p) :
-                             unpack_->from[size_t(p-unpack_->data)/px];
-        if (!readAt(src,px*2,reinterpret_cast<uint8_t*>(scratch.data()),&own))
-            std::memcpy(scratch.data(),src,px*2);
+        if (!unpack_->packed.empty())  // PackBits: the page decoded again, its values not yet clipped
+            decodePacked(size_t(p-unpack_->data)/px,reinterpret_cast<uint8_t*>(scratch.data()));
+        else {
+            const uint8_t* src = unpack_->inPlace ? reinterpret_cast<const uint8_t*>(p) :
+                                 unpack_->from[size_t(p-unpack_->data)/px];
+            if (!readAt(src,px*2,reinterpret_cast<uint8_t*>(scratch.data()),&own))
+                std::memcpy(scratch.data(),src,px*2);
+        }
         if (unpack_->swap)
             for (auto& v : scratch) v = uint16_t(v << 8 | v >> 8);
         readDone();

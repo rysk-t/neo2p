@@ -151,9 +151,18 @@ inline constexpr double kDenoiseNoiseFloorMin = .25;
 // cancels in adjacent-frame differences; at a block boundary use each block's
 // own mean. The 1000-bin difference-chunk boundaries match sparsery. O(px)
 // memory, no second binned movie or repeated recording reads in detect scope.
+// highpass_time below 10 (suite2p's Gaussian high-pass, ): a ring of the last 2 radius + 1 bins (radius
+// 4 sigma + 0.5), each bin high-passed once the bins radius after it are in.
 class BinnedDetectionNoise {
 public:
     BinnedDetectionNoise(int nb, size_t pixels, int highpassTime);
+    // The bytes one holds (the Gaussian's ring: (2 radius + 1) x pixels floats, about 41 x for high_pass 5), for a check
+    // before they are allocated.
+    static uint64_t bytes(size_t pixels, int highpassTime) {
+        if (highpassTime >= 10 || highpassTime < 1) return uint64_t(pixels) * 24;
+        const uint64_t ring = uint64_t(2 * int(4.0 * highpassTime + 0.5) + 1);
+        return uint64_t(pixels) * (ring * 4 + 20);
+    }
     bool add(const float* bin);
     bool finish(std::vector<float>& sd) const;
 private:
@@ -161,6 +170,10 @@ private:
     size_t pixels_;
     std::vector<float> previous_, first_, blockSum_, lastCentered_;
     std::vector<double> square_;
+    int radius_ = 0, emitted_ = 0;  // the Gaussian's
+    std::vector<double> kernel_, smooth_;
+    std::vector<float> ring_;
+    void emitGaussian(int t);
 };
 
 // Exact sparsery noise estimator, including blockwise temporal high-pass.

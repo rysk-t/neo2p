@@ -78,8 +78,9 @@ bool parseConfig(const std::filesystem::path& file, ConfigInfo& c, std::string& 
 
 // ------------------------------------------------------------------ TIFF
 // Classic and BigTIFF, little-endian (II) or big-endian (MM, as ImageJ writes them by default; 2026-11-28); pages of
-// uncompressed 16-bit greyscale (one sample a pixel), each in one strip or in strips back to back: the acquisition
-// software's TIFFs and most others of the kind.
+// 16-bit greyscale (one sample a pixel), uncompressed (each page in one strip or in strips back to back: the acquisition
+// software's TIFFs and most others of the kind) or PackBits (compression 32773, as CaImAn's demo movie is written
+//): its strips decoded into a temporary file on reading (Recording::openTiff).
 struct TiffInfo {
     int W = 0, H = 0;
     std::vector<uint64_t> pages;        // where each page's pixels start (bytes into the file)
@@ -91,7 +92,16 @@ struct TiffInfo {
     int bits = 16;
     bool bigEndian = false;             // MM: the pixels' bytes swapped on reading (Recording::openTiff)
     bool oddPages = false;              // a page's pixels at an odd byte (ImageJ's after a long description): copied on reading
+    int compression = 1;                // 1 none, 32773 PackBits (every page of the file the same)
+    // PackBits: each page's strips (offset, bytes) in order, pages[k] its first strip's offset. Empty when uncompressed.
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> strips;
+    std::vector<int> rowsPerStrip;      // PackBits: each page's rows a strip (the last strip's what is left)
+    std::string cut;                    // a page of the same size stored otherwise, where the stack ends (said in the note)
+    bool stopped = false;               // the stack ended before a later IFD (its pages: not the single-IFD ImageJ layout)
 };
+
+// PackBits (TIFF compression 32773) of src[0, n) decoded into dst, at most room bytes; returns the bytes written.
+size_t unpackBits(const uint8_t* src, size_t n, uint8_t* dst, size_t room);
 
 bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool previewFloat = false);
 
@@ -328,6 +338,7 @@ public:
             const Recording* k = memberAt(t);
             return k && k->signalFilled(t, z, c);
         }
+        if (unpack_ && unpack_->packedState && packedBroken(pageAddress(t, z, c))) return true;
         if (filled_.empty()) return false;
         const uint16_t* p = sourceAddress(t, z, c);
         if (!p) return false;
@@ -341,7 +352,8 @@ public:
             const Recording* k = memberAt(t);
             return k && k->missing(t, z, s);
         }
-        if (filled_.empty()) return false;
+        // (a PackBits page whose strips do not give the whole page: filled without a frames.csv too)
+        if (filled_.empty() && !(unpack_ && unpack_->packedState)) return false;
         for (int c = 0; c < adCh; ++c)
             if (signalFilled(t, z, s * adCh + c)) return true;
         return false;
@@ -441,6 +453,11 @@ private:
     // An ND2's frames with their components put apart (openNd2): data holds frame k's component c at (k * comp + c) * W * H,
     // filled from src the first time plane() hands it out (any thread). A big-endian TIFF's pages (openTiff, 2026-11-28):
     // comp 1, each from its own place in whichever file (from[k]; src and offset unused), its bytes swapped (swap).
+    // A PackBits page: its strips (where in the mapped file, bytes) and each strip's decoded bytes.
+    struct PackedPage {
+        std::vector<std::pair<const uint8_t*, uint64_t>> strips;
+        uint64_t stripBytes = 0;
+    };
     struct Unpack {
         HANDLE file = INVALID_HANDLE_VALUE, map = nullptr;
         uint16_t* data = nullptr;
@@ -448,6 +465,12 @@ private:
         const uint8_t* src = nullptr;
         std::vector<uint64_t> offset;
         std::vector<const uint8_t*> from;
+        // A PackBits TIFF's pages: page k's strips in its file, decoded into data instead of copied from from[k] (its first
+        // strip). Empty otherwise.
+        std::vector<PackedPage> packed;
+        // Whether page k's strips decode to the whole page (0 not yet looked at, 1 yes, 2 no: a short or broken strip, the
+        // page then taken as filled, not as measured values).
+        std::unique_ptr<std::atomic<uint8_t>[]> packedState;
         bool swap = false;
         uint16_t sub = 0;  // taken off each value of a TIFF's page (ImageJ's signed 16-bit: 32768), what is below 0 as 0
         bool signed16 = false;  // a signed page (ScanImage 4): each int16 value + 16384, clamped to 0 .. 32767
@@ -469,7 +492,13 @@ private:
     // unpack_ made with its temporary file of `bytes` (what: in the error); false and err if it cannot be.
     bool makeUnpack(uint64_t bytes, size_t frames, const char* what, std::string& err);
     // The TIFF's pages (pagePtr) read through unpack_: copied, byte-swapped when swap (a big-endian TIFF), sub taken off.
-    bool copyTiffPages(bool swap, uint16_t sub, std::string& err, bool signed16 = false);
+    // packed (a PackBits TIFF): each page's strips by its pagePtr; the pages then decoded into the temporary file.
+    using PackedPages = std::unordered_map<const uint8_t*, PackedPage>;
+    // Page k of a PackBits TIFF decoded into out (W * H * 2 bytes, the file's byte order): strip s at s * stripBytes, what a
+    // strip does not give (a short or broken one) 0, so the rows after it stay in place.
+    void decodePacked(size_t k, uint8_t* out) const;
+    bool packedBroken(const uint16_t* page) const;  // a PackBits page whose strips do not give the whole page
+    bool copyTiffPages(bool swap, uint16_t sub, std::string& err, bool signed16 = false, const PackedPages* packed = nullptr);
     // An ND2 opened without a read of every frame's header (nd2::parse quick): each frame's header is checked the first
     // time the frame is handed out (planeAt); one that is not a frame's is no frame (as a missing one).
     struct Nd2Check {

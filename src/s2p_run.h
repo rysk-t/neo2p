@@ -218,6 +218,7 @@ struct PlaneData {
     std::vector<float> F, Fneu, spks;    // n x T
     std::vector<double> iscell;          // n x 2
     std::vector<float> meanImg, maxImg, stdImg;  // H x W (stdImg: all 0 for a result made before 2026-10-30)
+    std::vector<float> minImg;  // H x W, the binned movie's minimum (Max - Min for one-photon recordings); empty before 2026-12-09
     bool meanImgMissing = false;  // Distinguish the display fallback from an actual zero-valued image.
     std::vector<float> meanImgE;                 // H x W, suite2p's enhanced mean image (all 0 when the run wrote none)
     std::vector<float> vcorr, maxProj;            // H x W, NaN outside the saved crop; empty when unavailable

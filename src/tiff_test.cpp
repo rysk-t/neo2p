@@ -7,6 +7,7 @@
 // back as written; the II and MM files the same. No data needed.
 //
 //   neo2p_tiff_test        exit code 0 if every check passes
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
@@ -112,6 +113,66 @@ static std::vector<uint8_t> makeTiff(bool be, bool oneIfd, bool odd, bool signed
         const uint32_t ifdAt = uint32_t(w.b.size());
         w.put32At(prevNext, ifdAt);
         prevNext = w.ifd(uint32_t(pixels0 + t * pageBytes), t == 0 ? descAt : 0, t == 0 ? uint32_t(desc.size() + 1) : 0, si4);
+    }
+    return w.b;
+}
+
+// PackBits (compression 32773): row 2 of each page one value whose two bytes are the same (runs), the
+// rest pixel() (literals); strips of 3 rows (3, 3, 1), each strip encoded on its own and its first byte -128 (a no-op).
+static uint16_t packedPixel(int t, int y, int x) { return y == 2 ? uint16_t(0x0101 * (t + 0x12)) : pixel(t, y, x); }
+static std::vector<uint8_t> packBits(const std::vector<uint8_t>& s) {
+    std::vector<uint8_t> d{0x80};
+    for (size_t i = 0; i < s.size();) {
+        size_t r = 1;
+        while (i + r < s.size() && r < 128 && s[i + r] == s[i]) ++r;
+        if (r >= 3) {
+            d.push_back(uint8_t(int8_t(1 - int(r)))), d.push_back(s[i]), i += r;
+            continue;
+        }
+        size_t n = 0;  // a literal up to the next run of 3
+        while (i + n < s.size() && n < 128 && !(i + n + 2 < s.size() && s[i + n] == s[i + n + 1] && s[i + n] == s[i + n + 2])) ++n;
+        if (n == 0) n = 1;
+        d.push_back(uint8_t(n - 1));
+        d.insert(d.end(), s.begin() + long(i), s.begin() + long(i + n));
+        i += n;
+    }
+    return d;
+}
+static std::vector<uint8_t> makePackBitsTiff(bool be, bool shortFirst = false, uint16_t compressionOfLast = 32773, bool varyRows = false) {
+    Writer w{be, {}};
+    w.b.push_back(be ? 'M' : 'I'), w.b.push_back(be ? 'M' : 'I');
+    w.u16(42);
+    w.u32(0);
+    size_t prevNext = 4;
+    for (int t = 0; t < kT; ++t) {
+        const int rowsPerStrip = varyRows && t % 2 ? 2 : 3, strips = (kH + rowsPerStrip - 1) / rowsPerStrip;
+        std::vector<uint32_t> offs, lens;
+        for (int s = 0; s < strips; ++s) {
+            Writer raw{be, {}};
+            for (int y = s * rowsPerStrip; y < std::min(kH, (s + 1) * rowsPerStrip); ++y)
+                for (int x = 0; x < kW; ++x) raw.u16(packedPixel(t, y, x));
+            std::vector<uint8_t> enc = packBits(raw.b);
+            if (shortFirst && t == 0 && s == 0) enc.resize(enc.size() / 2);  // a strip cut short: the rows after it in place
+            offs.push_back(uint32_t(w.b.size())), lens.push_back(uint32_t(enc.size()));
+            w.b.insert(w.b.end(), enc.begin(), enc.end());
+        }
+        if (w.b.size() % 2) w.b.push_back(0);
+        const uint32_t offsAt = uint32_t(w.b.size());
+        for (uint32_t v : offs) w.u32(v);
+        const uint32_t lensAt = uint32_t(w.b.size());
+        for (uint32_t v : lens) w.u32(v);
+        const uint32_t ifdAt = uint32_t(w.b.size());
+        w.put32At(prevNext, ifdAt);
+        w.u16(8);
+        auto entry = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+            w.u16(tag), w.u16(type), w.u32(count);
+            if (type == 3 && count == 1) w.u16(uint16_t(value)), w.u16(0);
+            else w.u32(value);
+        };
+        entry(256, 3, 1, kW), entry(257, 3, 1, kH), entry(258, 3, 1, 16), entry(259, 3, 1, t == kT - 1 ? compressionOfLast : 32773), entry(262, 3, 1, 1);
+        entry(273, 4, uint32_t(strips), offsAt), entry(278, 3, 1, uint32_t(rowsPerStrip)), entry(279, 4, uint32_t(strips), lensAt);
+        prevNext = w.b.size();
+        w.u32(0);
     }
     return w.b;
 }
@@ -735,6 +796,84 @@ int main() {
     partialFilledCsv(dir);
     partialChannel(dir / "partial.tif");
     longCacheLeaf(dir);
+    {  // unpackBits alone: a literal, a run, the no-op -128, and a run cut by the room
+        const uint8_t s[] = {0x02, 1, 2, 3, 0xFE, 7, 0x80, 0x00, 9, 0xFD, 5};
+        uint8_t d[16] = {};
+        const size_t got = neo2p::core::vproc::unpackBits(s, sizeof s, d, 9);
+        const uint8_t want[9] = {1, 2, 3, 7, 7, 7, 9, 5, 5};
+        check("PackBits decoder", got == 9 && std::equal(want, want + 9, d), std::to_string(got) + " bytes");
+    }
+    for (int be = 0; be < 2; ++be) {  // PackBits TIFFs (II and MM), strips of 3 rows: every value back as written
+        const std::string name = std::string(be ? "MM" : "II") + "_packbits";
+        const fs::path file = dir / (name + ".tif");
+        {
+            const std::vector<uint8_t> bytes = makePackBitsTiff(be);
+            std::ofstream f(file, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        }
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff({file}, {}, fs::path(), err);
+        check(name + ": opened", opened, err);
+        if (!opened) continue;
+        check(name + ": size", r.W == kW && r.H == kH && r.T == kT && r.C == 1);
+        int bad = 0, missing = 0;
+        for (int t = kT; t-- > 0;) {  // (backwards: each page decoded on its own)
+            const uint16_t* p = r.plane(t, 0, 0);
+            if (!p) {
+                ++missing;
+                continue;
+            }
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < kW; ++x) bad += p[y * kW + x] != packedPixel(t, y, x);
+        }
+        check(name + ": every value", bad == 0 && missing == 0, std::to_string(bad) + " wrong, " + std::to_string(missing) + " pages missing");
+        check(name + ": decoded into a temporary file", r.hasTemporaryFile() && !r.canReadPlanes());
+        std::vector<uint16_t> row(size_t(kW) * kH);
+        Recording::OwnFile own;
+        check(name + ": not read raw from the file", r.readPlane(0, 0, 0, row.data(), own) == 0);
+        Recording::release(own);
+    }
+    {  // a short strip leaves the later strips' rows in place; a page compressed otherwise is said
+        const auto write = [&](const fs::path& f, const std::vector<uint8_t>& bytes) {
+            std::ofstream o(f, std::ios::binary);
+            o.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        };
+        write(dir / "short_strip.tif", makePackBitsTiff(false, true));
+        Recording r;
+        std::string err;
+        bool ok = r.openTiff({dir / "short_strip.tif"}, {}, fs::path(), err);
+        const uint16_t* p = ok ? r.plane(0, 0, 0) : nullptr;
+        int bad = 0;
+        for (int y = 3; p && y < kH; ++y)
+            for (int x = 0; x < kW; ++x) bad += p[y * kW + x] != packedPixel(0, y, x);
+        check("PackBits: a short strip, the later strips' rows in place", ok && p && bad == 0, err + " " + std::to_string(bad) + " wrong");
+        check("PackBits: a page with a short strip taken as filled, the others not", ok && r.signalFilled(0, 0, 0) && !r.signalFilled(1, 0, 0) &&
+              r.missing(0, 0, 0) && !r.missing(1, 0, 0) && !r.laneAcquired(0, 0, 0, 0) && r.laneAcquired(1, 0, 0, 0));
+        {
+            std::vector<uint16_t> scratch;
+            std::vector<float> f(size_t(kW) * kH);
+            Recording::OwnFile own;
+            check("PackBits: a page with a short strip not read by the scan reader", ok && !r.readScanPlane(0, 0, 0, f.data(), scratch, own) &&
+                  r.readScanPlane(1, 0, 0, f.data(), scratch, own));
+        }
+        write(dir / "mixed_pages.tif", makePackBitsTiff(false, false, 1));
+        Recording m;
+        err.clear();
+        const bool mixed = m.openTiff({dir / "mixed_pages.tif"}, {}, fs::path(), err);
+        check("PackBits: the stack ends before a page compressed otherwise, said in the note",
+              mixed && m.T == kT - 1 && m.note.find("stack ends") != std::string::npos, err + " " + m.note);
+        write(dir / "vary_rows.tif", makePackBitsTiff(false, false, 32773, true));
+        Recording v;
+        err.clear();
+        bad = 0;
+        const bool vok = v.openTiff({dir / "vary_rows.tif"}, {}, fs::path(), err) && v.T == kT;
+        for (int f = 0; vok && f < kT; ++f) {
+            const uint16_t* q = v.plane(f, 0, 0);
+            for (int i = 0; i < kW * kH; ++i) bad += !q || q[i] != packedPixel(f, i / kW, i % kW);
+        }
+        check("PackBits: pages with other rows per strip, every value", vok && bad == 0, err + " " + std::to_string(bad) + " wrong");
+    }
     for (int oneIfd = 0; oneIfd < 2; ++oneIfd)
         for (int odd = 0; odd < 2; ++odd)
             for (int be = 0; be < 2; ++be) {
