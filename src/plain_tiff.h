@@ -30,6 +30,7 @@ public:
         std::string software;                      // the Software tag of the first IFD, empty = none
         bool signedValues = false;                 // int16 pages (e.g. the AD zero taken off), else uint16
         bool rgb = false;                          // 8-bit RGB pages (3 bytes a pixel; the viewer's movie, 2026-10-29)
+        double adZero = -1;                        // the value 0 V is at (ad_zero= in the description), < 0 = not said
     };
 
     ~PlainTiffWriter();

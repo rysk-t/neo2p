@@ -289,6 +289,7 @@ void testPipelineSupport(const fs::path& dir) {
     PlainTiffWriter writer;
     PlainTiffWriter::Layout layout;
     layout.width = 64, layout.height = 32, layout.frames = 5;
+    layout.adZero = 8192;  // AD values about 8192, as the acquisition software's (no session.json here)
     require(writer.open(input, layout, err), err);
     for (int t = 0; t < 5; ++t) {
         std::vector<uint16_t> raw(2048, uint16_t(8192 + values[t]));

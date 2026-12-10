@@ -11,6 +11,7 @@
 #include "png_write.h"  // the previews of the recent list
 #include "local_cache.h"
 #include "storage_kind.h"
+#include "suite2p_project.h"
 #include "neo2p_banner_png.h"  // the logo (CMakeLists.txt makes it from res/neo2p-banner.png)
 
 namespace viewer {
@@ -183,6 +184,9 @@ void ViewerApp::goHome() {
 }
 
 void ViewerApp::openPath(const fs::path& p) {
+    // A suite2p project (its folder, a plane folder or a file of one): no recording to show here, its
+    // ROIs open in the signal extraction window (suite2p_project.h), as one of neo2p's own runs does from there.
+    if (fs::path root, plane; neo2p::suite2p::findProject(p, root, &plane)) return openProject(plane.empty() ? root : plane);  // (a plane named: that one shown)
     if (openJob_) return;  // one open at a time
     if (planesByFrame_ > 0 && rec_) {  // a Planes by frame choice of the last frame: applied first (controls), then this
         droppedWhileOpening_ = p;

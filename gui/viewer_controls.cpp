@@ -272,6 +272,19 @@ void ViewerApp::timeControls() {
     }
 }
 
+void ViewerApp::openProject(const fs::path& root) {
+    extractErr_.clear();
+    wchar_t exe[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --extract \"" + root.wstring() + L"\"";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return void(setError(fmt("Cannot open the suite2p project (%lu): ", GetLastError()) + u8(root)));
+    CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+}
+
 void ViewerApp::openExtraction(const wchar_t* mode) {
     playing_ = false;  // the playback stops: the other window reads the same recording 
     extractErr_.clear();

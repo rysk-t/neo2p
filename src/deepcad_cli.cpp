@@ -167,8 +167,9 @@ Movie readMovie(const fs::path& p,const InputOptions& o) {
         // Exactly the explicitly selected file, never automatically join
         // adjacent recordings; select exactly one Z and signal lane.
         auto recOwner=std::make_shared<Recording>();auto& rec=*recOwner;std::string err;
-        const auto session=p.parent_path()/(p.stem().wstring()+L"_session.json");
-        if(!rec.openTiff({p},{},session,err)) {
+        const auto own=tiffOwner({p});  // a Snap's roles; a part's: its series' AD zero 
+        rec.assumeRig=own.rig;
+        if(!rec.openTiff({p},own.roles,own.session,err)) {
             if(!signedTiff(p,o,m))throw std::runtime_error(err);
         } else {
         require((rec.Z==1||o.z>=0)&&(rec.C==1||o.channel>=0),"multiplane/multilane TIFF requires --z and/or --channel");

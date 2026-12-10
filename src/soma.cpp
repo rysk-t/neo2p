@@ -16,6 +16,7 @@ namespace neo2p {
 namespace {
 using core::motion::ThreadPool;
 constexpr double pi = 3.14159265358979323846;
+constexpr double outerBackgroundRadius = 1.8;
 constexpr float nan = std::numeric_limits<float>::quiet_NaN();
 
 bool canceled(const std::atomic<bool>* cancel) { return cancel && cancel->load(std::memory_order_relaxed); }
@@ -309,23 +310,79 @@ struct Seed {
     float score;
 };
 
-std::vector<Seed> peaks(const std::vector<float>& map, int h, int w, double threshold, const std::atomic<bool>* cancel) {
+std::vector<Seed> peaks(const std::vector<float>& map, int h, int w, double threshold, const std::atomic<bool>* cancel,
+                        const std::vector<float>* anatomy = nullptr) {
     std::vector<Seed> out;
+    // An activity peak can sit to one side of a dim nucleus. Also propose the
+    // anatomical centre when both maps have positive evidence there. Cap the
+    // boost at the activity score itself so structure alone cannot seed activity.
+    const auto score = [&](size_t p) {
+        const float v = map[p];
+        return anatomy && v > 0 ? v + std::clamp((*anatomy)[p], 0.f, v) : v;
+    };
     for (int y = 0; y < h && !canceled(cancel); ++y)
         for (int x = 0; x < w; ++x) {
             const size_t p = size_t(y) * w + x;
-            if (!core::finiteBits(map[p]) || map[p] < threshold) continue;
+            const float value = score(p);
+            if (!core::finiteBits(value) || value < threshold) continue;
             bool best = true;
             for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1) && best; ++yy)
                 for (int xx = std::max(0, x - 1); xx <= std::min(w - 1, x + 1); ++xx) {
                     const size_t q = size_t(yy) * w + xx;
-                    if (map[q] > map[p] || (map[q] == map[p] && q < p)) { best = false; break; }
+                    const float other = score(q);
+                    if (other > value || (other == value && q < p)) { best = false; break; }
                 }
-            if (best) out.push_back({y, x, map[p]});
+            if (best) out.push_back({y, x, value});
         }
     std::stable_sort(out.begin(), out.end(), [](const Seed& a, const Seed& b) { return a.score > b.score; });
     return out;
 }
+
+struct Offset { int y, x; };
+
+// Fit a background plane using only the surround of the putative soma. Apply
+// its slope only if it accounts for nearly all the spatial variation there;
+// otherwise a step edge or a neighbouring cell could tilt the foreground.
+struct BackgroundRing {
+    std::array<Offset, 16> offsets;
+    explicit BackgroundRing(const SomaEvidence& e) {
+        for (size_t j = 0; j < offsets.size(); ++j) {
+            const double a = 2 * pi * j / offsets.size();
+            const double r = j % 2 ? 1.5 : 1.95;
+            offsets[j] = {int(std::lround(r * e.radiusY * std::sin(a))), int(std::lround(r * e.radiusX * std::cos(a)))};
+        }
+    }
+    std::array<double, 2> slope(const SomaEvidence& e, const std::vector<float>& image, int y, int x,
+                                const std::vector<uint8_t>& excluded = {}) const {
+        double sy = 0, sx = 0, sv = 0, yy = 0, xx = 0, yx = 0, yv = 0, xv = 0, vv = 0;
+        double origin = 0;
+        int n = 0;
+        for (auto d : offsets) {
+            const int iy = y + d.y, ix = x + d.x;
+            if (iy < 0 || iy >= e.height || ix < 0 || ix >= e.width) continue;
+            const size_t p = size_t(iy) * e.width + ix;
+            if (!e.samples[p] || (!excluded.empty() && excluded[p])) continue;
+            // The fitted slope is invariant to a constant offset. Remove it before
+            // accumulating the second moments so a large DC level cannot erase the variance.
+            if (n == 0) origin = image[p];
+            const double v = double(image[p]) - origin;
+            ++n;
+            sy += d.y, sx += d.x, sv += v;
+            yy += d.y * d.y, xx += d.x * d.x, yx += d.y * d.x;
+            yv += d.y * v, xv += d.x * v, vv += v * v;
+        }
+        // A largely one-sided sample can fit the flank of a band extremely
+        // well while extrapolating the wrong level under the candidate.
+        if (n < 12) return {};
+        yy -= sy * sy / n, xx -= sx * sx / n, yx -= sy * sx / n;
+        yv -= sy * sv / n, xv -= sx * sv / n, vv -= sv * sv / n;
+        const double det = yy * xx - yx * yx;
+        if (det <= 0 || vv <= 0) return {};
+        const double dy = (xx * yv - yx * xv) / det, dx = (yy * xv - yx * yv) / det;
+        if (dy * yv + dx * xv < 0.95 * vv) return {};
+        return {dy, dx};
+    }
+};
 
 // A broad DoG alone can put its maximum BETWEEN two touching somas. Locate centres with
 // angular foreground support instead: in each direction find the bright part of the cell
@@ -342,7 +399,7 @@ std::vector<float> anatomyResponse(const SomaEvidence& e, ThreadPool& pool, cons
         for (size_t p = 0; p < mean.size(); ++p) mean[p] = support[p] > 0 ? mean[p] / support[p] : 0;
     }
     const auto noise = blur(e.meanNoise, h, w, std::max(0.8, 0.7 * e.radiusY), std::max(0.8, 0.7 * e.radiusX), pool, cancel);
-    struct Offset { int y, x; };
+    const BackgroundRing background(e);
     std::array<std::array<Offset, 5>, 8> offsets;
     for (size_t d = 0; d < offsets.size(); ++d) {
         const double angle = d * pi / 4;
@@ -357,6 +414,7 @@ std::vector<float> anatomyResponse(const SomaEvidence& e, ThreadPool& pool, cons
             for (int x = 0; x < w; ++x) {
                 const size_t p = size_t(y) * w + x;
                 if (!e.samples[p]) continue;
+                const auto tilt = background.slope(e, mean, y, x);
                 std::array<float, 8> inner;
                 std::array<float, 16> outer;
                 size_t ni = 0, no = 0;
@@ -367,8 +425,9 @@ std::vector<float> anatomyResponse(const SomaEvidence& e, ThreadPool& pool, cons
                         if (yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
                         const size_t q = size_t(yy) * w + xx;
                         if (!e.samples[q]) continue;
-                        if (j < 3) strongest = std::max(strongest, mean[q]);
-                        else outer[no++] = mean[q];
+                        const float level = float(mean[q] - tilt[0] * direction[j].y - tilt[1] * direction[j].x);
+                        if (j < 3) strongest = std::max(strongest, level);
+                        else outer[no++] = level;
                     }
                     if (core::finiteBits(strongest)) inner[ni++] = strongest;
                 }
@@ -377,7 +436,11 @@ std::vector<float> anatomyResponse(const SomaEvidence& e, ThreadPool& pool, cons
                 std::nth_element(inner.begin(), inner.begin() + weaker, inner.begin() + ni);
                 const double foreground = std::accumulate(inner.begin(), inner.begin() + weaker, 0.0) / weaker;
                 std::nth_element(outer.begin(), outer.begin() + no / 2, outer.begin() + no);
-                response[p] = float((foreground - outer[no / 2]) / std::max(1e-8f, noise[p]));
+                const double prominence = foreground - outer[no / 2];
+                // A cytosolic indicator can leave a dim nucleus even when the
+                // surrounding fluorescent shell is faint against neuropil.
+                const double rim = foreground - mean[p] + std::min(0.0, 2 * prominence);
+                response[p] = float(std::max(prominence, rim) / std::max(1e-8f, noise[p]));
             }
     }, 8);
     return response;
@@ -416,13 +479,86 @@ void anatomyZ(std::vector<float>& map, const SomaEvidence& e, const std::atomic<
     map = std::move(scores);
 }
 
+std::vector<float> darkCenters(const SomaEvidence& e, ThreadPool& pool, const std::atomic<bool>* cancel) {
+    std::vector<float> valid;
+    if (std::find(e.samples.begin(), e.samples.end(), 0) != e.samples.end()) {
+        valid.resize(e.samples.size());
+        for (size_t p = 0; p < valid.size(); ++p) valid[p] = e.samples[p] > 0;
+    }
+    auto smooth = [&](const std::vector<float>& image, double scale) {
+        const double sy = std::max(0.8, scale * e.radiusY), sx = std::max(0.8, scale * e.radiusX);
+        if (valid.empty()) return blur(image, e.height, e.width, sy, sx, pool, cancel);
+        auto weighted = image;
+        // Even an unsampled pixel has a noise floor. Only sampled values contribute to the numerator.
+        for (size_t p = 0; p < weighted.size(); ++p) if (!e.samples[p]) weighted[p] = 0.f;
+        auto mean = blur(weighted, e.height, e.width, sy, sx, pool, cancel);
+        if (canceled(cancel)) return mean;
+        const auto support = blur(valid, e.height, e.width, sy, sx, pool, cancel);
+        for (size_t p = 0; p < mean.size(); ++p) mean[p] = support[p] > 0 ? mean[p] / support[p] : 0.f;
+        return mean;
+    };
+    auto core = smooth(e.meanImg, 0.30);
+    if (canceled(cancel)) return {};
+    const auto surround = smooth(e.meanImg, 1.3);
+    if (canceled(cancel)) return {};
+    const auto noise = smooth(e.meanNoise, 0.7);
+    if (canceled(cancel)) return {};
+    for (size_t p = 0; p < core.size(); ++p)
+        core[p] = e.samples[p] ? (surround[p] - core[p]) / std::max(1e-6f, noise[p]) : 0.f;
+    anatomyZ(core, e, cancel);
+    return core;
+}
+
+struct LocalFootprint {
+    int y0 = 0, x0 = 0, width = 0;
+    std::vector<float> values;
+    size_t index(int y, int x) const { return size_t(y - y0) * width + (x - x0); }
+};
+
+enum class SomaSource { Bright, Activity, Dark };
+
+// A dark band can look like a disk after clipping a mask to one cell diameter.
+// Check whether the dark core actually ends on the far side of each diameter.
+bool enclosedDarkCore(const SomaEvidence& e, const Seed& seed, double cutoff, const std::array<double, 2>& tilt,
+                      const std::vector<uint8_t>& excluded) {
+    std::array<bool, 16> open{};
+    int sampled = 0, closed = 0;
+    for (size_t j = 0; j < open.size(); ++j) {
+        const double angle = 2 * pi * j / open.size();
+        bool valid = false, ends = false;
+        for (double radius : {1.2, 1.5}) {
+            const int y = seed.y + int(std::lround(radius * e.radiusY * std::sin(angle)));
+            const int x = seed.x + int(std::lround(radius * e.radiusX * std::cos(angle)));
+            if (y < 0 || x < 0 || y >= e.height || x >= e.width) continue;
+            const size_t p = size_t(y) * e.width + x;
+            if (!e.samples[p] || excluded[p]) continue;
+            valid = true;
+            const double level = e.meanImg[p] - tilt[0] * (y - seed.y) - tilt[1] * (x - seed.x);
+            ends |= level > cutoff;
+        }
+        sampled += valid;
+        closed += ends;
+        open[j] = valid && !ends;
+        if (j >= 8 && open[j] && open[j - 8]) return false;
+    }
+    return sampled >= 12 && closed >= sampled - 2;
+}
+
 // Keep a cell-sized, connected foreground from the actual evidence around the seed, not the
 // centre response of the shape filter. In particular, an anatomical ring must NOT fill its dark nucleus.
-bool makeMask(const SomaEvidence& e, const Seed& seed, bool anatomy, bool fourConnected, RoiStat& roi,
-              std::vector<size_t>& pixels, std::vector<size_t>& background) {
+bool makeMask(const SomaEvidence& e, const Seed& seed, const BackgroundRing& ring, SomaSource source, bool fourConnected, RoiStat& roi,
+              std::vector<size_t>& pixels, std::vector<size_t>& background, const std::vector<uint8_t>& excluded,
+              const LocalFootprint* footprint = nullptr) {
     const int h = e.height, w = e.width;
     const double ry = e.radiusY, rx = e.radiusX;
+    const bool anatomy = source != SomaSource::Activity, dark = source == SomaSource::Dark;
     const auto& image = anatomy ? e.meanImg : e.activity;
+    const auto tilt = anatomy ? ring.slope(e, image, seed.y, seed.x, excluded) : std::array<double, 2>{};
+    const auto level = [&](int y, int x) {
+        if (footprint) return footprint->values[footprint->index(y, x)];
+        const float value = float(image[size_t(y) * w + x] - tilt[0] * (y - seed.y) - tilt[1] * (x - seed.x));
+        return dark ? -value : value;
+    };
     const int y0 = std::max(0, seed.y - int(std::ceil(1.1 * ry))), y1 = std::min(h - 1, seed.y + int(std::ceil(1.1 * ry)));
     const int x0 = std::max(0, seed.x - int(std::ceil(1.1 * rx))), x1 = std::min(w - 1, seed.x + int(std::ceil(1.1 * rx)));
     const int ph = y1 - y0 + 1, pw = x1 - x0 + 1;
@@ -432,27 +568,34 @@ bool makeMask(const SomaEvidence& e, const Seed& seed, bool anatomy, bool fourCo
     };
     std::vector<float> inner, outer, central, weights(size_t(ph) * pw);
     size_t inside = 0;
-    for (int y = std::max(0, seed.y - int(std::ceil(1.8 * ry))); y <= std::min(h - 1, seed.y + int(std::ceil(1.8 * ry))); ++y)
-        for (int x = std::max(0, seed.x - int(std::ceil(1.8 * rx))); x <= std::min(w - 1, seed.x + int(std::ceil(1.8 * rx))); ++x) {
+    for (int y = std::max(0, seed.y - int(std::ceil(outerBackgroundRadius * ry))); y <= std::min(h - 1, seed.y + int(std::ceil(outerBackgroundRadius * ry))); ++y)
+        for (int x = std::max(0, seed.x - int(std::ceil(outerBackgroundRadius * rx))); x <= std::min(w - 1, seed.x + int(std::ceil(outerBackgroundRadius * rx))); ++x) {
             const size_t p = size_t(y) * w + x;
             const double d = distance2(y, x);
             if (d <= 1.1 * 1.1) {
                 ++inside;
                 if (e.samples[p]) {
-                    inner.push_back(image[p]);
-                    if (d <= 0.35 * 0.35) central.push_back(image[p]);
+                    inner.push_back(level(y, x));
+                    if (d <= 0.35 * 0.35) central.push_back(inner.back());
                 }
-            } else if (d >= 1.25 * 1.25 && d <= 1.8 * 1.8 && e.samples[p]) {
-                outer.push_back(image[p]);
+            } else if (d >= 1.25 * 1.25 && d <= outerBackgroundRadius * outerBackgroundRadius && e.samples[p]) {
+                if (dark && excluded[p]) continue;
+                outer.push_back(level(y, x));
                 background.push_back(p);
             }
         }
     if (inside < 6 || inner.size() < inside * 0.7 || outer.size() < 8) return false;
     const float baseline = quantile(outer, 0.5), contrast = quantile(inner, 0.85) - baseline;
     if (!(contrast > 0)) return false;
+    // A low standard error on the time-averaged image need not imply a soma:
+    // structured neuropil can have considerable spatial contrast of its own.
+    for (float& v : outer) v = std::abs(v - baseline);
+    if (contrast < 2 * 1.4826 * quantile(outer, 0.5)) return false;
+    if (dark && (central.empty() || quantile(central, 0.5) < baseline + 0.65 * contrast ||
+                 !enclosedDarkCore(e, seed, -(baseline + 0.5 * contrast), tilt, excluded))) return false;
     // A nucleus can be dim relative to the shell but still brighter than the surrounding
     // neuropil. In that case a purely background-relative cutoff would incorrectly fill it.
-    const bool hollow = anatomy && !central.empty() && quantile(central, 0.25) - baseline < 0.5 * contrast;
+    const bool hollow = source == SomaSource::Bright && !central.empty() && quantile(central, 0.25) - baseline < 0.5 * contrast;
     std::array<int, 8> available{}, covered{};
     const auto sector = [&](int y, int x) {
         // The octants are centred on the axes and diagonals, so a line through the centre
@@ -469,9 +612,9 @@ bool makeMask(const SomaEvidence& e, const Seed& seed, bool anatomy, bool fourCo
             if (!e.samples[p]) continue;
             // A real anatomical foreground must rise above both the local surround and the
             // uncertainty of its mean. This rejects shape-like peaks in pure shot noise.
-            const double relative = hollow ? 0.50 : 0.25;
+            const double relative = hollow || dark ? 0.50 : 0.25;
             const double limit = std::max(relative * contrast, anatomy ? 2.0 * e.meanNoise[p] : 0.0);
-            const double v = image[p] - baseline;
+            const double v = level(y, x) - baseline;
             if (v >= limit) weights[size_t(y - y0) * pw + x - x0] = float(std::min(1.5, v / contrast));
         }
     // Largest connected component, including diagonal connections for thin rings unless connected is requested.
@@ -549,34 +692,114 @@ void subsample(std::vector<size_t>& v, size_t n) {
     v.resize(n);
 }
 
+bool projectActivity(const std::vector<float>& mov, const SomaEvidence& e, const Seed& seed,
+                     const std::array<std::vector<float>, 2>& matched, const std::array<std::vector<float>, 2>& neuropil,
+                     int commonBins, double effective, LocalFootprint& footprint, const std::atomic<bool>* cancel) {
+    const size_t px = size_t(e.height) * e.width;
+    // Localize the validated transient. Each pixel is scored against the
+    // other half's trace so its own shot noise cannot select it for the ROI.
+    const int ry = int(std::ceil(outerBackgroundRadius * e.radiusY)), rx = int(std::ceil(outerBackgroundRadius * e.radiusX));
+    footprint.y0 = std::max(0, seed.y - ry), footprint.x0 = std::max(0, seed.x - rx);
+    const int y1 = std::min(e.height - 1, seed.y + ry), x1 = std::min(e.width - 1, seed.x + rx);
+    footprint.width = x1 - footprint.x0 + 1;
+    const size_t count = size_t(y1 - footprint.y0 + 1) * footprint.width;
+    std::vector<Correlation> spatial(count);
+    for (int t = 0; t < e.bins && !canceled(cancel); ++t) {
+        const float reference[] = {matched[1][t], matched[0][t]};
+        const float background[] = {neuropil[0][t], neuropil[1][t]};
+        const bool valid[] = {core::finiteBits(reference[0]) && core::finiteBits(background[0]),
+                              core::finiteBits(reference[1]) && core::finiteBits(background[1])};
+        const float* frame = mov.data() + size_t(t) * px;
+        size_t k = 0;
+        for (int y = footprint.y0; y <= y1; ++y)
+            for (int x = footprint.x0; x <= x1; ++x, ++k) {
+                const int half = (y + x) % 2;
+                const size_t p = size_t(y) * e.width + x;
+                if (valid[half] && core::finiteBits(frame[p]))
+                    spatial[k].add(double(frame[p]) - e.meanImg[p] - background[half], reference[half]);
+            }
+    }
+    std::vector<float> correlations(count);
+    for (size_t k = 0; k < count; ++k) {
+        const auto& c = spatial[k];
+        const double n = std::max(1.0, c.n * effective / commonBins);
+        correlations[k] = float(c.r() - 1 / std::sqrt(n));
+    }
+    // Smooth only the footprint after the independent traces have been
+    // compared. A few noisy pixels should not split a dim soma into islands.
+    if (canceled(cancel)) return false;
+    footprint.values.resize(count);
+    for (int y = footprint.y0; y <= y1; ++y)
+        for (int x = footprint.x0; x <= x1; ++x) {
+            double sum = 0;
+            int weight = 0;
+            for (int yy = std::max(footprint.y0, y - 1); yy <= std::min(y1, y + 1); ++yy)
+                for (int xx = std::max(footprint.x0, x - 1); xx <= std::min(x1, x + 1); ++xx) {
+                    const size_t k = footprint.index(yy, xx);
+                    if (spatial[k].n < 4) continue;
+                    const int w = (1 + (yy == y)) * (1 + (xx == x));
+                    sum += w * correlations[k];
+                    weight += w;
+                }
+            footprint.values[footprint.index(y, x)] =
+                weight ? float(sum / weight) : 0.f;
+        }
+    return !canceled(cancel);
+}
+
 // Independent spatial halves, including independent samples of the local surround. This is a
 // second check on activity-only seeds: random peaks, a single hot pixel or a common *estimated*
 // neuropil trace should not be enough. Anatomy-only candidates are deliberately exempt (quiet cells).
-bool coherent(const std::vector<float>& mov, const SomaEvidence& e, const std::vector<size_t>& mask,
-              const std::vector<size_t>& background, const std::atomic<bool>* cancel) {
+bool activityFootprint(const std::vector<float>& mov, const SomaEvidence& e, const Seed& seed,
+                       const std::vector<size_t>& mask, const std::vector<size_t>& background,
+                       LocalFootprint& footprint, const std::atomic<bool>* cancel) {
     std::vector<size_t> cell[2], surround[2];
     const size_t px = size_t(e.height) * e.width;
     for (size_t p : mask) cell[(p / e.width + p % e.width) % 2].push_back(p);
     for (size_t p : background) surround[(p / e.width + p % e.width) % 2].push_back(p);
-    std::vector<float> trace[2];
+    std::array<std::vector<float>, 2> trace, neuropil;
+    Correlation backgroundFit[2];
     for (int j = 0; j < 2; ++j) {
         if (cell[j].size() < 3 || surround[j].size() < 4) return false;
         subsample(cell[j], 256), subsample(surround[j], 128);
         trace[j].resize(size_t(e.bins), nan);
+        neuropil[j].resize(size_t(e.bins), nan);
     }
     for (int t = 0; t < e.bins && !canceled(cancel); ++t) {
         const float* frame = mov.data() + size_t(t) * px;
         const auto mean = [&](const std::vector<size_t>& region) {
             double v = 0;
             size_t n = 0;
+            // When the set of finite pixels changes, their static brightness differences
+            // must not become shared transients in the two checkerboard halves.
             for (size_t p : region)
-                if (core::finiteBits(frame[p])) v += frame[p], ++n;
+                if (core::finiteBits(frame[p])) v += double(frame[p]) - e.meanImg[p], ++n;
             return n >= (region.size() + 1) / 2 ? float(v / n) : nan;
         };
-        for (int j = 0; j < 2; ++j) trace[j][t] = mean(cell[j]) - mean(surround[j]);
+        for (int j = 0; j < 2; ++j) {
+            trace[j][t] = mean(cell[j]);
+            neuropil[j][t] = mean(surround[j]);
+            if (core::finiteBits(trace[j][t]) && core::finiteBits(neuropil[j][t]))
+                backgroundFit[j].add(neuropil[j][t], trace[j][t]);
+        }
     }
     if (canceled(cancel)) return false;
-    const auto a = matchTrace(trace[0], e.halfWindow, e.decay), b = matchTrace(trace[1], e.halfWindow, e.decay);
+    for (int j = 0; j < 2; ++j) {
+        // Fit the local neuropil amplitude independently in each half. Bound
+        // the gain to avoid amplifying an almost constant surround.
+        const auto& f = backgroundFit[j];
+        if (f.n < 4) return false;
+        const double var = f.aa - f.a * f.a / f.n;
+        const double gain = var > 0 ? std::clamp((f.ab - f.a * f.b / f.n) / var, 0.0, 2.0) : 1.0;
+        for (int t = 0; t < e.bins; ++t) {
+            neuropil[j][t] *= float(gain);
+            trace[j][t] -= neuropil[j][t];
+        }
+    }
+    const std::array<std::vector<float>, 2> matched = {matchTrace(trace[0], e.halfWindow, e.decay),
+                                                       matchTrace(trace[1], e.halfWindow, e.decay)};
+    const auto& a = matched[0];
+    const auto& b = matched[1];
     Correlation corr;
     double positive = 0, negative = 0;
     for (int t = 0; t < e.bins; ++t)
@@ -590,8 +813,11 @@ bool coherent(const std::vector<float>& mov, const SomaEvidence& e, const std::v
     // A rare event may have low full-record correlation, but must stand out in BOTH halves.
     const double effective = std::max(1.0, corr.n * (1 - e.decay * e.decay) / (1 + e.decay * e.decay));
     const double r = corr.r();
-    return (positive >= 2.5 && r >= std::max(0.12, 2.5 / std::sqrt(effective))) ||
-           (r > 0.02 && positive >= std::max(3.5, std::sqrt(std::log(double(corr.n))) + 1.0));
+    const bool sustained = positive >= 2.5 && r >= std::max(0.12, 2.5 / std::sqrt(effective));
+    const bool burst = r > 0.02 && positive >= std::max(3.5, std::sqrt(std::log(double(corr.n))) + 1.0);
+    if (!sustained && !burst) return false;
+
+    return projectActivity(mov, e, seed, matched, neuropil, corr.n, effective, footprint, cancel);
 }
 
 }  // namespace
@@ -622,6 +848,8 @@ bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const
     if (canceled(cancel)) return err = "Canceled", false;
     anatomyZ(e.meanSeeds, e, cancel);
     if (canceled(cancel)) return err = "Canceled", false;
+    if (o.somaDarkCores) e.darkSeeds = darkCenters(e, pool, cancel);
+    if (canceled(cancel)) return err = "Canceled", false;
     e.activitySeeds = dog(e.activity, e, 0.45, 1.0, pool, cancel);
     if (canceled(cancel)) return err = "Canceled", false;
     robustZ(e.activitySeeds, e.samples);
@@ -641,11 +869,13 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
         e.bins < 2 || mov.size() != size_t(e.bins) * px || !(e.radiusY > 0 && e.radiusY <= 100 && e.radiusX > 0 && e.radiusX <= 100) ||
         e.halfWindow < 0 || e.halfWindow >= e.bins || !(e.decay >= 0 && e.decay <= 1) ||
         e.samples.size() != px || e.meanImg.size() != px || e.meanNoise.size() != px || e.vcorr.size() != px ||
-        e.pnr.size() != px || e.activity.size() != px || e.meanSeeds.size() != px || e.activitySeeds.size() != px)
+        e.pnr.size() != px || e.activity.size() != px || e.meanSeeds.size() != px || e.activitySeeds.size() != px ||
+        (o.somaDarkCores && e.darkSeeds.size() != px))
         return err = "NeoSoma: invalid crop or evidence", false;
     if (!(o.somaThreshold > 0 && core::finiteBits(o.somaThreshold)) || !(o.maxOverlap >= 0 && core::finiteBits(o.maxOverlap)))
         return err = "NeoSoma: invalid threshold or overlap", false;
     if (o.area && o.area->size() != px) return err = "NeoSoma: the area's mask is not the movie's size", false;
+    const BackgroundRing ring(e);
     std::vector<uint8_t> blocked(px);
     // -1: free, -2: already shared, >=0: index of the sole owning ROI. Protect earlier
     // anatomical masks as well as new ones against aggregate overlap from several other masks.
@@ -654,9 +884,19 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
     const double maxOverlap = std::min(0.5, o.maxOverlap);
     // NeoSoma-first: plausible anatomical cells, including quiet ones, cannot be crowded out by
     // many active dendrite pieces. Next add distinct cells supported only by coherent activity.
-    for (bool anatomy : {true, false}) {
+    for (const auto source : {SomaSource::Bright, SomaSource::Activity, SomaSource::Dark}) {
         if (int(out.stat.size()) >= o.maxRois) break;
-        const auto seeds = peaks(anatomy ? e.meanSeeds : e.activitySeeds, ch, cw, o.somaThreshold, cancel);
+        if (source == SomaSource::Dark && !o.somaDarkCores) break;
+        // Exclude earlier bright and active masks. Freeze this map so newly accepted
+        // dark masks do not change the background of subsequent candidates.
+        std::vector<uint8_t> excluded;
+        if (source == SomaSource::Dark) {
+            excluded.resize(px);
+            for (size_t p = 0; p < px; ++p) excluded[p] = owner[p] != -1;
+        }
+        const bool activity = source == SomaSource::Activity;
+        const auto& map = activity ? e.activitySeeds : source == SomaSource::Dark ? e.darkSeeds : e.meanSeeds;
+        const auto seeds = peaks(map, ch, cw, o.somaThreshold, cancel, activity ? &e.meanSeeds : nullptr);
         for (const Seed& seed : seeds) {
             if (canceled(cancel)) return err = "Canceled", false;
             if (int(out.stat.size()) >= o.maxRois) break;
@@ -664,7 +904,15 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
             if (!inDetectArea(o, seed.y, seed.x, ch, cw)) continue;  // (2026-12-10) the area: no cell seeded outside
             RoiStat roi;
             std::vector<size_t> mask, background;
-            if (!makeMask(e, seed, anatomy, o.connected, roi, mask, background)) continue;
+            if (!makeMask(e, seed, ring, source, o.connected, roi, mask, background, excluded)) continue;
+            if (activity) {
+                LocalFootprint footprint;
+                if (!activityFootprint(mov, e, seed, mask, background, footprint, cancel)) continue;
+                roi = {};
+                mask.clear(), background.clear();
+                if (!makeMask(e, seed, ring, source, o.connected, roi, mask, background, excluded, &footprint)) continue;
+            }
+            if (!inDetectArea(o, roi.med[0], roi.med[1], ch, cw)) continue;
             size_t overlap = 0;
             std::vector<int> newlyShared;
             for (size_t p : mask) {
@@ -682,7 +930,6 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
                 j = end;
             }
             if (!acceptable) continue;
-            if (!anatomy && !coherent(mov, e, mask, background, cancel)) continue;
             for (int r : newlyShared) ++overlaps[size_t(r)];
             for (size_t p : mask) owner[p] = owner[p] == -1 ? int(out.stat.size()) : -2;
             overlaps.push_back(overlap);

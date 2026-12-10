@@ -49,6 +49,7 @@
 #include "run_artifacts.h"
 #include "run_path.h"
 #include "detection_history.h"
+#include "suite2p_project.h"
 #include "signal_settings.h"
 #include "quick_config.h"
 #include "export_file.h"
@@ -166,6 +167,13 @@ public:
         histAutoSelect_ = defaultOn("hist_auto_select");
         scatterTraceImage_ = defaultOn("scatter_trace_image");
         loadTypes();
+        // A suite2p project (; suite2p_project.h): its folder, a plane folder of it or a file of one
+        // (stat.npy) opened as it is, without its recording: the left panel says what it is (projectPanel), the right
+        // curates it as any result, written back into the folder for suite2p.
+        if (fs::path root, plane; more.empty() && neo2p::suite2p::findProject(path_, root, &plane)) {
+            openProject(root, plane);
+            return;
+        }
         if (!more.empty()) {  // these recordings joined (the main window's session, ): as ticked here
             std::vector<fs::path> all = {path};
             all.insert(all.end(), more.begin(), more.end());
@@ -286,6 +294,120 @@ public:
         addUm_ = 10;
         loadPlanes();
     }
+    // `plane`: the plane folder the path named (plane1\stat.npy), shown first; empty: the first plane.
+    void openProject(const fs::path& root, const fs::path& plane) {
+        project_ = true, projectRoot_ = root, container_ = root, projectPlane_ = plane;
+        outDir_ = root.u8string();
+        info_ = s2pview::Info{};
+        info_.name = info_.label = "suite2p project", info_.folder = root.parent_path();
+        presetClassifier({"rcamp3_classifier.json", "neo2p_classifier.json", "s2p_classifier.json"});
+        addUm_ = 10;
+        loadPlanes();
+        if (planes_.empty()) openErr_ = projectErr_.empty() ? "No plane of this suite2p folder could be read: " + root.u8string() : projectErr_;
+        else if (plane_ >= 0 && pd_.ops.is_object()) ro_.tau = pd_.ops.value("tau", ro_.tau), ro_.fs = pd_.fs;
+    }
+    // Offscreen-only hook for automated checks of which plane an edit of a suite2p project goes to (as NEO2P_AREA_DEMO;
+    // unlike it, this one writes: the label of ROI 0 of the plane shown is turned over, as a click on its box does).
+    // NEO2P_PROJECT_DEMO: steps separated by ';', one a frame: "reload" (Read the folder again), "label" (ROI 0).
+    void applyProjectDemo() {
+        const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN");
+        const wchar_t* specW = _wgetenv(L"NEO2P_PROJECT_DEMO");
+        if (!project_ || !off || !*off || !specW || !*specW || projectDemoStep_ < 0) return;
+        std::vector<std::string> steps;
+        const std::string spec = fs::path(specW).u8string();
+        for (size_t a = 0; a <= spec.size();) {
+            const size_t b = std::min(spec.find(';', a), spec.size());
+            steps.push_back(spec.substr(a, b - a));
+            a = b + 1;
+        }
+        if (projectDemoStep_ >= int(steps.size())) return void(projectDemoStep_ = -1);
+        if (plane_ < 0 || !labelsValid_) return;  // (the plane not yet shown: the next frame)
+        const std::string& step = steps[size_t(projectDemoStep_++)];
+        if (step == "reload") loadPlanes(false);
+        else if (step == "label" && !pd_.iscell.empty()) setCell(0, pd_.iscell[0] < 0.5);
+    }
+    // The left panel of a suite2p project: what is open, what an edit writes, and the two things done to the whole
+    // plane here (tau estimated, spks made again). Nothing is detected or extracted in this folder.
+    void projectPanel() {
+        const float h = ImGui::GetFrameHeight();
+        const float atRight = ImGui::GetWindowContentRegionMax().x - gui::ScreenshotButton::width(h) - gui::versionLabelSpace();
+        ImGui::TextUnformatted("suite2p project");
+        tip(projectRoot_.u8string());
+        ImGui::SameLine(atRight);
+        gui::versionLabel();
+        ImGui::SameLine();
+        shot_.draw("neo2p-extract", h, [this](const std::string& file, const std::string& err) {
+            errorlog::write("neo2p-view", err.empty() ? "screenshot: " + file : "ERROR screenshot: " + err);
+        });
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(projectRoot_.u8string().c_str());
+        if (plane_ >= 0 && neo2p::suite2p::imported(pd_.ops)) {
+            const std::string version = pd_.ops[neo2p::suite2p::kMark].value("version", std::string());
+            ImGui::TextDisabled("suite2p %s: %d x %d px, %d frames, %.3f frames/s, %zu plane%s", version.empty() ? "(version unknown)" : version.c_str(), pd_.W,
+                                pd_.H, pd_.T, pd_.fs, planes_.size(), planes_.size() == 1 ? "" : "s");
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", gui::scanText(
+            "Opened as suite2p wrote it. What is changed on the right (cell labels, ROIs taken out, put back or added, tau) is written into this "
+            "folder in suite2p's formats, so that suite2p opens it again. suite2p's first files are kept in suite2p_original in each plane folder; "
+            "ops.npy is never changed. Nothing is detected here: open the recording to run neo2p on it.",
+            "suite2p が書いたままの状態で開いています。右で変えた内容 (細胞ラベル、ROI の削除・復元・追加、tau) は、このフォルダに suite2p の形式で"
+            "書き戻すので、suite2p でそのまま開けます。suite2p が最初に書いたファイルは各 plane フォルダの suite2p_original に残し、ops.npy は"
+            "書き換えません。ここでは検出は行いません: neo2p で検出するには元の記録を開いてください。"));
+        if (movieFor_ != plane_) {
+            std::error_code ec;
+            movieFor_ = plane_;
+            projectMovie_ = plane_ >= 0 && fs::exists(neo2p::ioPath(planes_[size_t(plane_)] / "data.bin", 48), ec);
+        }
+        if (plane_ >= 0 && !projectMovie_)
+            ImGui::TextColored(ImVec4(1, 0.7f, 0.35f, 1), "%s", gui::scanText(
+                "No data.bin (suite2p's registered movie) in this plane: ROIs cannot be added (labels and removal work).",
+                "この plane に data.bin (suite2p の位置合わせ済み動画) がないため、ROI の追加はできません (ラベルと削除はできます)。"));
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (!job_.joinable()) {
+            ImGui::SetNextItemWidth(120 * scale_);
+            ImGui::InputDouble("tau [s]", &ro_.tau, 0, 0, "%.2f");
+            tip("tau: indicator decay time constant [s], for the OASIS deconvolution below (GCaMP6f 0.7, 6m 1.0, 6s 1.25-1.5, jRGECO/RCaMP ~1).",
+                "tau: 指示薬の減衰の時定数。下の OASIS のやり直しに使う (GCaMP6f 0.7、6m 1.0、6s 1.25-1.5、jRGECO / RCaMP は 1 前後)");
+            ro_.tau = std::clamp(ro_.tau, 0.01, 100.0);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(plane_ < 0);
+            if (ImGui::SmallButton("Estimate##tau")) estimateTauNow(false);
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(plane_ < 0 || select_.chosen.empty());
+            if (ImGui::SmallButton("Estimate from selected ROIs##tau")) estimateTauNow(true);
+            ImGui::EndDisabled();
+            if (!tauText_.empty()) {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextDisabled("%s", tauText_.c_str());
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::BeginDisabled(planes_.empty());
+            if (ImGui::Button(fmt("Re-deconvolve (tau %.2f s)", ro_.tau).c_str(), ImVec2(-1, 0))) redeconvolveAll();
+            ImGui::EndDisabled();
+            tip("Recompute spks.npy of every plane with this tau (suite2p's first spks.npy is kept in suite2p_original)",
+                "すべての plane の spks.npy を、この tau で作り直す (suite2p の最初の spks.npy は suite2p_original に残る)");
+            if (ImGui::Button(gui::scanText("Read the folder again", "フォルダを読み直す"), ImVec2(-1, 0))) loadPlanes(false);
+            tip("Read suite2p's files again (after suite2p itself changed them: its ROIs merged, detection run again)",
+                "suite2p のファイルを読み直す (suite2p 側で ROI の結合や再検出をしたあと)");
+        } else {
+            const int total = prog_.total.load();
+            ImGui::ProgressBar(total && prog_.done.load() > 0 ? float(prog_.done.load()) / float(total) : -float(ImGui::GetTime()), ImVec2(-70 * scale_, 0), prog_.stage().c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(-1, 0))) cancel_ = true;
+        }
+        for (const std::string* e : {&projectErr_, &jobErr_})
+            if (!e->empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.45f, 0.35f, 1));
+                ImGui::TextWrapped("%s", e->c_str());
+                ImGui::PopStyleColor();
+            }
+        if (!projectReport_.empty()) ImGui::TextWrapped("%s", projectReport_.c_str());
+        drawLog();
+    }
     // The recordings ticked changed: the session again (its frames, name and output); the plane choice kept when the
     // planes are the same. Not joinable: said, the last good one kept for Run.
     void sessionChanged() {
@@ -334,6 +456,7 @@ public:
         scale_ = scale;
         pollJob();
         applyAreaDemo();
+        applyProjectDemo();
         traceCache_.beginFrame();
         struct EndTraceFrame {
             scatter_trace::DisplayCache& cache;
@@ -358,7 +481,8 @@ public:
         // button (or a double click on the bar)
         if (!leftHidden_) {
             ImGui::BeginChild("left", ImVec2(leftW_ * scale, 0), ImGuiChildFlags_None);
-            settings();
+            if (project_) projectPanel();
+            else settings();
             ImGui::EndChild();
             ImGui::SameLine(0, 0);
         }
@@ -1420,12 +1544,15 @@ private:
             if (somaOnly) {
                 ImGui::SetNextItemWidth(120 * scale_);
                 double threshold = ro_.detect.somaThreshold;
-                if (ImGui::InputDouble("NeoSoma threshold (Z)", &threshold, 0, 0, "%.2f") && std::isfinite(threshold) && threshold > 0)
+                if (ImGui::InputDouble("NeoSoma threshold", &threshold, 0, 0, "%.2f") && std::isfinite(threshold) && threshold > 0)
                     ro_.detect.somaThreshold = threshold;
-                tip("Robust Z threshold for the mean-image and correlation × matched-PNR seed maps. Higher values keep fewer candidates. "
-                    "Set diameter to the outer cell-body size, not the width of a bright ring.",
-                    "平均像と局所相関 × 時間マッチド PNR マップのロバスト Z 閾値です。値が大きいほど候補が少なくなります。"
-                    "diameter は明るいリングの幅ではなく細胞体の外径を指定します。");
+                tip("Bright somata, activity peaks and dark somata use the same robust Z threshold. "
+                    "Set diameter to the outer cell-body size.",
+                    "明るい細胞体、活動ピーク、暗い細胞体には共通のロバスト Z 閾値を使います。"
+                    "diameter には細胞体の外径を指定します。");
+                ImGui::Checkbox("Detect dark soma cores", &ro_.detect.somaDarkCores);
+                tip("Add ROIs for enclosed cell bodies that appear darker than their surroundings in the mean image.",
+                    "平均画像で周囲より暗く、輪郭が閉じている細胞体も ROI に加えます。");
             }
             ImGui::SetNextItemWidth(160 * scale_);
             double d[2] = {ro_.detect.diameter[0], ro_.detect.diameter[1]};
@@ -2251,12 +2378,21 @@ private:
         if (!historyViewing()) historyDirty_ = true;
         labelsValid_ = false;
         stopMeasures();
+        // A suite2p project keeps the plane shown (Read the folder again), or shows the one its path named: an edit
+        // goes to the plane shown, so it must not fall back to the first unasked (2026-12-10).
+        const fs::path wanted = !project_ ? fs::path() : plane_ >= 0 && plane_ < int(planes_.size()) ? planes_[size_t(plane_)] : projectPlane_;
         planes_.clear(), plane_ = -1, pd_ = s2p::PlaneData{}, dirty_ = true;
         tauText_.clear(), tauEst_ = 0;
         select_.clear();
         std::error_code ec;
         if(historyViewing()&&!selectedEntry_.value("results_complete",false))return;
         const fs::path out = resultRoot();
+        if (project_) {  // suite2p's files read (the first time, and again where suite2p changed them since)
+            std::string report;
+            projectErr_.clear(), movieFor_ = -2;
+            if (!neo2p::suite2p::refresh(projectRoot_, report, projectErr_)) return;
+            if (!report.empty()) projectReport_ = report;
+        }
         if (richAuto_) {
             const fs::path rich = out / "neo2p_rich_classifier.json";
             loadRichClassifier({});
@@ -2267,7 +2403,14 @@ private:
         // A session's result (its ops.json's filelist): those recordings, so adding a ROI reads the frames it was made of
         const std::vector<fs::path> files = s2pview::sessionFiles(out);
         if (adopt && !historyViewing() && !files.empty() && !sameFiles(files, session_)) adoptSession(files);  // (the Source kept when only the spelling differs)
-        if (!planes_.empty()) openPlane(0);
+        int first = 0;
+        if (!wanted.empty() && !planes_.empty()) {
+            const std::string name = wanted.filename().u8string();
+            const auto it = std::find_if(planes_.begin(), planes_.end(), [&](const fs::path& p) { return p.filename().u8string() == name; });
+            if (it != planes_.end()) first = int(it - planes_.begin());
+            else projectErr_ = name + " could not be read; " + planes_[0].filename().u8string() + " is shown instead.";
+        }
+        if (!planes_.empty()) openPlane(first);
     }
     void adoptSession(const std::vector<fs::path>& files) {
         s2pview::Info info;
@@ -2597,6 +2740,22 @@ private:
     void addRoiStat(s2p::RoiStat roi) {
         if (historyViewing()) return;
         if (!labelsValid_ || job_.joinable() || plane_ < 0 || roi.xpix.empty()) return;
+        if (project_) {  // a suite2p project: the frames suite2p's own traces are of (its registered data.bin)
+            jobErr_.clear(), cancel_ = false, jobKind_ = kAdd;
+            stopMeasures();
+            added_ = pd_;
+            const int planeNo = planeIndex();
+            job_ = gui::jobThread("Adding the ROI", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; },
+                                  [this, roi = std::move(roi), planeNo] {
+                std::string err;
+                s2p::Source src;
+                bool ok = s2p::projectSource(added_, planeNo, src, err);
+                if (ok) ok = s2p::addRoi(added_, roi, src, planeNo, err, cancel_, &prog_);
+                jobReport_ = ok ? fmt("Added ROI %zu (%zu px), from suite2p's data.bin", added_.stat.size(), roi.xpix.size()) : "", jobResult_ = ok ? "" : err;
+                jobDone_ = true;
+            });
+            return;
+        }
         // The frames read as the result was made: its recordings (a session's are taken
         // from its filelist when it opens), its correction (ops.json's motion_file: that file, read as it is or not at all;
         // "" none) and its xbin. A result from before motion_file was kept: a recording's tries its usual file, else none,
@@ -2833,6 +2992,7 @@ private:
 
     void curation() {
         if (planes_.empty()) {
+            if (project_) return ImGui::TextDisabled("No plane of this suite2p folder could be read (%s)", outDir_.c_str());
             ImGui::TextDisabled("No results: configure settings on the left and click Run (output: %s)", outDir_.c_str());
             previews();
             return;
@@ -5463,6 +5623,13 @@ private:
     fs::path path_;
     s2pview::Info info_;
     std::string openErr_;
+    // A suite2p project open instead of a recording (openProject): its folder, what was read of it, and whether the
+    // plane shown has suite2p's registered movie (for a ROI added).
+    bool project_ = false, projectMovie_ = false;
+    int movieFor_ = -2;
+    fs::path projectRoot_, projectPlane_;  // (the plane the path named, shown first)
+    int projectDemoStep_ = 0;
+    std::string projectReport_, projectErr_;
     // The session: the recordings joined (one: a recording by itself), those offered with their ticks,
     // the folder they are in, and how many folders down a folder was searched.
     static constexpr int kMaxLevels = 3;

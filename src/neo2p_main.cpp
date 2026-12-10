@@ -56,6 +56,7 @@ static int neo2pMain(int argc, wchar_t** argv) {
                "       CPU requires allow_cpu: true in neo2p_deepcad.yaml beside the child; CPU training is extremely slow, no fallback.\n"
                "       --run DeepCAD training: [--deepcad-patch-t N] [--deepcad-patch-xy N] [--deepcad-batch-size N] [--deepcad-epochs N] [--deepcad-steps-per-epoch N] [--deepcad-val-frac R] [--deepcad-val-batches N] [--deepcad-lr R] [--deepcad-seed N] [--deepcad-ram-gb GiB] [--deepcad-checkpoint last|best]\n"
                "       --run / --detect: [--max-iterations N] (default 20000)\n"
+               "       --run / --detect NeoSoma: --detector neosoma [--soma-threshold Z] [--soma-dark-cores]\n"
                "     | --scan-estimate PATH OUTDIR [--frames N] [--tiff-count N] [--uniform] [--z N] [--first-scan-ordinal N]\n"
                "       [--scan-bidirectional [auto|no] [--scan-forward even|odd] [--scan-fill F|auto]] [--scan-kernel short|long] [--phase-only] [--suite2p-bidiphase N]\n"
                "     | --denoise-test IN OUTDIR [--method none|wiener|mp-hard|optimal] [--image H,W] [--patch N] [--chunk N] [--overlap N] [--valid mask.npy]\n"

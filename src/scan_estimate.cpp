@@ -464,7 +464,10 @@ int scanEstimateCheck(const fs::path& path, const fs::path& givenOut, int argc, 
         if (tiffCount) {
             std::vector<fs::path> files;
             if (!tiffSequence(fs::absolute(path),tiffCount,files)) return fail("numbered TIFF sequence is missing or invalid");
-            if (!r.openTiff(files,{},fs::path(),err)) return fail(err);
+            const auto own = tiffOwner(files);  // a Snap's roles; part of a series: its AD zero
+            if (!own.mixed.empty()) return fail(own.mixed);
+            r.assumeRig = own.rig;
+            if (!r.openTiff(files, own.roles, own.session, err)) return fail(err);
         } else {
             std::vector<Entry> entries;
             int pick = 0;

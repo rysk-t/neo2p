@@ -580,6 +580,36 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         readSession(sessionFile, true);
         readFilled(sessionFile);
         rigColours = !session.is_null();  // the acquisition software's (its session.json)
+        // Not the acquisition software's TIFF: no session.json, not ScanImage, and its AD zero not set
+        // above: the values as stored, 0 V at 0 (another microscope's or a camera's, whose values start at 0, would
+        // otherwise come out 8192 below). neo2p's own export says where its values' 0 V is (ad_zero= in the description).
+        if (session.is_null() && !assumeRig && si.empty() && !si4 && !sub && !signed16 && !valueShift) {
+            // ad_zero= taken only as an AD value (a number, nothing after it but spaces, 0 .. 65535); another said and
+            // left out (0)
+            const auto zeroOf = [](const std::string& z, bool& bad) {
+                bad = false;
+                if (z.empty()) return 0.0;
+                char* end = nullptr;
+                const double v = std::strtod(z.c_str(), &end);
+                bool rest = end && end != z.c_str();
+                for (const char* q = end; rest && *q; ++q) rest = *q == ' ' || *q == '\t';
+                bad = !rest || !std::isfinite(v) || v < 0 || v > 65535;
+                return bad ? 0.0 : v;
+            };
+            const std::string z = tiffValue(desc, "ad_zero");
+            bool bad = false, other = false;
+            cfg.adZero = zeroOf(z, bad);
+            // The files read as one: one 0 V
+            for (size_t f = 1; f < info.size(); ++f)
+                if (zeroOf(tiffValue(info[f].description, "ad_zero"), other) != cfg.adZero)
+                    return err = fmt("AD zero %g in ", zeroOf(tiffValue(info[f].description, "ad_zero"), other)) +
+                                 paths[f].filename().u8string() + fmt(", %g in ", cfg.adZero) + paths[0].filename().u8string() +
+                                 ": not read as one recording",
+                           false;
+            note += bad         ? "TIFF's ad_zero=" + z.substr(0, 32) + " not an AD value: AD zero 0, the values as stored. "
+                    : z.empty() ? "Not the acquisition software's TIFF (no session.json): AD zero 0, the values as stored. "
+                                : fmt("AD zero %g (as the TIFF says). ", cfg.adZero);
+        }
     } else {
         rigColours = true;  // a Snap
         readSnapJson(paths[0].parent_path() / "snap.json");
@@ -1529,6 +1559,10 @@ bool Recording::join(std::vector<std::shared_ptr<Recording>> members, const std:
         if (!members[i]) return err = fmt("recording %zu: not opened", i + 1), false;
         const Recording& b = *members[i];
         if (b.cfg.adZero != a.cfg.adZero) zeros += fmt(" %zu: %.0f", i + 1, b.cfg.adZero);
+        // TIFFs whose 0 V differ (one the acquisition software's, one another's, 2026-12-10): the first's would shift the
+        // other's values by the difference in its traces and exports
+        if (a.tiff && b.cfg.adZero != a.cfg.adZero)
+            return err = fmt("recording %zu: AD zero %g, not as the first's (%g): not joined", i + 1, b.cfg.adZero, a.cfg.adZero), false;
         if (b.W != a.W || b.H != a.H || b.C != a.C || b.Z != a.Z || b.adCh != a.adCh || b.planes != a.planes)
             return err = fmt("recording %zu: %d x %d px, %d planes x %d ch, not as the first's (%d x %d, %d x %d)", i + 1, b.W, b.H, b.planes,
                              b.adCh, a.W, a.H, a.planes, a.adCh),
@@ -1833,6 +1867,51 @@ std::vector<Entry> recordingsIn(const fs::path& dir, const std::string& prefix) 
 }
 
 fs::path sessionFileOf(const Entry& e) { return e.folder / fs::u8path(e.name + "_session.json"); }
+
+TiffOwner tiffOwner(const std::vector<fs::path>& files) {
+    TiffOwner o;
+    if (files.empty()) return o;
+    std::error_code ec;
+    const std::vector<Entry> entries = recordingsIn(files[0].parent_path(), "");
+    // The file itself (its name as the file system has it, a letter's case another), not its spelling
+    const auto same = [&](const fs::path& a, const fs::path& b) { return a.filename() == b.filename() || fs::equivalent(a, b, ec); };
+    for (const Entry& e : entries) {
+        if (e.mosaic) continue;
+        std::vector<int> at;
+        for (const fs::path& f : files) {
+            int k = -1;
+            for (size_t i = 0; i < e.tiffs.size() && k < 0; ++i)
+                if (same(e.tiffs[i], f)) k = int(i);
+            if (k < 0) break;
+            at.push_back(k);
+        }
+        if (at.size() != files.size()) continue;
+        if (!e.roles.empty())
+            for (int k : at) o.roles.push_back(e.roles[size_t(k)]);
+        const fs::path s = sessionFileOf(e);
+        if (files.size() == e.tiffs.size()) o.session = s;
+        else o.rig = fs::exists(s, ec);
+        return o;
+    }
+    if (files.size() == 1) {  // not listed: its own
+        o.session = files[0].parent_path() / (files[0].stem().wstring() + L"_session.json");
+        return o;
+    }
+    // Files of several recordings: each one's session.json; all with or all without (else not one recording)
+    std::string with, without;
+    for (const fs::path& f : files) {
+        fs::path s = f.parent_path() / (f.stem().wstring() + L"_session.json");
+        for (const Entry& e : entries)
+            for (const fs::path& t : e.tiffs)
+                if (!e.mosaic && same(t, f)) s = sessionFileOf(e);
+        std::string& list = fs::exists(s, ec) ? with : without;
+        list += (list.empty() ? "" : ", ") + f.filename().u8string();
+    }
+    o.rig = !with.empty();
+    if (!with.empty() && !without.empty())
+        o.mixed = "the acquisition software's (" + with + ") and others (" + without + "): not read as one recording";
+    return o;
+}
 
 fs::path cacheBase(const Recording& r) {
     const fs::path first = r.firstFile();

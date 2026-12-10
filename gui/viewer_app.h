@@ -507,6 +507,8 @@ private:
     // The signal extraction (suite2p's, above Export, in a window of its own): this exe again with
     // --extract and this recording's first Config (or TIFF), as its own process (s2p_gui.cpp).
     void openExtraction(const wchar_t* mode = L"--extract");
+    // A suite2p project (dropped, or given at start) opened in the signal extraction window, as its own process.
+    void openProject(const fs::path& root);
     void exportPanel();
 
     void dimRow(const char* label, int& v, int n);

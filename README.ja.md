@@ -16,6 +16,7 @@ neo2p は、二光子カルシウムイメージング記録をオフライン�
 - **連結読み込みと NAS キャッシュ**: 連続記録を 1 セッションとして開けるほか（`Open joined`）、NAS 上の記録を手元の SSD キャッシュへ一度だけコピーして扱えます。
 - **書き出し**: 補正・フィルタ済み動画や投影像を ImageJ 互換 TIFF（µm スケール付き）や AVI で出力でき、`Post-process` のトレース・相関マップ・図を PNG / NPY / CSV で保存できます。
 - **suite2p 互換出力**: `F.npy`、`Fneu.npy`、`spks.npy`、`iscell.npy`、`stat.npy`、`ops.npy` のファイル名・配列形状・キーを suite2p に合わせており、suite2p の GUI や既存スクリプトでそのまま読み込めます。
+- **suite2p プロジェクトを開ける**: `suite2p` フォルダ（`plane<k>` フォルダ、その中の `stat.npy` でも可）を `neo2p-view` にドロップするか、`neo2p-view --extract PATH` で開くと、suite2p 自身の結果（0.14 系と 1.x）をそのまま選別できます。ラベル、ROI の削除・復元・追加、スパイクの再推定は、同じフォルダに suite2p の形式で書き戻すので、suite2p でそのまま開き直せます。suite2p が最初に書いたファイルは `plane<k>/suite2p_original/` に残し、`ops.npy` は書き換えません。追加した ROI のトレースは suite2p の位置合わせ済み `data.bin` から読みます（ない場合はラベルと削除のみ）。`combined/` と `Fall.mat` は更新しません。
 
 ## 入手方法
 
@@ -128,6 +129,8 @@ neo2p --run PATH OUTDIR [options]
 
 樹状突起の活動ばかり検出される場合や、核が暗く抜けたリング状の細胞体が多い記録では、Detector に **NeoSoma (low SNR)**（`--detector neosoma`）を選び、`diameter` に細胞体の外径（px）を指定します。平均像から静かな細胞体も含めて抽出し、平均像で見えにくい活動細胞もカルシウム応答から補います。感度は **NeoSoma threshold**（`--soma-threshold`、既定 `3.5`）で調整します。トレース抽出・スパイク推定・分類は他の検出器と共通です。
 
+時間平均画像で細胞体自体が周囲より暗く見える場合は、**Detect dark soma cores** を有効にします。指定した細胞体の大きさに近く、輪郭が閉じた暗い領域も ROI に加えます。CLI では `--run`、`--detect` のどちらでも `--detector neosoma --soma-dark-cores` を指定できます。既定はオフです。
+
 ### 出力ファイル（`OUTDIR/`）
 
 | ファイル | 内容 |
@@ -156,7 +159,8 @@ neo2p --run PATH OUTDIR [options]
 | `--bin N`、`--nbins N` | 検出用ビンのフレーム数 [max(T / nbins, tau × fs)]、最大 [5000] ビン |
 | `--diameter D`、`--spatial-scale N`、`--threshold S` | 検出設定 [12 px、自動推定、1]。NeoSoma では `D` が細胞体外径 |
 | `--detector suite2p\|lccd\|hybrid\|neosoma` | 検出器 [suite2p]。`hybrid` は非重複の LCCD ROI を追加、`neosoma` は細胞体優先 |
-| `--lccd-threshold Z`、`--soma-threshold Z` | LCCD / NeoSoma のしきい値（ロバスト z）[3.5] |
+| `--lccd-threshold Z`、`--soma-threshold Z` | LCCD / NeoSoma の候補しきい値 [3.5]。NeoSoma の明るい細胞体、活動、暗い細胞体の候補はいずれもロバスト Z で評価する |
+| `--soma-dark-cores` | NeoSoma で周囲より暗い細胞体も検出する [オフ] |
 | `--optimize`、`--optimize-trials N`、`--optimize-bins N` | 実行前に 1 平面で検出設定を自動調整 [オフ、全試行、最大 1000 ビン] |
 | `--denoise` | 検出前に suite2p の PCA denoise を適用 [オフ]（Suite2p および Hybrid の Suite2p 側のみ） |
 | `--high-pass N` | 検出用の時間ハイパス窓（ビン数）[100] |
@@ -256,6 +260,7 @@ Windows 11 のスマート アプリ コントロールで付属の CMake がブ
 Python 検証スクリプト:
 
 - suite2p との揺れ補正比較: `python tools/compare_mc_suite2p.py --synthetic WORK --neo2p PATH/neo2p` または `... MOVIE.tif WORK --fs 30`（suite2p 環境が必要。`--skip-neo2p` / `--skip-suite2p` で片方だけ実行。suite2p 1.1.0 での結果は [docs/benchmark.md](docs/benchmark.md)）。
+- suite2p との往復の確認（neo2p で編集した suite2p プロジェクトを suite2p 側から調べる）: `python tools/check_suite2p_roundtrip.py ORIGINAL/suite2p EDITED/suite2p [--gui]`（suite2p 0.14.4 と 1.1.0 で確認済み）。
 - suite2p GUI での読み込み確認: `python tools/check_suite2p_gui.py OUTDIR/plane0/stat.npy`（suite2p 0.14.2 で確認済み。動画再生の確認には `--data-bin` を併用）。
 
 </details>
@@ -270,7 +275,7 @@ neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを
 
 研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.3). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.4). https://github.com/rysk-t/neo2p (2026).
 
 使用した手法の原論文の引用も推奨します。
 

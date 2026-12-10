@@ -547,6 +547,16 @@ static void historyPresetTests(const fs::path& dir){
     ::s2p::RunOptions restored;restored.fs=99;int xb=1;if(ok)readSignalSettings(loaded,restored,xb);
     check("Preset round trip keeps all settings including registration and denoise, excluding recording fields",ok&&loaded==expected&&
         signalSettings(restored,restored.nbinned,xb)==signalSettings(o,o.nbinned,2)&&restored.fs==99,err);
+    DetectOptions dark;
+    dark.method=DetectMethod::NeoSoma;
+    dark.somaDarkCores=true;
+    auto detection=detectionSettings(dark);
+    DetectOptions reopened;
+    readDetectionSettings(detection,reopened);
+    check("NeoSoma preset retains dark soma detection",reopened.somaDarkCores);
+    detection.erase("somaDarkCores");
+    readDetectionSettings(detection,reopened);
+    check("Earlier NeoSoma presets restore dark soma detection to off",!reopened.somaDarkCores);
     settings["classifier"]=(root/"neo2p_classifier.json").u8string();settings["filters"]["deepcad"]["model"]=(root/"model.pt").u8string();
     auto physical=portableSignalSettings(settings,true,1.4,.7,{root});
     auto converted=presetGeometry(physical,true,.7,.35);

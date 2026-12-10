@@ -180,7 +180,11 @@ int denoiseTestCheck(const fs::path& input,const fs::path& givenOut,int argc,wch
             const bool listed=openRecording(input,entries,pick,err)&&!entries[pick].mosaic&&
                 std::any_of(entries[pick].tiffs.begin(),entries[pick].tiffs.end(),[&](const fs::path& p){return p.filename()==input.filename();});
             if(listed) {if(!openEntry(rec,entries[pick],err,1)) return fail(err);}
-            else if(!rec.openTiff({input},{},input.parent_path()/(input.stem().wstring()+L"_session.json"),err)) return fail(err);
+            else {
+                const auto own=tiffOwner({input});  // a Snap's roles; a part's: its series' AD zero
+                rec.assumeRig=own.rig;
+                if(!rec.openTiff({input},own.roles,own.session,err)) return fail(err);
+            }
             H=rec.H; W=rec.W; T=rec.T;
             if(z>=rec.Z||c>=rec.C) return fail("TIFF channel or Z is outside recording");
             if(rec.filledBlocks>rec.filledFound&&maskFile.empty()&&!zeroFilled)

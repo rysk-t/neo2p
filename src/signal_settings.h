@@ -69,7 +69,7 @@ inline nlohmann::json detectionSettings(const DetectOptions& o){
     FIELD(diameter);FIELD(highpassTime);FIELD(thresholdScaling);FIELD(rawNoiseFloorRatio);FIELD(rawNoiseFloorQuantile);
     FIELD(retainNoiseMaps);FIELD(maxRois);FIELD(highpassNeuropil);FIELD(spatialScale);FIELD(maxOverlap);
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
-    FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
+    FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);FIELD(somaDarkCores);
 #undef FIELD
     j["method"]=int(o.method);return j;
 }
@@ -81,6 +81,7 @@ inline void readDetectionSettings(const nlohmann::json& j,DetectOptions& o){
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
     FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
 #undef FIELD
+    o.somaDarkCores = j.value("somaDarkCores", false);  // Presets saved before this option used bright anatomy and activity.
     int method=j.value("method",int(o.method));if(method<0||method>3)throw std::runtime_error("Invalid detector");o.method=DetectMethod(method);
 }
 inline nlohmann::json extractionSettings(const ExtractOptions& o){

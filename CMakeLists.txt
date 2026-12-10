@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS the programs run on")
 # The release's version: in the windows' title, neo2p --version and the app's Info.plist as
 # v<VERSION> (<commit>). Raise it for each release, before its tag vX.Y.Z (the release workflow checks the two agree).
-project(neo2p VERSION 0.9.3 LANGUAGES CXX)
+project(neo2p VERSION 0.9.4 LANGUAGES CXX)
 
 option(NEO2P_ENABLE_DEEPCAD "Build the experimental standalone DeepCAD-RT training/inference tool" OFF)
 option(NEO2P_PUBLIC_BUILD "Disable laboratory-only DeepCAD execution in the public build" OFF)
@@ -84,6 +84,8 @@ add_library(neo2p STATIC
   src/extract.cpp             # masks, traces, baseline, OASIS, the classifier
   src/cells.cpp               # stage 3 from the ROIs to the files
   src/stat_io.cpp             # stat.npy (pickled) and stat.json
+  src/pickle_tree.cpp         # a pickle read into a tree and written back (suite2p's stat.npy and ops.npy)
+  src/suite2p_project.cpp     # a suite2p project opened as a result, edited and given back
   src/npy_path.cpp            # shared final-leaf native paths for NPY I/O
   src/cell_size.cpp           # the cells' size from a mean image (Auto)
   src/s2p_shared.cpp          # what neo2p --run and the window's extraction share (enhanced mean, presets, bin size)
@@ -402,6 +404,9 @@ target_link_libraries(neo2p_optimize_test PRIVATE neo2p)
 add_executable(neo2p_lccd_test src/lccd_test.cpp)
 set_target_properties(neo2p_lccd_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_lccd_test PRIVATE neo2p)
+add_executable(neo2p_suite2p_project_test src/suite2p_project_test.cpp)
+set_target_properties(neo2p_suite2p_project_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(neo2p_suite2p_project_test PRIVATE neo2p)
 add_executable(neo2p_soma_test src/soma_test.cpp)
 set_target_properties(neo2p_soma_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_soma_test PRIVATE neo2p)
@@ -418,7 +423,8 @@ set_target_properties(neo2p_roi_wand_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${
 target_link_libraries(neo2p_roi_wand_test PRIVATE neo2p)
 
 foreach(target neo2p_roi_cluster_test neo2p_roi_wand_test neo2p_nd2_test neo2p_dcimg_test neo2p_fft_test neo2p_linalg_test neo2p_tiff_test neo2p_local_cache_test
-               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_scatter_trace_test neo2p_perf_mc_test)
+               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_scatter_trace_test neo2p_perf_mc_test
+               neo2p_suite2p_project_test)
   if(TARGET ${target})
     neo2p_avx2(${target})
     if(MINGW)

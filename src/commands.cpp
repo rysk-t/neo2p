@@ -510,6 +510,7 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         else if (a == L"--join") ok = !v.empty(), joins.push_back(fs::path(v));  // another recording after the ones before
         else if (a == L"--depth") ok = number(1, 64, d) && d == std::floor(d), depth = int(d);  // PATH a folder: its recordings this far down
         else if (a == L"--no-cells") ro.cells = false, flag = true;
+        else if (a == L"--soma-dark-cores") ro.detect.somaDarkCores = true, flag = true;
         else if (a == L"--denoise") ro.denoise = true, flag = true;
         else if (a == L"--no-denoise") ro.denoise = false, flag = true;
         else if(a==L"--extract-raw") {
@@ -703,6 +704,8 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         if (!ok) return fail("bad option " + u8(fs::path(a)) + (flag || v.empty() ? "" : " " + u8(fs::path(v))));
         if (!flag) ++i;
     }
+    if (ro.detect.somaDarkCores && ro.detect.method != neo2p::DetectMethod::NeoSoma)
+        return fail("--soma-dark-cores requires --detector neosoma");
     if (ro.optimize && (!ro.cells || !ro.rois.empty()))
         return fail("--optimize requires ROI detection (use without --no-cells or --rois)");
     if (ro.interpolation && ro.motion == neo2p::RunOptions::kNone) return fail("--mc-interpolation requires motion correction");
@@ -790,6 +793,10 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         const std::wstring a = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
         double p = 0, q = 0;
         bool ok = !v.empty();
+        if (detecting && a == L"--soma-dark-cores") {
+            c.det.somaDarkCores = true;
+            continue;
+        }
         if (a == L"--image" || a == L"--crop") {
             ok = ok && std::swscanf(v.c_str(), L"%lf,%lf", &p, &q) == 2;
             (a == L"--image" ? c.Ly : c.y0) = int(p), (a == L"--image" ? c.Lx : c.x0) = int(q);
@@ -824,6 +831,8 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         if (!ok) c.bad = "bad option " + fs::path(a).u8string() + (v.empty() ? "" : " " + fs::path(v).u8string());
         ++i;
     }
+    if (c.bad.empty() && c.det.somaDarkCores && c.det.method != neo2p::DetectMethod::NeoSoma)
+        c.bad = "--soma-dark-cores requires --detector neosoma";
     return c;
 }
 
@@ -916,7 +925,8 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
             return o << "cannot write detection noise maps\n", 1;
     }
     if (c.det.method == neo2p::DetectMethod::NeoSoma)
-        j.update({{"detector", "neosoma"}, {"soma_threshold", c.det.somaThreshold}, {"soma_tau_bins", c.det.somaTauBins}});
+        j.update({{"detector", "neosoma"}, {"soma_threshold", c.det.somaThreshold}, {"soma_tau_bins", c.det.somaTauBins},
+                  {"soma_dark_cores", c.det.somaDarkCores}});
     std::ofstream(outDir / L"detect.json") << j.dump() << "\n";
     o << fmt("%d bins of %d x %d (at %d, %d of %d x %d): %d ROIs found, %zu after roi_stats, scale %d px%s, %.1f s\n", nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, d.found,
              d.stat.size(), d.spatscalePix, d.scaleEstimated ? " (estimated)" : "", secs);

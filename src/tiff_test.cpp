@@ -28,6 +28,7 @@
 #include "roi_traces.h"
 #include "finite_bits.h"
 #include "export_file.h"
+#include "plain_tiff.h"
 #include <chrono>
 
 namespace fs = std::filesystem;
@@ -1025,6 +1026,48 @@ int main() {
             check(name + ": signed read through mapping and reader",bad == 0,std::to_string(bad) + " wrong");
             check(name + ": scan float read preserves full signed range",badRaw == 0,std::to_string(badRaw) + " wrong");
         }
+    }
+    // The AD zero: 8192 only for the acquisition software's TIFF (its session.json); another TIFF's
+    // values as stored (0 V at 0), unless it says where its 0 V is (ad_zero=, as neo2p's export writes).
+    for (int kind = 0; kind < 3; ++kind) {
+        const char* names[] = {"adzero-foreign", "adzero-marked", "adzero-rig"};
+        const fs::path file = dir / (std::string(names[kind]) + ".tif");
+        const fs::path session = dir / (std::string(names[kind]) + "_session.json");
+        std::string err;
+        neo2p::core::PlainTiffWriter w;
+        neo2p::core::PlainTiffWriter::Layout l;
+        l.width = 4, l.height = 3, l.frames = 2;
+        if (kind == 1) l.adZero = 8192;
+        std::vector<uint16_t> page(12, 9000);
+        bool ok = w.open(file, l, err) && w.writePage(0, page.data(), err) && w.writePage(1, page.data(), err) && w.close(1, err);
+        if (kind == 2) std::ofstream(session) << R"({"scan":{"channels":1}})";
+        Recording r;
+        ok = ok && r.openTiff({file}, {}, kind == 2 ? session : fs::path(), err);
+        const double want = kind == 0 ? 0 : 8192;
+        std::vector<float> v(12);
+        std::vector<uint16_t> scratch;
+        Recording::OwnFile own;
+        ok = ok && r.readScanPlane(0, 0, 0, v.data(), scratch, own);
+        Recording::release(own);
+        check(std::string(names[kind]) + ": AD zero " + std::to_string(int(want)) + ", the values less it",
+              ok && r.cfg.adZero == want && v[0] == float(9000 - want), err + " zero " + std::to_string(r.cfg.adZero) + ", " + r.note);
+    }
+    {  // TIFFs opened by themselves: the recording they belong to (a series' part: the acquisition software's)
+        const fs::path sd = dir / "owner";
+        fs::create_directories(sd);
+        for (const char* n : {"run_0.tif", "run_1.tif", "lone_7.tif"}) fs::copy_file(dir / "adzero-foreign.tif", sd / n, fs::copy_options::overwrite_existing);
+        std::ofstream(sd / "run_session.json") << "{}";
+        std::ofstream(sd / "lone_session.json") << "{}";
+        using neo2p::core::vproc::tiffOwner;
+        const auto part = tiffOwner({sd / "run_1.tif"}), all = tiffOwner({sd / "run_0.tif", sd / "run_1.tif"}), lone = tiffOwner({sd / "lone_7.tif"});
+        check("a series' part: the acquisition software's, no sidecar", part.rig && part.session.empty());
+        check("a series' files: its session.json", !all.rig && all.session == sd / "run_session.json");
+        check("a TIFF by itself, its name ending in a number: not another's session.json",
+              !lone.rig && lone.session == sd / "lone_7_session.json");
+        Recording r;
+        std::string err;
+        r.assumeRig = part.rig;
+        check("a series' part opened by itself: AD zero 8192", r.openTiff({sd / "run_1.tif"}, part.roles, part.session, err) && r.cfg.adZero == 8192, err);
     }
     {  // a file that is neither II nor MM
         const fs::path file = dir / "not.tif";

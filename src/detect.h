@@ -121,6 +121,7 @@ struct DetectOptions {
     // set this once the bin size and frame rate are known). Neither setting is used by Suite2p, LCCD or Hybrid.
     double somaThreshold = 3.5;  // robust spatial Z on the anatomy and activity seed maps
     double somaTauBins = 1;
+    bool somaDarkCores = false;  // Also segment enclosed somata darker than their surround in the mean image.
     // The detection's area inside the movie given (DetectRegion::mask: Lyc x Lxc, 1 inside), or null: all of it. Set by
     // the runners from the run's DetectArea, never saved. sparsery takes its movie as 0 outside from the start (no
     // candidate, no ROI pixel there); for every method detectWithMethod drops a ROI whose middle is outside.

@@ -103,7 +103,7 @@ if "%OPT_TEST%"=="1" (
   set "FAILED=0"
   rem (the tests do not read the user's local cache setting nor put temporary files in its folder)
   set "NEO2P_LOCAL_CACHE_SETTINGS=%BUILD%\test-local-cache-none.json"
-  for %%T in (fft linalg day_align nd2 dcimg tiff view_process local_cache roi_quality optimize lccd soma scan_correct preprocess perf_mc raw_extract denoise scatter_trace roi_cluster roi_wand) do (
+  for %%T in (fft linalg day_align nd2 dcimg tiff view_process local_cache roi_quality optimize lccd soma suite2p_project scan_correct preprocess perf_mc raw_extract denoise scatter_trace roi_cluster roi_wand) do (
     if exist %BUILD%\neo2p_%%T_test.exe (
       %BUILD%\neo2p_%%T_test.exe >%BUILD%\test_%%T.log 2>&1
       if not "!errorlevel!"=="0" ( echo   FAILED neo2p_%%T_test ^(exit !errorlevel!, %BUILD%\test_%%T.log^) & set "FAILED=1" ) else ( echo   ok     neo2p_%%T_test )

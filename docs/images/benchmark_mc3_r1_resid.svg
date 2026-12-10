@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="292" viewBox="0 0 720 292" role="img" aria-label="Residual motion, recording 1 (2048 × 2048 × 5000 frames), pixels (lower is better): uncorrected: median 0.588; neo2p 0.9.4 (CPU only): median 0.01962, rounds 0.01962, 0.01962, 0.01962; suite2p 1.1.0, GPU (CUDA): median 0.01854, rounds 0.01854, 0.01854, 0.01854; CaImAn 1.13.2 (CPU, 14 processes): median 0.1712, rounds 0.1712, 0.1712, 0.1712" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Residual motion, recording 1 (2048 × 2048 × 5000 frames), pixels (lower is better): uncorrected: median 0.588; neo2p 0.9.4 (CPU only): median 0.01962, rounds 0.01962, 0.01962, 0.01962; suite2p 1.1.0, GPU (CUDA): median 0.01854, rounds 0.01854, 0.01854, 0.01854; CaImAn 1.13.2 (CPU, 14 processes): median 0.1712, rounds 0.1712, 0.1712, 0.1712</title>
+<text x="16" y="20" font-size="13" font-weight="600" fill="#191919">Residual motion, recording 1 (2048 × 2048 × 5000 frames), pixels (lower is better)</text>
+<text x="16" y="37" font-size="12" fill="#666666">RMS shift of 20-frame means against the mean image, 30 px border cropped; grey: the uncorrected movie</text>
+<line x1="16.0" y1="50" x2="16.0" y2="266" stroke="#c2c2c2" stroke-width="1"/>
+<line x1="128.4" y1="64" x2="128.4" y2="96" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="128.4" y1="120" x2="128.4" y2="152" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="128.4" y1="176" x2="128.4" y2="208" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="128.4" y1="232" x2="128.4" y2="264" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="240.8" y1="64" x2="240.8" y2="96" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="240.8" y1="120" x2="240.8" y2="152" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="240.8" y1="176" x2="240.8" y2="208" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="240.8" y1="232" x2="240.8" y2="264" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="353.2" y1="64" x2="353.2" y2="96" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="353.2" y1="120" x2="353.2" y2="152" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="353.2" y1="176" x2="353.2" y2="208" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="353.2" y1="232" x2="353.2" y2="264" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="465.6" y1="64" x2="465.6" y2="96" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="465.6" y1="120" x2="465.6" y2="152" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="465.6" y1="176" x2="465.6" y2="208" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="465.6" y1="232" x2="465.6" y2="264" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="578.0" y1="64" x2="578.0" y2="96" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="578.0" y1="120" x2="578.0" y2="152" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="578.0" y1="176" x2="578.0" y2="208" stroke="#e7e7e7" stroke-width="1"/>
+<line x1="578.0" y1="232" x2="578.0" y2="264" stroke="#e7e7e7" stroke-width="1"/>
+<text x="16" y="62" font-size="13" fill="#191919">uncorrected</text>
+<path d="M16.0,68 H452.6 Q456.6,68 456.6,72 V88 Q456.6,92 452.6,92 H16.0 Z" fill="#c2c2c2"/>
+<text x="466.6" y="84.5" font-size="13" font-weight="600" fill="#191919">0.588 px</text>
+<text x="16" y="118" font-size="13" fill="#191919">neo2p 0.9.4 (CPU only)</text>
+<path d="M16.0,124 H26.7 Q30.7,124 30.7,128 V144 Q30.7,148 26.7,148 H16.0 Z" fill="#257de0"/>
+<circle cx="30.7" cy="131.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="30.7" cy="136.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="30.7" cy="141.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<text x="40.7" y="140.5" font-size="13" font-weight="600" fill="#191919">0.020 px</text>
+<text x="16" y="174" font-size="13" fill="#191919">suite2p 1.1.0, GPU (CUDA)</text>
+<path d="M16.0,180 H25.9 Q29.9,180 29.9,184 V200 Q29.9,204 25.9,204 H16.0 Z" fill="#257de0"/>
+<circle cx="29.9" cy="187.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="29.9" cy="192.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="29.9" cy="197.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<text x="39.9" y="196.5" font-size="13" font-weight="600" fill="#191919">0.019 px</text>
+<text x="16" y="230" font-size="13" fill="#191919">CaImAn 1.13.2 (CPU, 14 processes)</text>
+<path d="M16.0,236 H140.3 Q144.3,236 144.3,240 V256 Q144.3,260 140.3,260 H16.0 Z" fill="#257de0"/>
+<circle cx="144.3" cy="243.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="144.3" cy="248.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<circle cx="144.3" cy="253.0" r="4" fill="#191919" stroke="#ffffff" stroke-width="2"/>
+<text x="154.3" y="252.5" font-size="13" font-weight="600" fill="#191919">0.171 px</text>
+<text x="16.0" y="282" font-size="12" text-anchor="middle" fill="#666666">0</text>
+<text x="128.4" y="282" font-size="12" text-anchor="middle" fill="#666666">0.15</text>
+<text x="240.8" y="282" font-size="12" text-anchor="middle" fill="#666666">0.3</text>
+<text x="353.2" y="282" font-size="12" text-anchor="middle" fill="#666666">0.45</text>
+<text x="465.6" y="282" font-size="12" text-anchor="middle" fill="#666666">0.6</text>
+<text x="578.0" y="282" font-size="12" text-anchor="middle" fill="#666666">0.75</text>
+</svg>

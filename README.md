@@ -16,6 +16,7 @@ Developed in our lab for two-photon microscopy analysis; **not** affiliated with
 - **Joined recordings and NAS cache.** Open consecutive recordings as one session (`Open joined`), or cache network-share recordings once onto a local SSD.
 - **Export.** Save corrected or filtered movies and projections to ImageJ TIFF (with µm scale) or AVI, and export `Post-process` traces, correlation maps, and figures to PNG, NPY, or CSV.
 - **suite2p-compatible outputs.** `F.npy`, `Fneu.npy`, `spks.npy`, `iscell.npy`, `stat.npy`, and `ops.npy` match suite2p names, shapes, and keys, and load directly in the suite2p GUI or existing scripts.
+- **Opens suite2p projects.** Drop a `suite2p` folder (or a `plane<k>` folder, or its `stat.npy`) on `neo2p-view`, or run `neo2p-view --extract PATH`, to curate what suite2p itself made (0.14 and 1.x): labels, removing, restoring and adding ROIs, and re-deconvolution are written back into the folder in suite2p's formats, so suite2p opens it again. suite2p's first files are kept in `plane<k>/suite2p_original/`; `ops.npy` is never changed. An added ROI's traces are read from suite2p's registered `data.bin` (without it, labels and removal only). `combined/` and `Fall.mat` are not updated.
 
 <img width="3840" height="2100" alt="image" src="https://github.com/user-attachments/assets/76028b0c-30fb-4e58-a650-dd43ffc0b025" />
 
@@ -132,6 +133,8 @@ Each plane (path × channel) is written to `OUTDIR/plane<k>/`.
 
 When active dendrites dominate detection or somata appear as rings around dark nuclei, select **NeoSoma (low SNR)** (`--detector neosoma`) and set `diameter` to the outer soma diameter in px. NeoSoma detects somata in the mean image (including quiet cells) and recovers dim active cells from calcium transients. Tune sensitivity with **NeoSoma threshold** (`--soma-threshold`, default `3.5`). Trace extraction, deconvolution, and classification remain identical to other detectors.
 
+If the cell bodies themselves appear darker than the surrounding tissue in the mean image, enable **Detect dark soma cores**. This adds masks for enclosed dark regions of the expected cell size. In the CLI, use `--detector neosoma --soma-dark-cores` with either `--run` or `--detect`. The option is off by default.
+
 ### Output files (`OUTDIR/`)
 
 | File | Description |
@@ -160,7 +163,8 @@ Main `--run` options (defaults in brackets):
 | `--bin N`, `--nbins N` | Detection bin length [max(T / nbins, tau × fs)], up to [5000] bins |
 | `--diameter D`, `--spatial-scale N`, `--threshold S` | Detection settings [12 px, estimated, 1]; for NeoSoma, `D` is outer soma diameter |
 | `--detector suite2p\|lccd\|hybrid\|neosoma` | Detector [suite2p]; `hybrid` adds non-overlapping LCCD ROIs; `neosoma` prioritizes somata |
-| `--lccd-threshold Z`, `--soma-threshold Z` | Robust-z threshold for LCCD / NeoSoma [3.5] |
+| `--lccd-threshold Z`, `--soma-threshold Z` | Candidate threshold for LCCD / NeoSoma [3.5]. NeoSoma scores bright somata, activity peaks and dark somata in robust Z units. |
+| `--soma-dark-cores` | Include dark cell bodies in NeoSoma detection [off] |
 | `--optimize`, `--optimize-trials N`, `--optimize-bins N` | Tune detection on one plane before running [off; all trials; up to 1000 bins] |
 | `--denoise` | suite2p PCA denoising before detection [off] (Suite2p and Hybrid Suite2p pass only) |
 | `--high-pass N` | Temporal high-pass window for detection, in bins [100] |
@@ -260,6 +264,7 @@ Unit tests (no recording data needed): the `neo2p_*_test` programs in the build 
 Python verification scripts:
 
 - Motion correction benchmark vs. suite2p: `python tools/compare_mc_suite2p.py --synthetic WORK --neo2p PATH/neo2p` or `... MOVIE.tif WORK --fs 30` (requires suite2p; `--skip-neo2p` / `--skip-suite2p` run one side; results with suite2p 1.1.0 in [docs/benchmark.md](docs/benchmark.md)).
+- suite2p round trip check (a suite2p project edited by neo2p, from suite2p's side): `python tools/check_suite2p_roundtrip.py ORIGINAL/suite2p EDITED/suite2p [--gui]` (checked with suite2p 0.14.4 and 1.1.0).
 - suite2p GUI compatibility check: `python tools/check_suite2p_gui.py OUTDIR/plane0/stat.npy` (checked with suite2p 0.14.2; pass `--data-bin` to test movie playback).
 
 </details>
@@ -274,7 +279,7 @@ neo2p is an independent C++ codebase; only functional detection and downstream e
 
 If you use neo2p in your research, please cite this repository (`CITATION.cff`):
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.3). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.4). https://github.com/rysk-t/neo2p (2026).
 
 We also recommend citing the methods used in your pipeline:
 

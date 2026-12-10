@@ -1530,6 +1530,8 @@ bool exportTiff(const Recording& rec, const Mosaic* mosaic, const ExportOptions&
     l.channels = asSlices ? N : P * N, l.slices = asSlices ? P : Z, l.frames = T;
     const PixelMin* pxMin = !mosaic && o.pixelMin ? o.pixelMin.get() : nullptr;  // F - Fmin: uint16
     l.signedValues = o.subtractOffset && !pxMin;
+    // Where the pages' 0 V is: the AD values as recorded at the AD zero; signed, F - Fmin and a Std at 0
+    l.adZero = l.signedValues || pxMin || o.projMode == 3 ? 0 : zero;
     const double sx = mosaic ? mosaic->stepX : r.cfg.step[1], sy = mosaic ? mosaic->stepY : r.cfg.step[2];
     squareSize(o.aspect, srcW, srcH, sx, sy, l.width, l.height, l.umPerPxX, l.umPerPxY);
     const bool resample = l.width != srcW || l.height != srcH;

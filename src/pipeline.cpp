@@ -112,6 +112,7 @@ json detectJson(const DetectOptions& d) {
     if (d.method == DetectMethod::NeoSoma) {
         result["detector"] = detectMethodName(d.method);
         result["soma_threshold"] = d.somaThreshold;
+        result["soma_dark_cores"] = d.somaDarkCores;
         result["soma_tau_bins"] = d.somaTauBins;
         result["soma_crop"] = false;
     }

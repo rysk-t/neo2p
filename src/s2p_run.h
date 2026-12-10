@@ -256,6 +256,10 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
             Progress* progress = nullptr, const RoiEditTestHooks* hooks = nullptr);
 // Junk ROIs `which` (indices into p.junk) put back at the end of the ROIs, every file written (both).
 bool restoreJunk(PlaneData& p, std::vector<int> which, std::string& err, const RoiEditTestHooks* hooks = nullptr);
+// The frames of a suite2p project's plane (suite2p_project.h; p read from it) for a ROI added: suite2p's registered
+// movie, data.bin in the plane folder (int16, Ly x Lx a frame), so the ROI's traces are of the frames suite2p's own
+// are. `plane` is the index addRoi is given. False: no data.bin there, or not of this plane's size.
+bool projectSource(const PlaneData& p, int plane, Source& src, std::string& err);
 // ROI i taken out of every file.
 bool removeRoi(PlaneData& p, int i, std::string& err);
 // These ROIs taken out (any, detected or added by hand), every file written once; the run's files kept in

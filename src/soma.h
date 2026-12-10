@@ -14,7 +14,8 @@ struct SomaEvidence {
     double radiusY = 0, radiusX = 0, decay = 0;
     std::vector<int> samples;
     // meanSeeds is nonzero only at anatomical local maxima; activitySeeds is a dense robust-Z map.
-    std::vector<float> meanImg, meanNoise, vcorr, pnr, activity, meanSeeds, activitySeeds;
+    // darkSeeds is prepared only when somaDarkCores is enabled, for the same diameter and polarity setting.
+    std::vector<float> meanImg, meanNoise, vcorr, pnr, activity, meanSeeds, activitySeeds, darkSeeds;
 };
 
 bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const DetectOptions& options,

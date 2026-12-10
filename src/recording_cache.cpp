@@ -35,6 +35,9 @@ std::string recordingStamp(const Recording& r) {
             s += fmt(";%s:%d", r.members()[i]->firstFile().parent_path().filename().u8string().c_str(), r.members()[i]->T);
     }
     if (r.valueShift) s += fmt(";values>>%d", r.valueShift);  // a DCIMG's halved values (2026-11-19): not what was made before
+    // An AD zero other than 8192 (another microscope's TIFF read as stored, 2026-12-10): its traces and images not the ones
+    // made with 8192 taken off before
+    if (r.cfg.adZero != 8192) s += fmt(";ad_zero=%g", r.cfg.adZero);
     return s;
 }
 

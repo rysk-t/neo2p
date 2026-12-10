@@ -33,6 +33,7 @@
 #include "linalg.h"
 #include "per_thread.h"
 #include "s2p_select.h"
+#include "suite2p_project.h"
 #include "text.h"
 
 namespace s2p {
@@ -258,6 +259,7 @@ static json detectJson(const DetectOptions& d) {
     if (d.method == neo2p::DetectMethod::NeoSoma) {
         result["detector"] = neo2p::detectMethodName(d.method);
         result["soma_threshold"] = d.somaThreshold;
+        result["soma_dark_cores"] = d.somaDarkCores;
         result["soma_tau_bins"] = d.somaTauBins;
         result["soma_crop"] = false;
     }
@@ -1116,6 +1118,7 @@ static bool saveIscellImpl(PlaneData& p, std::string& err, const SaveIscellTestH
     neo2p::core::vproc::ExportLock lock;
     if(!lock.acquire(p.dir/".roi-edit",err))return false;
     if (p.iscell.size() != p.stat.size() * 2) return err = "Invalid iscell shape: " + f.u8string(), false;
+    if (neo2p::suite2p::imported(p.ops) && !neo2p::suite2p::keepOriginals(p.dir, {"iscell.npy"}, err)) return false;
     neo2p::core::vproc::ExportFile tmp;
     if (!tmp.create(f, err)) return false;
     {
@@ -1346,7 +1349,9 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
     const std::vector<fs::path> mainFiles={L"F.npy",L"Fneu.npy",L"spks.npy",L"stat.npy",L"stat.json",L"ops.json",L"iscell.npy"};
     for(const auto& f:mainFiles)if(!tx.add(f,true,false,err))return false;
     if(!neo2p::checkRunFile(dir/"ops.npy",err)||!neo2p::checkRunFile(dir/"iscell_classifier.npy",err))return false;
-    const bool hasOps=neo2p::runPathExists(dir/"ops.npy");
+    // A suite2p project's plane (suite2p_project.h): its ops.npy is suite2p's and stays; its stat.npy keeps suite2p's entries.
+    const bool s2pProject=neo2p::suite2p::imported(p.ops);
+    const bool hasOps=!s2pProject&&neo2p::runPathExists(dir/"ops.npy");
     if(hasOps&&!tx.add("ops.npy",true,false,err))return false;
     if(!neo2p::runPathExists(dir/"iscell_classifier.npy")&&neo2p::runPathExists(dir/"iscell.npy")){
         if(!tx.add("iscell_classifier.npy",true,false,err)||!copyRoiFile(dir/"iscell.npy",stage/"iscell_classifier.npy",err))return false;
@@ -1361,6 +1366,7 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
             if(!tx.add("detected",true,true,err))return false;
         }
     }
+    bool junkByFile=false;
     if(changeJunk){
         if(!neo2p::checkRunTree(dir/"junk",err))return false;
         const bool hasJunk=neo2p::runPathExists(dir/"junk");
@@ -1369,6 +1375,7 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
             if(!tx.add("junk",!p.junk.stat.empty(),true,err))return false;
         }else{
             // Retain unrelated existing entries in a nonempty Junk folder.
+            junkByFile=true;
             std::error_code ec;fs::create_directory(tx.backup/"junk",ec);
             if(ec)return err="Cannot stage junk backup: "+roiEditError(ec),false;
             for(const auto* f:{L"F.npy",L"Fneu.npy",L"spks.npy",L"iscell.npy",L"stat.npy",L"stat.json",L"junk.json"})
@@ -1387,6 +1394,18 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
     ops["cells"] = 0;
     for (size_t i = 0; i + 1 < p.iscell.size(); i += 2)
         if (p.iscell[i] > 0.5) ops["cells"] = ops["cells"].get<int>() + 1;
+    if(s2pProject){
+        std::vector<std::string> planeFiles,junkFiles;
+        if(!neo2p::suite2p::stageEdit(dir,stage,p.stat,changeJunk?&p.junk.stat:nullptr,ops,planeFiles,junkFiles,err))return false;
+        for(const auto& f:planeFiles)if(!tx.add(fs::u8path(f),true,false,err))return false;
+        if(junkByFile)for(const auto& f:neo2p::suite2p::rowTables()){
+            const bool staged=std::find(junkFiles.begin(),junkFiles.end(),f)!=junkFiles.end();
+            if((staged||neo2p::runPathExists(dir/"junk"/fs::u8path(f)))&&!tx.add(fs::path("junk")/fs::u8path(f),staged,false,err))return false;
+        }
+        std::vector<std::string> originals={"F.npy","Fneu.npy","spks.npy","stat.npy","iscell.npy"};
+        originals.insert(originals.end(),planeFiles.begin(),planeFiles.end());
+        if(!neo2p::suite2p::keepOriginals(dir,originals,err))return false;
+    }
     std::ofstream out(stage/L"ops.json",std::ios::binary|std::ios::trunc);out<<ops.dump(1)<<"\n";out.close();
     if(!out)return err="Cannot stage ops.json",false;
     // Older results have no detection images from which to rebuild ops.npy.
@@ -1468,6 +1487,35 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
     candidate.iscell.push_back(1), candidate.iscell.push_back(std::numeric_limits<double>::quiet_NaN());
     if(!saveRoiEdit(candidate,false,false,err,hooks))return false;
     p=std::move(candidate);return true;
+}
+
+bool projectSource(const PlaneData& p, int plane, Source& src, std::string& err) {
+    src = {};
+    if (!neo2p::suite2p::imported(p.ops) || plane < 0 || p.W <= 0 || p.H <= 0 || p.T <= 0) return err = "Not a suite2p project's plane", false;
+    const fs::path bin = neo2p::ioPath(p.dir / L"data.bin", 48);
+    std::error_code ec;
+    const auto size = fs::file_size(bin, ec);
+    if (ec) return err = "No data.bin (suite2p's registered movie) in " + p.dir.u8string() + ": ROIs cannot be added", false;
+    const size_t px = size_t(p.W) * p.H;
+    if (size != uintmax_t(px) * uintmax_t(p.T) * 2)
+        return err = "data.bin is not " + std::to_string(p.T) + " frames of " + std::to_string(p.W) + " x " + std::to_string(p.H) + ": " + bin.u8string(), false;
+    src.W = p.W, src.H = p.H, src.T = p.T, src.fs = p.fs, src.fsFrom = "suite2p";
+    src.planes.resize(size_t(plane) + 1);
+    for (size_t k = 0; k < src.planes.size(); ++k) src.planes[k].name = "plane" + std::to_string(k);
+    const int T = p.T;
+    src.frame = [bin, px, T, plane](int t, const std::vector<int>& which, const std::vector<float*>& out) {
+        if (t < 0 || t >= T || which.size() != out.size()) return false;
+        std::vector<int16_t> raw(px);
+        for (size_t i = 0; i < which.size(); ++i) {
+            if (which[i] != plane) return false;
+            std::ifstream f(bin, std::ios::binary);
+            f.seekg(std::streamoff(t) * std::streamoff(px) * 2);
+            if (!f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(px) * 2)) return false;
+            for (size_t j = 0; j < px; ++j) out[i][j] = float(raw[j]);
+        }
+        return true;
+    };
+    return true;
 }
 
 double cellDiameterUm(const PlaneData& p, double ux, double uy, int& cells) {
@@ -2163,8 +2211,10 @@ bool redeconvolve(PlaneData& p, double tau, std::string& err, const RoiEditTestH
         RoiEditTransaction tx(dir);
         if(!tx.start(err)||!tx.add("spks.npy",true,false,err)||!tx.add("ops.json",true,false,err))return false;
         if(!neo2p::checkRunFile(dir/"ops.npy",err))return false;
-        const bool hasOps=neo2p::runPathExists(dir/"ops.npy");
+        const bool s2pProject=neo2p::suite2p::imported(p.ops);  // (its ops.npy is suite2p's and stays; its spks.npy kept once)
+        const bool hasOps=!s2pProject&&neo2p::runPathExists(dir/"ops.npy");
         if(hasOps&&!tx.add("ops.npy",true,false,err))return false;
+        if(s2pProject&&!neo2p::suite2p::keepOriginals(dir,{"spks.npy"},err))return false;
         ExtractOptions eo = extractFrom(p.ops.value("extract", json::object()));
         eo.tau = tau;
         const int n = int(p.stat.size());

@@ -37,6 +37,11 @@ std::string description(const PlainTiffWriter::Layout& l) {
         std::snprintf(b, sizeof(b), "spacing=%.6g\n", l.sliceUm);
         d += b;
     }
+    if (l.adZero >= 0) {  // read back by neo2p (a TIFF without session.json is otherwise taken as 0 V at 0)
+        char b[48];
+        std::snprintf(b, sizeof(b), "ad_zero=%.6g\n", l.adZero);
+        d += b;
+    }
     d += "loop=false\n";
     d.resize(kDescriptionBytes, '\0');
     return d;

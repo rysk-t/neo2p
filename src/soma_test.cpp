@@ -230,6 +230,205 @@ void anisotropicRings() {
     std::puts("  PASS  adjacent anisotropic rings");
 }
 
+void quietDarkCore() {
+    constexpr int H = 80, W = 96, N = 32, cy = 22, cx = 26;
+    std::vector<float> bins(size_t(N) * H * W);
+    std::mt19937 gen(12);
+    int area = 0;
+    for (int t = 0; t < N; ++t)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const double dy = (y - cy) / 5., dx = (x - cx) / 8.;
+                const bool core = dy * dy + dx * dx <= 1;
+                if (!t && core) ++area;
+                const bool band = std::abs(y - 56) <= 3;
+                const float value = 110.f + 0.3f * y + 0.5f * x + 2.f * normal(gen) - (core || band ? 32.f : 0.f);
+                bins[(size_t(t) * H + y) * W + x] = y >= 15 && y < 26 && x >= 60 && x < 74 ? nan : value;
+            }
+    auto o = options();
+    o.diameter[0] = 10, o.diameter[1] = 16;
+    DetectOutput original, out;
+    std::string err;
+    if (!detectSoma(bins, N, H, W, 0, 0, H, W, o, original, err)) throw std::runtime_error(err);
+    require(!near(original, cy, cx), "Quiet dark core absent with the default polarity");
+    constexpr int rowOffset = 2, colOffset = 4;
+    o.somaDarkCores = true;
+    SomaEvidence evidence;
+    if (!makeSomaEvidence(bins, N, H, W, o, evidence, err)) throw std::runtime_error(err);
+    const auto detectInArea = [&] {
+        return detectSomaFromEvidence(bins, evidence, rowOffset, colOffset, H + rowOffset, W + colOffset, o, out, err);
+    };
+    if (!detectInArea()) throw std::runtime_error(err);
+    const auto* cell = near(out, cy + rowOffset, cx + colOffset);
+    require(cell && out.stat.size() == original.stat.size() + 1, "Add one quiet dark core despite an extended band and missing data");
+    int intersection = 0;
+    for (size_t i = 0; i < cell->xpix.size(); ++i) {
+        const double dy = (cell->ypix[i] - rowOffset - cy) / 5., dx = (cell->xpix[i] - colOffset - cx) / 8.;
+        intersection += dy * dy + dx * dx <= 1;
+    }
+    require(intersection >= 0.8 * (area + cell->npix - intersection), "Recover the elliptical dark core contour");
+    auto allowed = std::make_shared<std::vector<uint8_t>>(H * W, 0);
+    o.area = allowed;
+    for (int y = cy - 2; y <= cy + 2; ++y)
+        for (int x = cx - 2; x <= cx + 2; ++x) (*allowed)[y * W + x] = 1;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(out.stat.size() == 1 && near(out, cy + rowOffset, cx + colOffset),
+            "A dark core can be seeded inside a defined area on a cropped movie");
+    for (auto& pixel : *allowed) pixel = !pixel;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(!near(out, cy + rowOffset, cx + colOffset), "Exclude dark cores centered outside the defined area");
+    allowed->pop_back();
+    require(!detectInArea() && err.find("mask") != std::string::npos, "Reject a mismatched detection area");
+    // The seed is inside the polygon, but the fitted mask recenters one pixel outside it.
+    o.area.reset();
+    for (auto* map : {&evidence.meanSeeds, &evidence.activitySeeds, &evidence.darkSeeds})
+        std::fill(map->begin(), map->end(), 0.f);
+    constexpr int seedX = cx + 1;
+    evidence.darkSeeds[cy * W + seedX] = 10;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(out.stat.size() == 1 && out.stat[0].med[1] == cx + colOffset, "The dark mask recenters away from the seed");
+    allowed->assign(H * W, 0);
+    (*allowed)[cy * W + seedX] = 1;
+    o.area = allowed;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(out.stat.empty(), "The final ROI center must also lie inside the detection area");
+    std::puts("  PASS  quiet dark soma, extended dark band and missing patch");
+}
+
+void darkSeedScale() {
+    constexpr int side = 48, center = side / 2;
+    auto o = options();
+    o.somaDarkCores = true;
+    o.diameter[0] = o.diameter[1] = 10;
+    const auto score = [&](int frames) {
+        std::vector<float> bins(size_t(frames) * side * side);
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {
+                const int dy = y - center, dx = x - center;
+                const double texture = 3 * std::sin(0.37 * x) + 4 * std::cos(0.27 * y) + 2 * std::cos(0.35 * (x + y));
+                const float mean = 100.f + std::round(float(texture)) - (dy * dy + dx * dx <= 16 ? 24.f : 0.f);
+                const bool missing = dx >= 5 && dx <= 10 && std::abs(dy) <= 5;
+                for (int t = 0; t < frames; ++t)
+                    bins[(size_t(t) * side + y) * side + x] = missing ? nan : mean + (t % 2 ? 1.f : -1.f);
+            }
+        SomaEvidence e;
+        std::string err;
+        if (!makeSomaEvidence(bins, frames, side, side, o, e, err)) throw std::runtime_error(err);
+        float peak = 0;
+        for (int y = center - 2; y <= center + 2; ++y)
+            for (int x = center - 2; x <= center + 2; ++x) peak = std::max(peak, e.darkSeeds[y * side + x]);
+        return peak;
+    };
+    const float shortScore = score(16), longScore = score(64);
+    std::printf("  repeated dark core: spatial Z %.2f and %.2f\n", shortScore, longScore);
+    require(shortScore > o.somaThreshold && std::abs(shortScore - longScore) < 0.01f * shortScore,
+            "Dark seed spatial Z stays on the same scale when identical observations are repeated");
+}
+
+void darkBackgroundExclusion() {
+    constexpr int side = 64, center = side / 2, frames = 16;
+    constexpr int offsets[][2] = {{0, 14}, {12, 7}, {12, -7}, {0, -14}, {-12, -7}, {-12, 7}};
+    auto o = options();
+    o.somaDarkCores = true;
+    o.diameter[0] = o.diameter[1] = 16;
+    std::vector<float> bins(size_t(frames) * side * side);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            bool bright = false;
+            for (const auto& offset : offsets) {
+                const int dy = y - center - offset[0], dx = x - center - offset[1];
+                if (dy * dy + dx * dx <= 64) bright = true;
+            }
+            for (int t = 0; t < frames; ++t)
+                bins[(size_t(t) * side + y) * side + x] = (bright ? 140.f : 100.f) + (t % 2 ? 1.f : -1.f);
+        }
+    SomaEvidence e;
+    DetectOutput out;
+    std::string err;
+    if (!makeSomaEvidence(bins, frames, side, side, o, e, err)) throw std::runtime_error(err);
+    for (auto* map : {&e.meanSeeds, &e.activitySeeds, &e.darkSeeds}) std::fill(map->begin(), map->end(), 0.f);
+    e.darkSeeds[center * side + center] = 10;
+    const auto detect = [&] {
+        if (!detectSomaFromEvidence(bins, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+    };
+    detect();
+    require(near(out, center, center), "Bright neighbors alone provide an apparent dark enclosure");
+    for (const auto& offset : offsets) e.meanSeeds[(center + offset[0]) * side + center + offset[1]] = 10;
+    detect();
+    for (const auto& offset : offsets)
+        require(near(out, center + offset[0], center + offset[1]), "Recover each bright cell surrounding the gap");
+    require(!near(out, center, center), "Accepted bright neighbors cannot supply the dark candidate's background");
+}
+
+void slopingBackground() {
+    constexpr int H = 80, W = 96, N = 48;
+    constexpr int cells[][2] = {{20, 22}, {23, 67}, {52, 30}, {57, 69}};
+    auto o = options();
+    std::mt19937 gen(1502);
+    std::vector<float> bins(size_t(N) * H * W);
+    for (int t = 0; t < N; ++t)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                float value = 100 + 1.7f * x + 0.8f * y + 3 * normal(gen);
+                for (const auto& c : cells) {
+                    const int dy = y - c[0], dx = x - c[1], d2 = dy * dy + dx * dx;
+                    if (d2 <= 49 && d2 >= 9) value += 9;
+                }
+                bins[(size_t(t) * H + y) * W + x] = value;
+            }
+    DetectOutput out;
+    std::string err;
+    if (!detectSoma(bins, N, H, W, 0, 0, H, W, o, out, err)) throw std::runtime_error(err);
+    int recovered = 0;
+    for (const auto& c : cells) {
+        const auto* r = near(out, c[0], c[1]);
+        if (!r) continue;
+        int hit = 0;
+        for (size_t i = 0; i < r->ypix.size(); ++i) {
+            const int dy = r->ypix[i] - c[0], dx = r->xpix[i] - c[1], d2 = dy * dy + dx * dx;
+            hit += d2 >= 9 && d2 <= 49;
+        }
+        // A radius-7 disc has 149 pixels, including 25 nuclear pixels.
+        recovered += double(hit) / (124 + r->ypix.size() - hit) >= 0.75;
+    }
+    std::printf("  sloping background: %d/4 rings with IoU >= 0.75, %zu masks\n", recovered, out.stat.size());
+    require(recovered == 4, "Retain both flanks of a dim ring on sloping neuropil");
+}
+
+void slopingBackgroundOffset() {
+    constexpr int side = 43, center = side / 2, frames = 128;
+    constexpr float dc = 1 << 26;
+    auto o = options();
+    std::vector<float> movie(frames * side * side);
+    for (bool keepOffset : {false, true}) {
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {
+                const int dy = y - center, dx = x - center, r2 = dy * dy + dx * dx;
+                // Quantize once at the high DC level so both inputs have identical spatial contrasts.
+                const float observed = float(double(dc) + (7.0 / 16) * (dy + dx) + (r2 >= 9 && r2 <= 49 ? 12 : 0));
+                movie[y * side + x] = keepOffset ? observed : observed - dc;
+            }
+        for (int t = 1; t < frames; ++t)
+            std::copy_n(movie.begin(), side * side, movie.begin() + t * side * side);
+        SomaEvidence e;
+        DetectOutput out;
+        std::string err;
+        if (!makeSomaEvidence(movie, frames, side, side, o, e, err)) throw std::runtime_error(err);
+        // Hold the seed fixed to exercise just the contour's guarded slope fit.
+        std::fill(e.meanSeeds.begin(), e.meanSeeds.end(), 0.f);
+        e.meanSeeds[center * side + center] = float(o.somaThreshold + 1);
+        if (!detectSomaFromEvidence(movie, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+        require(out.stat.size() == 1, "Recover the fixed ring on both DC backgrounds");
+        const auto& roi = out.stat.front();
+        require(roi.xpix.size() == 124, "A DC offset must preserve the fitted ring area");
+        for (size_t i = 0; i < roi.xpix.size(); ++i) {
+            const int dy = roi.ypix[i] - center, dx = roi.xpix[i] - center, r2 = dy * dy + dx * dx;
+            require(r2 >= 9 && r2 <= 49, "A DC offset must preserve the fitted ring pixels");
+        }
+    }
+    std::puts("  PASS  planar background fit with a large DC offset");
+}
+
 void singleBurst() {
     constexpr int H = 64, W = 64, N = 200;
     constexpr int cy = 31, cx = 33, onset = 78;
@@ -253,7 +452,96 @@ void singleBurst() {
     std::fill(e.meanSeeds.begin(), e.meanSeeds.end(), 0);
     if (!detectSomaFromEvidence(bins, e, 0, 0, H, W, o, out, err)) throw std::runtime_error(err);
     require(out.stat.size() == 1 && near(out, cy, cx), "A single coherent calcium transient is sufficient");
+    // Neither weak proposal can pass the configured threshold on its own.
+    // Together they nominate the centre, where the original bins still have
+    // to support an activity mask and a coherent transient.
+    std::fill(e.activitySeeds.begin(), e.activitySeeds.end(), 0.f);
+    const size_t p = size_t(cy) * W + cx;
+    e.activitySeeds[p] = 2;
+    if (!detectSomaFromEvidence(bins, e, 0, 0, H, W, o, out, err)) throw std::runtime_error(err);
+    require(out.stat.empty(), "An isolated sub-threshold activity peak is insufficient");
+    e.meanSeeds[p] = 2;
+    if (!detectSomaFromEvidence(bins, e, 0, 0, H, W, o, out, err)) throw std::runtime_error(err);
+    require(out.stat.size() == 1 && near(out, cy, cx), "Two weak, co-located proposals recover the active soma");
     std::puts("  PASS  single-burst activity without anatomy");
+}
+
+void changingPixelCoverage() {
+    constexpr int side = 48, center = 24, bins = 150;
+    auto o = options();
+    for (bool active : {false, true}) {
+        std::mt19937 gen(1000);
+        std::vector<float> movie(size_t(bins) * side * side);
+        for (int t = 0; t < bins; ++t)
+            for (int y = 0; y < side; ++y)
+                for (int x = 0; x < side; ++x) {
+                    const int dy = y - center, dx = x - center;
+                    const bool inCell = dx * dx + dy * dy <= 49;
+                    float v = 150 + 3 * dx + 2 * normal(gen);
+                    if (active && inCell && t >= 30) v += float(2.0 * std::exp(-((t - 30) % 49) / 3.0));
+                    if (inCell && t >= 60 && t < 66 && (active ? dx > 0 : dx < 0)) v = nan;
+                    movie[(size_t(t) * side + y) * side + x] = v;
+                }
+        SomaEvidence e;
+        DetectOutput out;
+        std::string err;
+        if (!makeSomaEvidence(movie, bins, side, side, o, e, err)) throw std::runtime_error(err);
+        if (active) {
+            if (!detectSomaFromEvidence(movie, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+            require(near(out, center, center), "Recover activity when brighter pixels disappear");
+            continue;
+        }
+        // Force the quiet candidate through to the split-trace check, even if
+        // seeding already rejects it.
+        std::fill(e.meanSeeds.begin(), e.meanSeeds.end(), 0.f);
+        std::fill(e.activitySeeds.begin(), e.activitySeeds.end(), 0.f);
+        e.activitySeeds[size_t(center) * side + center] = 10;
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {
+                const int dy = y - center, dx = x - center;
+                e.activity[size_t(y) * side + x] = dx * dx + dy * dy <= 49 ? 1.f : 0.f;
+            }
+        if (!detectSomaFromEvidence(movie, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+        require(out.stat.empty(), "A change in the sampled pixels' brightness must not validate a quiet activity candidate");
+    }
+    std::puts("  PASS  split-trace validation with changing pixel coverage");
+}
+
+void localizeTransient() {
+    constexpr int side = 40, center = 20, bins = 160;
+    std::mt19937 gen(351);
+    std::vector<float> movie(size_t(bins) * side * side);
+    for (int t = 0; t < bins; ++t)
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {
+                const int dy = y - center, dx = x - center;
+                const double signal = dy * dy + dx * dx <= 16 ? 12 * std::exp(-(t % 23) / 3.0) : 0;
+                movie[(size_t(t) * side + y) * side + x] = float(100 + 2 * normal(gen) + signal);
+            }
+    auto o = options();
+    SomaEvidence e;
+    DetectOutput out;
+    std::string err;
+    if (!makeSomaEvidence(movie, bins, side, side, o, e, err)) throw std::runtime_error(err);
+    // A deliberately broad spatial proposal includes an inactive margin.
+    std::fill(e.meanSeeds.begin(), e.meanSeeds.end(), 0.f);
+    std::fill(e.activitySeeds.begin(), e.activitySeeds.end(), 0.f);
+    e.activitySeeds[size_t(center) * side + center] = 10;
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const int dy = y - center, dx = x - center;
+            e.activity[size_t(y) * side + x] = dy * dy + dx * dx <= 49 ? 1.f : 0.f;
+        }
+    if (!detectSomaFromEvidence(movie, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+    require(out.stat.size() == 1, "Recover the coherent core of the activity proposal");
+    const auto& roi = out.stat.front();
+    int hit = 0;
+    for (size_t i = 0; i < roi.ypix.size(); ++i) {
+        const int dy = roi.ypix[i] - center, dx = roi.xpix[i] - center;
+        hit += dy * dy + dx * dx <= 16;
+    }
+    require(double(hit) / (49 + roi.xpix.size() - hit) >= 0.65, "Localize the transient within the broad proposal");
+    std::puts("  PASS  transient localization within a broad activity proposal");
 }
 
 void optimization(const std::vector<float>& bins, const SomaEvidence& evidence) {
@@ -406,7 +694,14 @@ int main() {
         detection(bins, evidence);
         noCells();
         anisotropicRings();
+        quietDarkCore();
+        darkSeedScale();
+        darkBackgroundExclusion();
+        slopingBackground();
+        slopingBackgroundOffset();
         singleBurst();
+        changingPixelCoverage();
+        localizeTransient();
         optimization(bins, evidence);
         extraction(bins);
         largeTile();

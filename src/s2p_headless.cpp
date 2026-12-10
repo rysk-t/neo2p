@@ -23,6 +23,7 @@
 #include "s2p_select.h"
 #include "s2p_view.h"
 #include "run_path.h"
+#include "suite2p_project.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -37,8 +38,17 @@ static bool hasPlanes(const fs::path& dir) {
     return false;
 }
 
-bool resolveResults(const fs::path& path, fs::path& results, fs::path& folder, std::string& name, std::string& err) {
+bool resolveResults(const fs::path& given, fs::path& results, fs::path& folder, std::string& name, std::string& err) {
     std::error_code ec;
+    fs::path path = given;
+    // A suite2p project (suite2p_project.h): its folder, a plane folder of it or a file of one. neo2p's
+    // files are put beside suite2p's (made again where suite2p changed its own since), then it is a results folder.
+    const auto suite2pProject = [&](const fs::path& p, fs::path& root) {
+        std::string report;
+        return neo2p::suite2p::findProject(p, root) && neo2p::suite2p::refresh(root, report, err);
+    };
+    if (fs::path root; suite2pProject(given, root)) path = root;
+    else if (!err.empty()) return false;
     if (hasPlanes(path)) {  // the results folder itself
         results = neo2p::ioPath(path,48), folder = path.parent_path(), name = folder.filename().u8string();
         // the recording's name beside it (its <name>_frames.csv), for the events
@@ -58,6 +68,10 @@ bool resolveResults(const fs::path& path, fs::path& results, fs::path& folder, s
     // Results made before 2026-11-30, in suite2pf... (the same name after it); suite2p's own beside a recording
     if (!hasPlanes(results) && info.outName.rfind("neo2p", 0) == 0 && hasPlanes(folder / fs::u8path("suite2pf" + info.outName.substr(5))))
         results = folder / fs::u8path("suite2pf" + info.outName.substr(5));
+    if (!hasPlanes(results) && info.outName == "neo2p") {  // (suite2p's own there: read first)
+        fs::path root;
+        if (!suite2pProject(folder / "suite2p", root) && !err.empty()) return false;
+    }
     if (!hasPlanes(results) && info.outName == "neo2p" && hasPlanes(folder / "suite2p")) results = folder / "suite2p";
     if (hasPlanes(results)){results=neo2p::ioPath(results,48);return true;}
     // Else the newest session it was joined into, in the folder a session's result goes to (its container)

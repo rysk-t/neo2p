@@ -142,6 +142,7 @@ public:
     bool lanesAsPlanes = false;
     // TIFF: the pages by (t, z, signal channel), [(t * Z + z) * C + c], null where missing.
     bool tiff = false;
+    bool assumeRig = false;  // set before openTiff: the acquisition software's though no session.json given (tiffOwner)
     bool scaleKnown = true;  // false: a TIFF / ND2 without its pixel size (cfg.step 1 x 1 stands in, or y taken as x)
     // The pixel size as the file gives it (fileStep 0: not given), kept when one is given by hand (scaleGiven:
     // <name>_pixel_size.json in cacheBase, openEntry)
@@ -581,6 +582,16 @@ struct Entry {
 // (all of them from 0, the same shape) are the parts of one.
 std::vector<Entry> recordingsIn(const std::filesystem::path& dir, const std::string& prefix);
 std::filesystem::path sessionFileOf(const Entry& e);
+// TIFFs opened by themselves (a command's, not through openEntry; 2026-12-10): the recording they belong to in their
+// folder (recordingsIn): a Snap's roles; its session.json only when they are all of its files (its sidecars describe
+// them all); `rig`: the acquisition software's (its session.json there), to be set as Recording::assumeRig.
+struct TiffOwner {
+    std::vector<std::array<int, 2>> roles;
+    std::filesystem::path session;
+    bool rig = false;
+    std::string mixed;  // not empty: files of recordings with and without session.json (not to be read as one)
+};
+TiffOwner tiffOwner(const std::vector<std::filesystem::path>& files);
 bool isNd2(const std::filesystem::path& p);
 bool isDcimg(const std::filesystem::path& p);
 // A recording of one file by itself (ND2, DCIMG): listed each by itself, its file in Entry::tiffs.

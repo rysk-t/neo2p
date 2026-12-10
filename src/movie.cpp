@@ -106,6 +106,7 @@ bool writeMovie(const Recording& r, bool alongT, int fixed, const MovieOptions& 
     } else {
         PlainTiffWriter::Layout l;
         l.width = W, l.height = H, l.channels = raw ? NL : 1, l.frames = N, l.rgb = !raw;
+        if (raw) l.adZero = r.cfg.adZero;  // the AD values as recorded
         l.umPerPxX = byFrame ? ux : (r.cfg.step[1] > 0 ? r.cfg.step[1] : 1);
         l.umPerPxY = raw ? uy : l.umPerPxX;  // the rendered ones square
         if (!tif.open(output.path, l, err)) return false;

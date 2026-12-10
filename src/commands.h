@@ -113,7 +113,7 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 //     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
 //     [--data-bin] [--rois FILE] [--threads N] [--no-cells] [--denoise|--no-denoise] [--high-pass N] [--diameter D] [--spatial-scale N] [--optimize]
 //     [--threshold S] [--connected] [--classifier FILE] [--preset rcamp3|jgcamp7f] [--min-size UM] [--auto] [--planes-by-frame N]
-//     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z]
+//     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z] [--soma-dark-cores]
 // Suite2p is the default. LCCD finds active somas in time blocks, and Hybrid adds distinct LCCD masks to the Suite2p results.
 // NeoSoma prioritizes mean-image cell bodies (including rings) and adds noise-normalized, temporally coherent activity.
 // Both Z thresholds default to 3.5 and must be finite and positive. NeoSoma uses diameter (outer size) and tau/bin duration,
@@ -149,7 +149,7 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 int runCheck(const std::filesystem::path& path, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
 // --detect BINNED.npy OUTDIR [--image Ly,Lx] [--crop y0,x0] [--diameter D] [--spatial-scale N] [--threshold S]
-//     [--detector suite2p|neosoma] [--soma-threshold Z] [--soma-tau-bins B (default 1)]
+//     [--detector suite2p|neosoma] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-dark-cores]
 // [--noise-reference RAW_BINNED.npy [--noise-floor R | --noise-floor-quantile Q]] [--noise-diagnostics 1]
 // [--threads N]: suite2p's detection alone on a binned movie (nb x Lyc x Lxc float32, cropped at y0, x0 of an Ly x Lx
 // image): OUTDIR/stat.json, stat.npy, detect.json (sparsery's Vmax, ihop, Vsplit, the scale and its vote), run.txt.
