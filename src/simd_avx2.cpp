@@ -3,7 +3,9 @@
 
 #ifdef NEO2P_X86_64_SIMD
 #include <immintrin.h>
+#include <limits>
 #include <type_traits>
+#include <utility>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define AVX2 __attribute__((target("avx2,fma")))
@@ -276,6 +278,48 @@ AVX2 unsigned map8(const float* sx, const float* sy, int w, int h, const int16_t
 AVX2 unsigned map8(const float* sx, const float* sy, int w, int h, const float* src, const float* fill, float* dst, const uint64_t* bits,
                    uint64_t* mask, int offset) {
     return sample8(sx, sy, w, h, src, fill, dst, bits, mask, offset);
+}
+
+// Sort eight columns independently. The bitonic network compares rows, so
+// every compare/exchange works on eight different pixels at once.
+static AVX2 __m256 median8(__m256* rows, int n, int size, bool mergeOnly) {
+    for (int span = mergeOnly ? size : 2; span <= size; span *= 2)
+        for (int step = span / 2; step; step /= 2)
+            for (int base = 0; base < size; base += 2 * step) {
+                auto *lo = rows + base, *hi = lo + step;
+                if (base & span) std::swap(lo, hi);
+                for (int i = 0; i < step; ++i) {
+                    const auto a = lo[i], b = hi[i];
+                    lo[i] = _mm256_min_ps(a, b);
+                    hi[i] = _mm256_max_ps(a, b);
+                }
+            }
+    if (n % 2) return rows[n / 2];
+    // Match the scalar quantile's interpolation in double.
+    float a[8], b[8];
+    _mm256_storeu_ps(a, rows[n / 2 - 1]);
+    _mm256_storeu_ps(b, rows[n / 2]);
+    for (int j = 0; j < 8; ++j) a[j] = float(a[j] + .5 * (double(b[j]) - a[j]));
+    return _mm256_loadu_ps(a);
+}
+
+AVX2 void mad8(const float* diffs, std::size_t stride, int n, float* out) {
+    constexpr int capacity = 256;
+    if (n < 2 || n > capacity || stride < 8) return;
+    __m256 rows[capacity];
+    for (int i = 0; i < n; ++i) {
+        rows[i] = _mm256_loadu_ps(diffs + i * stride);
+        if (_mm256_movemask_ps(finite(rows[i])) != 0xff) return;
+    }
+    int size = 1;
+    while (size < n) size *= 2;
+    const auto infinity = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+    for (int i = n; i < size; ++i) rows[i] = infinity;
+    const auto center = median8(rows, n, size, false);
+    const auto sign = _mm256_castsi256_ps(_mm256_set1_epi32(INT32_MIN));
+    for (int i = 0; i < n; ++i) rows[i] = _mm256_andnot_ps(sign, _mm256_sub_ps(rows[i], center));
+    // Deviations in sorted order decrease then increase. Only the final bitonic merge is needed.
+    _mm256_storeu_ps(out, median8(rows, n, size, true));
 }
 } // namespace neo2p::core
 #endif

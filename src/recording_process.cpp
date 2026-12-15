@@ -305,7 +305,8 @@ bool ViewScan::projectionFrame(const Recording& r,int s,const std::vector<float>
 }
 
 bool ViewScan::measure(const Recording& r,int s,const MotionOptions& o,const std::vector<std::vector<int>>& lanes,
-                       motion::ThreadPool& pool,std::vector<PlaneMotion>& out,const std::atomic<bool>& cancel,std::string& err) const {
+                       motion::ThreadPool& pool,std::vector<PlaneMotion>& out,const std::atomic<bool>& cancel,std::string& err,
+                       std::atomic<int>* done) const {
     try {
         const auto members=scanMember(r);
         neo2p::preprocess::Chain chain(members,1);
@@ -313,7 +314,7 @@ bool ViewScan::measure(const Recording& r,int s,const MotionOptions& o,const std
         opt.scanKernel=kernel_;
         opt.manualScan=manual_; opt.firstOrdinal=scanOrdinal(manifest_.at("members").at(0).at("metadata"));
         std::string report;
-        return chain.calibrate(opt,{},report,err,cancel,0,{},&manifest_) && chain.measure(s,o,lanes,pool,out,cancel,err);
+        return chain.calibrate(opt,{},report,err,cancel,0,{},&manifest_) && chain.measure(s,o,lanes,pool,out,cancel,err,done);
     } catch (const std::exception& e) { err=e.what(); return false; }
 }
 

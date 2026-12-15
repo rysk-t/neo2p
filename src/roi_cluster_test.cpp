@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "roi_cluster.h"
+#include "s2p_post.h"
 
 namespace {
 void require(bool ok, const char* what) {
@@ -69,6 +70,37 @@ int main() {
         for (int g = 0; g < C; ++g) forward &= at[size_t(g)] == g, backward &= at[size_t(g)] == C - 1 - g;
         require(forward || backward, "Rastermap-style: the chain's groups in order along the line");
         std::puts("  PASS  cluster map: k-means and Rastermap-style order");
+
+        // More ROIs than bins: eigenvectors of X^T X, then X V. Cover both
+        // a short basis and the 32-component cap, with an entirely missing row.
+        for (int bins : {13, 41}) {
+            constexpr int rows = 79;
+            std::vector<float> traces(size_t(rows) * bins, NAN);
+            for (int r = 0; r < rows - 1; ++r)
+                for (int t = 0; t < bins; ++t)
+                    traces[size_t(r) * bins + t] = float((r < 41 ? 1 : -1) * (t % 7 - 3)) + noise(rng);
+            Result tall;
+            require(kmeans(traces, rows, bins, 2, tall, err), "Cluster map: tall input failed");
+            require(tall.dims == (bins == 13 ? 12 : 32), "Cluster map: wrong component count");
+            require(tall.label.back() == -1 && std::isnan(tall.position.back()), "Cluster map: missing row was clustered");
+            for (int r = 0; r < rows - 1; ++r)
+                require(tall.label[size_t(r)] == (r < 41 ? 0 : 1), "Cluster map: tall input mixed opposite traces");
+        }
+        std::puts("  PASS  cluster map: more ROIs than time bins");
+
+        // The post-process window has its own randomized PCA. Exercise both
+        // the short and the full 32-component products on rectangular input.
+        for (int rows : {12, 48}) {
+            constexpr int bins = 53;
+            std::vector<float> traces(size_t(rows) * bins);
+            for (int i = 0; i < rows; ++i)
+                for (int t = 0; t < bins; ++t) traces[size_t(i) * bins + t] = float((i % 2 ? 1 : -1) * (t % 7 - 3));
+            std::vector<int> labels;
+            ::s2p::post::kmeansOrder(traces.data(), rows, bins, 2, 1, &labels);
+            require(labels.size() == size_t(rows) && labels[0] != labels[1], "Post-process PCA separates opposite traces");
+            for (int i = 0; i < rows; ++i) require(labels[i] == labels[i % 2], "Identical traces stay together");
+        }
+        std::puts("  PASS  post-process PCA with short and full component rows");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());

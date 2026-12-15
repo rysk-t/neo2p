@@ -6,9 +6,13 @@
 #include "finite_bits.h"
 #include "local_cache.h"  // localcache::tempDir: the run's temporary files
 #include "s2p_run.h"
+#include "soma_features.h"
+#include "soma_model.h"
 #include "signal_settings.h"
+#include "stat_io.h"
 #include "detection_history.h"
 #include "run_artifacts.h"
+#include "run_folders.h"
 #include "run_path.h"
 #include "s2p_opt.h"
 
@@ -114,124 +118,7 @@ private:
     std::mutex mu_;
 };
 
-// The plane folders of a run, put back as they were when it does not finish (stopped, canceled, failed; Windows check
-// 2026-11-28: closing the window during a run left plane0 new and the other planes an earlier run's, with nothing said;
-// the partial results go). Each plane folder with something in it is set aside as plane<k>.before-run and the run
-// writes into a new, empty one. keep(), the run done: what the earlier folder had that this run did not write goes
-// back into the new one (the curation's junk, other programs' files), except data.bin (a run without writeBin takes an
-// earlier one away: it would not be these frames) and binned.npy (an earlier run's is not left beside new results),
-// and the earlier folder goes. On failure the new folder is removed, the earlier one put back, a folder
-// this run made removed (and the output folder, when this run made it and it is left empty). A folder that cannot be
-// set aside (a file in it open in another program, on Windows; a plane<k>.before-run there already, left by a run
-// that did not finish, never touched) is written in place, as before: the report says so. Made before the run's
-// writers (BinFile, NpyWriter) so that they have closed their files when this goes. Nothing thrown.
-class RunFolders {
-public:
-    RunFolders(std::string& report, std::string& err, bool requireSafeOutput)
-        : report_(report), err_(err), requireSafeOutput_(requireSafeOutput) {}
-    ~RunFolders() {
-        if (kept_) return;
-        try {
-            for (auto it = planes_.rbegin(); it != planes_.rend(); ++it) {
-                std::error_code e;
-                if (it->how == Made) neo2p::removeRunTree(it->dir,e);
-                else if (it->how == Empty) neo2p::removeRunTree(it->dir,e), fs::create_directory(it->dir, e);
-                else if (it->how == Aside) {
-                    neo2p::removeRunTree(it->dir,e);
-                    std::error_code r;
-                    neo2p::renameRunEntry(it->aside, it->dir, r);
-                    if (e || r)
-                        err_ += fmt(" (the folder before this run could not be put back: it is %s)", it->aside.u8string().c_str());
-                }
-            }
-            std::error_code e;
-            if (outMade_) neo2p::removeRunEntry(out_, e);  // (only when empty)
-        } catch (...) {
-        }
-    }
-    // The output folder made if it is not there.
-    bool output(const fs::path& outDir) {
-        std::error_code ec;
-        out_ = outDir;
-        outMade_ = !neo2p::runPathExists(outDir, ec) && !ec;
-        if(ec)return err_="Cannot inspect output directory: "+outDir.u8string()+": "+ec.message(),false;
-        fs::create_directories(outDir, ec);
-        if(ec)return err_="Cannot create output directory: "+outDir.u8string()+": "+ec.message(),false;
-        return true;
-    }
-    // Plane k's folder, new and empty (or the earlier one, written in place).
-    bool plane(int k, fs::path& dir) {
-        Plane p;
-        p.dir = out_ / fs::u8path(fmt("plane%d", k));
-        p.aside = out_ / fs::u8path(fmt("plane%d.before-run", k));
-        std::error_code e;
-        if(!neo2p::checkRunTree(p.dir,err_)||!neo2p::checkRunTree(p.aside,err_))return false;
-        neo2p::RunEntry kind,asideKind;
-        if(!neo2p::inspectRunEntry(p.dir,kind,err_)||!neo2p::inspectRunEntry(p.aside,asideKind,err_))return false;
-        bool empty=false;
-        if(kind==neo2p::RunEntry::Missing)p.how=Made;
-        else if(kind!=neo2p::RunEntry::Directory)return err_="Run output is not a directory: "+p.dir.u8string(),false;
-        else if(!neo2p::runDirectoryEmpty(p.dir,empty,err_))return false;
-        else if(empty)p.how=Empty;
-        else if(asideKind!=neo2p::RunEntry::Missing){
-            if (!requireSafeOutput_)
-                report_ += fmt("plane%d: %s is there (left by a run that did not finish: the results before it, not touched); this run "
-                               "writes in plane%d as it is\n", k, p.aside.u8string().c_str(), k);
-        }
-        else {
-            neo2p::renameRunEntry(p.dir, p.aside, e);
-            if (!e) p.how = Aside;
-            else if (!requireSafeOutput_) report_ += fmt("plane%d: the folder could not be set aside (a file in it open in another program?); this run writes in it as it is\n", k);
-        }
-        if (requireSafeOutput_ && p.how == InPlace)
-            return err_ = "Cannot safely set aside the previous result: " + p.dir.u8string(), false;
-        planes_.push_back(p);
-        fs::create_directories(p.dir, e);
-        if (e) return err_ = "Cannot create directory: " + p.dir.u8string(), false;
-        dir = p.dir;
-        return true;
-    }
-    // The run done: its folders kept, with the earlier folders' other files.
-    bool keep() {
-        // Validate the generated trees before moving even one carry-over entry.
-        for(const Plane& p:planes_)if(p.how==Aside&&
-            (!neo2p::checkRunTree(p.aside,err_)||!neo2p::checkRunTree(p.dir,err_)))return false;
-        kept_ = true;
-        for (const Plane& p : planes_) {
-            if (p.how != Aside) continue;
-            std::error_code e;
-            std::vector<fs::path> names;
-            std::string why;
-            bool all = neo2p::runChildren(p.aside,names,why,false,true);
-            for (const fs::path& n : names) {
-                if (n == fs::path(L"data.bin") || n == fs::path(L"data.bin.new") || n == fs::path(L"binned.npy")) continue;
-                neo2p::RunEntry kind;
-                if(!neo2p::inspectRunEntry(p.dir/n,kind,why)){all=false;continue;}
-                if(kind!=neo2p::RunEntry::Missing)continue; // this run's
-                std::error_code x;neo2p::renameRunEntry(p.aside/n,p.dir/n,x);
-                if(x)all=false;
-            }
-            if (all) neo2p::removeRunTree(p.aside,e);
-            if (!all || e)
-                report_ += fmt("%s: the folder before this run could not be moved back or removed entirely: %s\n", p.dir.filename().u8string().c_str(),
-                               p.aside.u8string().c_str());
-        }
-        return true;
-    }
-
-private:
-    enum How { InPlace, Made, Empty, Aside };
-    struct Plane {
-        fs::path dir, aside;
-        How how = InPlace;
-    };
-    std::string& report_;
-    std::string& err_;
-    std::vector<Plane> planes_;
-    fs::path out_;
-    bool requireSafeOutput_ = false;
-    bool outMade_ = false, kept_ = false;
-};
+using neo2p::run_detail::RunFolders;
 
 }  // namespace
 
@@ -259,7 +146,8 @@ static json detectJson(const DetectOptions& d) {
     if (d.method == neo2p::DetectMethod::NeoSoma) {
         result["detector"] = neo2p::detectMethodName(d.method);
         result["soma_threshold"] = d.somaThreshold;
-        result["soma_dark_cores"] = d.somaDarkCores;
+        result["soma_polarity"] = neo2p::somaPolarityName(d.somaPolarity);
+        result["soma_dark_cores"] = d.somaPolarity == neo2p::SomaPolarity::Both;
         result["soma_tau_bins"] = d.somaTauBins;
         result["soma_crop"] = false;
     }
@@ -309,6 +197,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     const auto outDir=neo2p::ioPath(output,48);
     RunOptions o = given;  // (its detection's settings changed by Auto-optimize when asked)
     out.clear();
+    if (o.classifier == neo2p::kSomaClassifier && o.detect.method != neo2p::DetectMethod::NeoSoma)
+        return err = "Select the neoSoma detector to use its classifier", false;
     if(!neo2p::validatePreprocessing(o.preprocessing,o.denoise,err))return false;
     if(o.optimizePlane>=0&&o.preprocessing.filters.active())return err="Auto-optimize v2 searches PCA and detection settings on unfiltered bins; turn off the preprocessing filter",false;
     if(src.rawMembers&&!src.rawMembers->empty()){
@@ -324,6 +214,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         p.optimize=o.optimizePlane>=0&&o.optimized;p.optimizePlane=o.optimizePlane;p.optimized=o.optimized;
         p.optimizeTrials=o.optimizeTrials;p.optimizeBins=o.optimizeBins;
         p.motion=o.rawMotion==RunOptions::RawMotion::None?neo2p::RunOptions::kNone:
+            o.rawMotion==RunOptions::RawMotion::Cache?neo2p::RunOptions::kCache:
             o.rawMotion==RunOptions::RawMotion::File?neo2p::RunOptions::kFile:
             o.rawMotion==RunOptions::RawMotion::Auto?neo2p::RunOptions::kAuto:neo2p::RunOptions::kMeasure;
         std::vector<neo2p::PlaneOutput> result;
@@ -337,7 +228,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // artifact lifetime also encloses rollback (including Cancel).
         neo2p::RunArtifacts artifacts(outDir);
         // Keep the front end's existing rollback behavior for plane folders.
-        RunFolders folders(report,err,o.requireSafeOutput);if(!folders.output(outDir))return false;
+        RunFolders folders(report,err,o.requireSafeOutput||o.writeBin);if(!folders.output(outDir))return false;
         for(int k:chosen){fs::path dir;if(!folders.plane(k,dir))return false;}
         if(progress)progress->set("Raw float preprocessing",src.T,0,report.size());
         // The report's length with each stage: the window puts the lines a stage wrote under it (the callback runs
@@ -348,6 +239,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         for(const auto& r:result){PlaneResult q;q.plane=r.plane;q.dir=outDir/fs::u8path("plane"+std::to_string(r.plane));q.rois=r.rois;q.cells=r.cells;out.push_back(q);}
         if(!folders.keep())return false;
         artifacts.publishFirstAliases(report);
+        artifacts.publishMotionCache(*src.rawMembers,report);
         if(!history.empty()){
             history["settings"].update(o.historySettings.is_object()?o.historySettings:json::object());
             neo2p::saveDetectionHistory(outDir,std::move(history),report);
@@ -376,7 +268,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     const int P = int(which.size());
     std::error_code ec;
     neo2p::RunArtifacts artifacts(outDir); // after rollback, only unreferenced new artifacts are cleaned
-    RunFolders folders(report, err, o.requireSafeOutput);  // before the writers below
+    RunFolders folders(report, err, o.requireSafeOutput || o.writeBin);  // before the writers below
     if(!folders.output(outDir))return false;
     if(!artifacts.prepare(src.motionTable?std::vector<std::string>{"motion.json"}:std::vector<std::string>{},err))return false;
     std::string motionUsed=src.motionFile;
@@ -551,6 +443,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     std::vector<std::vector<float>> mx(size_t(P), std::vector<float>(px, -std::numeric_limits<float>::infinity()));
     std::vector<std::vector<float>> mn(size_t(P), std::vector<float>(px, std::numeric_limits<float>::infinity()));  // (minImg: Max - Min, )
     std::vector<int> used(size_t(P), 0);
+    std::vector<uint8_t> somaFrameRead;
+    if (o.detect.method == neo2p::DetectMethod::NeoSoma && !filtered) somaFrameRead.resize(size_t(nb) * bin);
     std::vector<std::vector<float>> chunk(size_t(nw) * size_t(P), std::vector<float>(px));  // [slot * P + k]: a bin's mean
     std::vector<std::vector<double>> csum(size_t(nw) * size_t(P), std::vector<double>(px));  // the bin's sum (for the mean image)
     std::vector<std::vector<double>> csq(size_t(nw) * size_t(P), std::vector<double>(px));  // the bin's sum of squares
@@ -616,6 +510,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                     continue;
                 }
                 const bool there = readInto(slot, t, f);
+                if (!somaFrameRead.empty()) somaFrameRead[size_t(t)] = there;
                 toBin(t, f, there);
                 if (there) {
                     ++got;
@@ -884,6 +779,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             ops["motion_warning"]=motionWarnings[size_t(k)];
         }
         ops["detection_limit_reached"]=det.limitReached;
+        if (dop.method == neo2p::DetectMethod::NeoSoma) neo2p::addSomaMetadata(ops, det.somaPolarityUsed, somaFrameRead);
         ops["detect_region"]={y0,y1,x0,x1};
         if(!o.detectArea.empty())ops["detect_area"]=o.detectArea.polygons,ops["detect_area_fraction"]=region.fraction;
         if(det.limitReached)ops["detection_warning"]=neo2p::detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
@@ -914,7 +810,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                                  {"circular_neuropil", false}};
             ops["dcnv_preprocess"] = {{"baseline", "maximin"}, {"win_baseline", eo.winBaseline}, {"sig_baseline", eo.sigBaseline}, {"prctile_baseline", 8.0}};
         } else if (neo2p::runPathExists(binPath, bec)) {
-            neo2p::removeRunEntry(binPath, bec);
+            neo2p::removeRunMovie(binPath, bec);
             if (bec) report += fmt("plane%d: an earlier data.bin could not be removed (in use?): %s\n", k, binPath.u8string().c_str());
         }
         ops["run_id"]=artifacts.id();
@@ -937,10 +833,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // Everything made, then the new data.bin put in place, then the files that go with it. From the rename until the
         // ops are written, any failure, returned or thrown, takes that data.bin away again (the earlier ops must not name
         // these frames), and the error says whether it could.
-        if (o.writeBin) {
-            neo2p::renameRunEntry(binNew, binPath, bec, true);
-            if (bec) return err = "Cannot place data.bin (open in suite2p or another app?): " + binPath.u8string(), false;
-        }
+        if (o.writeBin && !neo2p::publishRunMovie(binNew, binPath, artifacts.id(), k, cancel, err)) return false;
         bool written = false;
         try {
             written = writeNpy(dir / L"meanImgE.npy", "<f4", {H, W}, enhanced) && writeNpy(dir / L"Vcorr.npy", "<f4", {Lyc, Lxc}, det.Vcorr) &&
@@ -962,15 +855,16 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         }
         if (!written) {
             std::error_code e;
-            const bool gone = !o.writeBin || (neo2p::removeRunEntry(binPath, e), !e);
+            const bool gone = !o.writeBin || (neo2p::removeRunMovie(binPath, e), !e);
             try {
                 if (o.writeBin) err += gone ? " (data.bin was removed: run extraction again)" : " (could not remove data.bin: mismatched with previous ops; delete it before extracting again)";
             } catch (...) {
             }
             return false;
         }
-        report += fmt("plane%d %s: scale %d px%s, %d found, %d ROIs, %d cells%s; detection %.1f s, traces %.1f s\n", k, ps.name.c_str(), det.spatscalePix,
-                      det.scaleEstimated ? " (estimated)" : "", det.found, res.rois, res.cells,
+        report += fmt("plane%d %s: scale %d px%s%s, %d found, %d ROIs, %d cells%s; detection %.1f s, traces %.1f s\n", k, ps.name.c_str(), det.spatscalePix,
+                      det.scaleEstimated ? " (estimated)" : "",
+                      dop.method == neo2p::DetectMethod::NeoSoma ? (", neoSoma polarity " + neo2p::somaPolarityReport(dop.somaPolarity, det.somaPolarityUsed)).c_str() : "", det.found, res.rois, res.cells,
                       o.minDiameterUm > 0 ? fmt(" (%d not cells: under %.1f um)", small, o.minDiameterUm).c_str() : "", res.detectSeconds, res.extractSeconds);
         out.push_back(res);
         historyPlanes.push_back({{"plane", k}, {"detector", neo2p::detectMethodName(o.detect.method)},
@@ -1039,18 +933,24 @@ static bool stageJunk(const PlaneData& p, const fs::path& d, std::string& err) {
     return true;
 }
 
-static std::vector<float> loadDetectionImage(const PlaneData& p, const wchar_t* file) {
-    if (p.W <= 0 || p.H <= 0) return {};
-    int y0 = 0, y1 = p.H, x0 = 0, x1 = p.W;
+static bool detectionCrop(const PlaneData& p, int& y0, int& y1, int& x0, int& x1) {
+    if (p.W <= 0 || p.H <= 0) return false;
+    y0 = 0, y1 = p.H, x0 = 0, x1 = p.W;
     const auto crop = p.ops.find("crop");
     if (crop != p.ops.end()) {
         if (!crop->is_array() || crop->size() != 4 ||
-            !std::all_of(crop->begin(), crop->end(), [](const json& v) { return v.is_number_integer(); })) return {};
+            !std::all_of(crop->begin(), crop->end(), [](const json& v) { return v.is_number_integer(); })) return false;
         const int64_t a = (*crop)[0].get<int64_t>(), b = (*crop)[1].get<int64_t>();
         const int64_t c = (*crop)[2].get<int64_t>(), d = (*crop)[3].get<int64_t>();
-        if (a < 0 || a >= b || b > p.H || c < 0 || c >= d || d > p.W) return {};
+        if (a < 0 || a >= b || b > p.H || c < 0 || c >= d || d > p.W) return false;
         y0 = int(a), y1 = int(b), x0 = int(c), x1 = int(d);
     }
+    return true;
+}
+
+static std::vector<float> loadDetectionImage(const PlaneData& p, const wchar_t* file) {
+    int y0, y1, x0, x1;
+    if (!detectionCrop(p, y0, y1, x0, x1)) return {};
     std::vector<int64_t> shape;
     std::vector<float> cropped;
     const int h = y1 - y0, w = x1 - x0;
@@ -1108,7 +1008,43 @@ bool loadPlane(const fs::path& given, PlaneData& p, std::string& err) {
     p.vcorr = loadDetectionImage(p, L"Vcorr.npy");
     p.maxProj = loadDetectionImage(p, L"max_proj.npy");
     loadJunk(p);
+    p.loadedFromDisk = true;
     return true;
+}
+
+static std::optional<std::string> opsRunId(const json& ops) {
+    if (!ops.is_object()) return {};
+    const auto id = ops.find("run_id");
+    if (id == ops.end()) return std::string{};  // legacy or imported result
+    if (!id->is_string() || id->get_ref<const std::string&>().empty()) return {};
+    return id->get<std::string>();
+}
+
+PlaneRunRef planeRunRef(const fs::path& dir) {
+    PlaneRunRef ref{dir, std::nullopt};
+    const auto path = neo2p::ioPath(dir / "ops.json");
+    std::string why;
+    if (!neo2p::checkRunFile(path, why)) return ref;
+    std::ifstream in(path, std::ios::binary);
+    if (in) ref.id = opsRunId(json::parse(in, nullptr, false));
+    return ref;
+}
+
+// A viewer can outlive the Run on disk (for example a paused Movie during a CLI re-run).
+// Serialize the identity check and the edit with the previous plane being set aside.
+static bool lockRoiEdit(const PlaneData& p, neo2p::core::vproc::ExportLock& lock, std::string& err) {
+    if (!lock.acquire(p.dir / ".roi-edit", err)) return false;
+    const auto path = neo2p::ioPath(p.dir / "ops.json");
+    neo2p::RunEntry kind;
+    if (!neo2p::inspectRunEntry(path, kind, err)) return false;
+    // Standalone traces from cellsAndSave can be deconvolved before their first ops.json exists.
+    if (kind == neo2p::RunEntry::Missing && !p.loadedFromDisk && !p.ops.contains("run_id")) return true;
+    if (kind != neo2p::RunEntry::File) return err = "Cannot find ops.json. Reopen the result before editing.", false;
+    std::ifstream in(path, std::ios::binary);
+    const auto current = in ? opsRunId(json::parse(in, nullptr, false)) : std::nullopt;
+    if (!current) return err = "Cannot verify ops.json. Reopen the result before editing.", false;
+    if (opsRunId(p.ops) == current) return true;
+    return err = "The Run on disk has changed or is unavailable. Reopen the result before editing.", false;
 }
 
 static bool saveIscellImpl(PlaneData& p, std::string& err, const SaveIscellTestHooks* hooks) {
@@ -1116,7 +1052,7 @@ static bool saveIscellImpl(PlaneData& p, std::string& err, const SaveIscellTestH
     const fs::path f = neo2p::ioPath(p.dir / L"iscell.npy",64), keep = neo2p::ioPath(p.dir / L"iscell_classifier.npy",64);
     if(!neo2p::checkRunDirectory(p.dir,err)||!neo2p::checkRunFile(f,err)||!neo2p::checkRunFile(keep,err))return false;
     neo2p::core::vproc::ExportLock lock;
-    if(!lock.acquire(p.dir/".roi-edit",err))return false;
+    if(!lockRoiEdit(p,lock,err))return false;
     if (p.iscell.size() != p.stat.size() * 2) return err = "Invalid iscell shape: " + f.u8string(), false;
     if (neo2p::suite2p::imported(p.ops) && !neo2p::suite2p::keepOriginals(p.dir, {"iscell.npy"}, err)) return false;
     neo2p::core::vproc::ExportFile tmp;
@@ -1216,13 +1152,13 @@ bool applyMinSizeLabels(PlaneData& p, double minDiameterUm, double umX, double u
     return true;
 }
 
-bool applyNeoProb(PlaneData& p, double threshold, std::string& err) {
-    if (!(threshold >= 0.0 && threshold <= 1.0) || p.iscell.size() != p.stat.size() * 2)
-        return err = "Invalid NeoProb threshold or cell labels", false;
+static bool applyScore(PlaneData& p, double RoiStat::*member, double threshold, std::string& err) {
+    if (!neo2p::core::finiteBits(threshold) || !(threshold >= 0.0 && threshold <= 1.0) || p.iscell.size() != p.stat.size() * 2)
+        return err = "Invalid score threshold or cell labels", false;
     std::vector<double> before = p.iscell;
     bool changed = false;
     for (size_t i = 0; i < p.stat.size(); ++i) {
-        const double score = p.stat[i].neoProb;
+        const double score = p.stat[i].*member;
         if (!neo2p::core::finiteBits(score)) continue;
         const double label = score >= threshold ? 1.0 : 0.0;
         if (p.iscell[2 * i] != label) p.iscell[2 * i] = label, changed = true;
@@ -1232,14 +1168,38 @@ bool applyNeoProb(PlaneData& p, double threshold, std::string& err) {
     return false;
 }
 
+bool applyNeoProb(PlaneData& p, double threshold, std::string& err) {
+    return applyScore(p, &RoiStat::neoProb, threshold, err);
+}
+
+bool applySomaScore(PlaneData& p, double threshold, std::string& err) {
+    return applyScore(p, &RoiStat::somaScore, threshold, err);
+}
+
 bool saveTypes(PlaneData& p, std::string& err) {
     // Written beside it, then put in place (a review: a failed write left stat.json cut, the plane unreadable).
     const fs::path f = neo2p::ioPath(p.dir / L"stat.json",64);
     if(!neo2p::checkRunDirectory(p.dir,err)||!neo2p::checkRunFile(f,err))return false;
+    neo2p::core::vproc::ExportLock lock;
+    if(!lockRoiEdit(p,lock,err))return false;
     neo2p::core::vproc::ExportFile tmp;
     if (!tmp.create(f, err)) return false;
     if (!writeStatJson(tmp.path, p.stat, err)) return false;
     return tmp.publish(f, err);
+}
+
+bool setCellTypes(PlaneData& p, const std::vector<int>& rois, const std::string& type, std::string& err) {
+    for (int i : rois) if (i < 0 || i >= int(p.stat.size())) return err = "ROI index out of range", false;
+    if (rois.empty()) return true;
+    std::vector<std::string> previous(rois.size(), type);
+    for (size_t i = 0; i < rois.size(); ++i) p.stat[size_t(rois[i])].type.swap(previous[i]);
+    try {
+        if (saveTypes(p, err)) return true;
+    } catch (const std::exception& e) {
+        err = std::string("Cannot save ROI types: ") + e.what();
+    }
+    for (size_t i = rois.size(); i-- > 0;) p.stat[size_t(rois[i])].type.swap(previous[i]);
+    return false;
 }
 
 namespace {
@@ -1342,7 +1302,7 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
     const auto dir=neo2p::ioPath(p.dir,112);
     if(!neo2p::checkRunDirectory(dir,err))return false;
     neo2p::core::vproc::ExportLock lock;
-    if(!lock.acquire(dir/".roi-edit",err))return false;
+    if(!lockRoiEdit(p,lock,err))return false;
     RoiEditTransaction tx(dir);
     if(!tx.start(err))return false;
     const auto& stage=tx.stage;
@@ -1415,6 +1375,97 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
     return true;
     }catch(const std::exception& e){return err=std::string("Cannot save ROI edit: ")+e.what(),false;}
 }
+
+// Capture only the ROI and the surround needed by somaFeatures while reading its trace.
+// The saved binned.npy is optional and can belong to another run after a history restore.
+struct ManualSomaBins {
+    int bin = 1, y0 = 0, x0 = 0, h = 0, w = 0;
+    size_t pixels = 0;
+    std::vector<float> movie;
+    std::vector<int> counts;
+    std::vector<uint8_t> pending;
+
+    ManualSomaBins(const PlaneData& p, const RoiStat& r, const DetectOptions& d, const json& prep) {
+        // The registered trace source cannot reproduce detection-only filtering or another model.
+        const auto& ops = p.ops;
+        if (!ops.contains("soma_score_model") || ops["soma_score_model"] != soma_model::identifier ||
+            !ops.contains("detect") || !ops["detect"].contains("diameter") || ops.value("denoise", false) ||
+            prep.value("filters", json::object()).value("use_for_detection", false)) return;
+        const int length = ops.value("bin", 0), nb = ops.value("nbinned", 0);
+        int top, bottom, left, right;
+        if (length <= 0 || nb < 2 || nb > p.T / length || !detectionCrop(p, top, bottom, left, right)) return;
+        if (d.diameter[0] > 200 || d.diameter[1] > 200) return;
+        const auto [ymin, ymax] = std::minmax_element(r.ypix.begin(), r.ypix.end());
+        const auto [xmin, xmax] = std::minmax_element(r.xpix.begin(), r.xpix.end());
+        if (*ymin < top || *ymax >= bottom || *xmin < left || *xmax >= right) return;
+        const int dy = int(std::ceil(d.diameter[0])), dx = int(std::ceil(d.diameter[1]));
+        y0 = std::max(top, *ymin - dy);
+        x0 = std::max(left, *xmin - dx);
+        h = std::min(bottom, *ymax + dy + 1) - y0;
+        w = std::min(right, *xmax + dx + 1) - x0;
+        pixels = size_t(h) * w;
+        // A very large drawing must still be addable without allocating a second full-field movie.
+        constexpr size_t budget = size_t(128) << 20;
+        const size_t frames = size_t(nb) * length;
+        if (frames >= budget || pixels > (budget - frames) / (sizeof(float) + sizeof(int)) / size_t(nb)) return;
+        pending.assign(frames, 1);
+        const auto skipped = ops.find("soma_excluded_frames");
+        if (skipped != ops.end()) {
+            if (!skipped->is_array()) return;
+            for (const auto& t : *skipped) {
+                if (!t.is_number_integer() || t < 0 || t >= frames) return;
+                pending[t.get<size_t>()] = 0;
+            }
+        } else if (!ops.contains("frames_read") || ops["frames_read"] != p.T) {
+            // Older runs can only establish the original frame set when every frame was read.
+            return;
+        }
+        movie.resize(pixels * nb);
+        counts.resize(movie.size());
+        bin = length;
+    }
+
+    // extractTraces assigns each complete bin to one worker, in frame order.
+    void add(int t, const float* frame, int stride) {
+        if (movie.empty() || size_t(t) >= pending.size() || !pending[size_t(t)]) return;
+        pending[size_t(t)] = 0;
+        size_t i = size_t(t / bin) * pixels;
+        for (int y = 0; y < h; ++y) {
+            const float* row = frame + size_t(y + y0) * stride + x0;
+            for (int x = 0; x < w; ++x, ++i)
+                if (core::finiteBits(row[x])) movie[i] += row[x], ++counts[i];
+        }
+    }
+
+    void score(RoiStat& r, const DetectOptions& d) {
+        // A previously available frame could not be read this time. Do not score a different movie.
+        if (movie.empty() || std::find(pending.begin(), pending.end(), 1) != pending.end()) return;
+        std::vector<double> sum(pixels);
+        std::vector<int> n(pixels);
+        std::vector<float> mean(pixels), amplitude(pixels);
+        std::vector<uint8_t> missing(pixels);
+        for (size_t start = 0; start < movie.size(); start += pixels) {
+            for (size_t j = 0; j < pixels; ++j) {
+                const size_t i = start + j;
+                if (counts[i]) {
+                    movie[i] /= float(counts[i]);
+                    sum[j] += movie[i];
+                    ++n[j];
+                } else movie[i] = std::numeric_limits<float>::quiet_NaN();
+            }
+        }
+        for (size_t j = 0; j < pixels; ++j) {
+            missing[j] = n[j] == 0;
+            if (n[j]) mean[j] = float(sum[j] / n[j]);
+        }
+        for (size_t k = 0; k < r.ypix.size(); ++k)
+            if (missing[size_t(r.ypix[k] - y0) * w + r.xpix[k] - x0]) return;
+        for (size_t start = 0; start < movie.size(); start += pixels)
+            for (size_t j = 0; j < pixels; ++j)
+                if (counts[start + j]) amplitude[j] = std::max(amplitude[j], movie[start + j] - mean[j]);
+        r.somaScore = somaPrediction(somaFeatures(r, movie, mean, amplitude, h, w, y0, x0, d.diameter[0], d.diameter[1], missing));
+    }
+};
 } // namespace
 
 bool saveAll(PlaneData& p, std::string& err) {
@@ -1433,6 +1484,19 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
     if(p.ops.contains("raw_extraction")||neo2p::preprocess::signalFiltered(prep)||(chain&&!replayed))
         return err="ROI re-extraction needs the same experimental preprocessing; rerun the raw processing",false;
     if (roi.ypix.empty()) return err = "No pixels", false;
+    if (roi.ypix.size() != roi.xpix.size() || roi.ypix.size() != roi.lam.size())
+        return err = "Inconsistent manual ROI pixels or weights", false;
+    // As in detection, put med on an actual mask pixel, even for a concave drawing.
+    const double my = math::median(roi.ypix), mx = math::median(roi.xpix);
+    double best = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < roi.ypix.size(); ++i) {
+        const int y = roi.ypix[i], x = roi.xpix[i];
+        if (y < 0 || y >= p.H || x < 0 || x >= p.W) return err = "Manual ROI outside image", false;
+        const double distance = (y - my) * (y - my) + (x - mx) * (x - mx);
+        if (distance < best) best = distance, roi.med[0] = y, roi.med[1] = x;
+    }
+    roi.somaScore = roi.somaMotionR2 = std::numeric_limits<double>::quiet_NaN();
+    roi.somaOutlineExtra.clear();
     std::vector<uint8_t> valid;
     if(p.ops.value("validity_mask",std::string())=="Valid.npy"){
         std::vector<int64_t> shape;
@@ -1446,7 +1510,15 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
     DetectOptions dop;
     if (p.ops.contains("detect")) {
         const json& d = p.ops["detect"];
-        if (d.contains("diameter")) dop.diameter[0] = d["diameter"][0].get<double>(), dop.diameter[1] = d["diameter"][1].get<double>();
+        if (d.contains("diameter")) {
+            const auto& diam = d["diameter"];
+            if (!diam.is_array() || diam.size() != 2 || !diam[0].is_number() || !diam[1].is_number())
+                return err = "Invalid ROI diameter", false;
+            for (int k = 0; k < 2; ++k) {
+                dop.diameter[k] = diam[k].get<double>();
+                if (!core::finiteBits(dop.diameter[k]) || dop.diameter[k] <= 0) return err = "Invalid ROI diameter", false;
+            }
+        }
     }
     dop.somaCrop = false, dop.maxOverlap = 1, dop.npixNormMin = -1e30, dop.npixNormMax = 1e30;
     roiStats(all, p.H, p.W, dop);
@@ -1469,29 +1541,47 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
     std::vector<float> F, Fneu;
     if (progress) progress->set("Traces (added ROI)", p.T);
     const std::vector<int> which = {plane};
+    ManualSomaBins bins(p, roi, dop, prep);
     auto frame = [&](int t, float* buf) {
         if (progress) ++progress->done;
         if (cancel||(!valid.empty()&&!valid[t])) return false;
-        return src.read(t, which, {buf}, {}, true);
+        if (!src.read(t, which, {buf}, {}, true)) return false;
+        bins.add(t, buf, p.W);
+        return true;
     };
-    extractTraces(one, p.T, size_t(p.W) * p.H, frame, 0, F, Fneu);
+    extractTraces(one, p.T, size_t(p.W) * p.H, frame, 0, F, Fneu, true, bins.bin);
     if (cancel) return err = "Canceled", false;
+    bins.score(roi, dop);
     std::vector<RoiStat> st = {roi};
     auto spks = deconvolveTraces(F, Fneu, p.T, eo, st);
+    // Preserve the human Cell call, even if the original classifier would reject the ROI.
+    // A saved path alone cannot identify the exact weights of an external classifier.
+    double probability = std::numeric_limits<double>::quiet_NaN();
+    const auto classifier = p.ops.find("classifier");
+    if (classifier != p.ops.end() && *classifier == kSomaClassifier) probability = roi.somaScore;
+    else if (classifier != p.ops.end() && *classifier == kBuiltinClassifier) {
+        Classifier cls;
+        if (!cls.load(kBuiltinClassifier, err, false)) return false;
+        probability = cls.run(st)[1];
+    }
+    if (cancel) return err = "Canceled", false;
     auto candidate=p;
     candidate.stat.push_back(st[0]);
     for(auto& r:candidate.stat)r.advancedImageMeasured=false;
     candidate.F.insert(candidate.F.end(), F.begin(), F.end());
     candidate.Fneu.insert(candidate.Fneu.end(), Fneu.begin(), Fneu.end());
     candidate.spks.insert(candidate.spks.end(), spks.begin(), spks.end());
-    candidate.iscell.push_back(1), candidate.iscell.push_back(std::numeric_limits<double>::quiet_NaN());
+    candidate.iscell.push_back(1), candidate.iscell.push_back(probability);
     if(!saveRoiEdit(candidate,false,false,err,hooks))return false;
     p=std::move(candidate);return true;
 }
 
-bool projectSource(const PlaneData& p, int plane, Source& src, std::string& err) {
+ProjectMovie::ProjectMovie(const PlaneData& p)
+    : dir(p.dir), W(p.W), H(p.H), T(p.T), fs(p.fs), imported(neo2p::suite2p::imported(p.ops)) {}
+
+bool projectSource(const ProjectMovie& p, int plane, Source& src, std::string& err) {
     src = {};
-    if (!neo2p::suite2p::imported(p.ops) || plane < 0 || p.W <= 0 || p.H <= 0 || p.T <= 0) return err = "Not a suite2p project's plane", false;
+    if (!p.imported || plane < 0 || p.W <= 0 || p.H <= 0 || p.T <= 0) return err = "Not a suite2p project's plane", false;
     const fs::path bin = neo2p::ioPath(p.dir / L"data.bin", 48);
     std::error_code ec;
     const auto size = fs::file_size(bin, ec);
@@ -1644,6 +1734,44 @@ bool curation::scatterPca(const std::vector<std::vector<double>>& scores, std::v
     return true;
 }
 
+std::vector<double> neoProbReviewScores(const std::vector<RoiStat>& stat) {
+    auto groupMedian = [&](curation::FeatureGroup group) {
+        std::vector<std::vector<double>> ranks;
+        for (const auto& f : curation::features) {
+            if (!f.core || f.group != group) continue;
+            auto values = featureValues(stat, f.column);
+            std::vector<double> finite;
+            finite.reserve(values.size());
+            for (double& v : values) {
+                if (!neo2p::core::finiteBits(v)) continue;
+                if (f.column == curation::Compact) v = -v;
+                finite.push_back(v);
+            }
+            std::sort(finite.begin(), finite.end());
+            for (double& v : values) {
+                if (finite.size() < 2 || !neo2p::core::finiteBits(v)) {
+                    v = 0.5;
+                    continue;
+                }
+                const auto bounds = std::equal_range(finite.begin(), finite.end(), v);
+                v = ((bounds.first - finite.begin()) + (bounds.second - finite.begin())) / (2.0 * finite.size());
+            }
+            ranks.push_back(std::move(values));
+        }
+        std::vector<double> result(stat.size()), votes(ranks.size());
+        for (size_t i = 0; i < stat.size(); ++i) {
+            for (size_t j = 0; j < ranks.size(); ++j) votes[j] = ranks[j][i];
+            std::sort(votes.begin(), votes.end());
+            result[i] = (votes[(votes.size() - 1) / 2] + votes[votes.size() / 2]) * 0.5;
+        }
+        return result;
+    };
+    auto scores = groupMedian(curation::FeatureGroup::Structure);
+    const auto function = groupMedian(curation::FeatureGroup::Function);
+    for (size_t i = 0; i < stat.size(); ++i) scores[i] = 0.75 * scores[i] + 0.25 * function[i];
+    return scores;
+}
+
 const std::vector<std::string>& neoProbClassifierKeys() {
     static const std::vector<std::string> keys = {"skew", "compact", "npix_norm", "snr", "solidity", "peak_z", "spks_max_z",
                                                   "max_f_excess_z", "vcorr_ring", "max_proj_ring", "img_corr"};
@@ -1652,6 +1780,10 @@ const std::vector<std::string>& neoProbClassifierKeys() {
 
 void computeNeoProb(PlaneData& p, const neo2p::Classifier* richClassifier) {
     if (p.stat.empty()) return;
+    if (std::any_of(p.stat.begin(), p.stat.end(), [](const auto& s) { return neo2p::core::finiteBits(s.somaScore); })) {
+        const auto review = neoProbReviewScores(p.stat);
+        for (size_t i = 0; i < p.stat.size(); ++i) p.stat[i].somaReview = review[i];
+    }
     if (richClassifier) {
         const std::vector<double> labels = richClassifier->run(p.stat);
         for (size_t i = 0; i < p.stat.size(); ++i) p.stat[i].neoProb = labels[2 * i + 1];
@@ -2207,7 +2339,7 @@ bool redeconvolve(PlaneData& p, double tau, std::string& err, const RoiEditTestH
         const auto dir=neo2p::ioPath(p.dir,112);
         if(!neo2p::checkRunDirectory(dir,err))return false;
         neo2p::core::vproc::ExportLock lock;
-        if(!lock.acquire(dir/".roi-edit",err))return false;
+        if(!lockRoiEdit(p,lock,err))return false;
         RoiEditTransaction tx(dir);
         if(!tx.start(err)||!tx.add("spks.npy",true,false,err)||!tx.add("ops.json",true,false,err))return false;
         if(!neo2p::checkRunFile(dir/"ops.npy",err))return false;
@@ -2237,6 +2369,27 @@ bool redeconvolve(PlaneData& p, double tau, std::string& err, const RoiEditTestH
         p.spks.swap(spks);p.ops.swap(ops);p.stat.swap(stat);
         return true;
     }catch(const std::exception& e){return err=std::string("Cannot re-deconvolve: ")+e.what(),false;}
+}
+
+bool redeconvolvePlanes(const std::vector<PlaneRunRef>& planes, double tau, int& completed, std::string& err) {
+    completed = 0;
+    err.clear();
+    const auto changed = [&](const fs::path& dir) {
+        err = "The Run on disk has changed or is unavailable. Reopen the result before editing: " + dir.u8string();
+        return false;
+    };
+    // Reject any stale plane before saving even the first one. Reload traces one plane at a time.
+    for (const auto& ref : planes)
+        if (!ref.id || planeRunRef(ref.dir).id != ref.id) return changed(ref.dir);
+    for (const auto& ref : planes) {
+        PlaneData p;
+        if (!loadPlane(ref.dir, p, err)) return false;
+        if (opsRunId(p.ops) != ref.id) return changed(ref.dir);
+        // redeconvolve checks this same ID against disk under the ROI edit lock.
+        if (!redeconvolve(p, tau, err)) return false;
+        ++completed;
+    }
+    return true;
 }
 
 // The rows of v (width values each) not in drop (sorted, no repeats) kept in order, in one pass (offsets as ptrdiff_t:

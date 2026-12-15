@@ -10,6 +10,7 @@
 
 #include "windows.h"
 #include "win_crt_compat.h"
+#include "imgui.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,19 @@
 namespace {
 
 std::wstring wideOf(const std::string& u8) { return wideFromUtf8(u8.c_str()); }
+
+// A panel run modally, then what it was given dropped from ImGui: the backend's local event monitor
+// (imgui_impl_osx.mm) sees every event of the app, the panel's too, and they were queued while it was open. Kept, its
+// Open click or Return acted on the window when it closed (Open folder... went straight on to the
+// first recording of the folder's list).
+NSModalResponse runPanel(NSSavePanel* panel) {
+    const NSModalResponse r = [panel runModal];
+    if (ImGui::GetCurrentContext()) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.ClearEventsQueue(), io.ClearInputKeys(), io.ClearInputMouse();
+    }
+    return r;
+}
 
 // The types of a filter "description\0pattern;pattern\0...": the extensions of the first pattern (empty = any).
 NSArray<NSString*>* typesOf(LPCWSTR filter) {
@@ -61,7 +75,7 @@ BOOL GetOpenFileNameW(OPENFILENAMEW* ofn) {
         panel.allowsMultipleSelection = NO;
         if (ofn->lpstrInitialDir && *ofn->lpstrInitialDir) panel.directoryURL = urlOf(ofn->lpstrInitialDir);
         if (NSArray* types = typesOf(ofn->lpstrFilter)) panel.allowedFileTypes = types;
-        if ([panel runModal] != NSModalResponseOK || !panel.URL) return FALSE;
+        if (runPanel(panel) != NSModalResponseOK || !panel.URL) return FALSE;
         return copyPath(panel.URL, ofn->lpstrFile, ofn->nMaxFile) ? TRUE : FALSE;
     }
 }
@@ -76,7 +90,7 @@ BOOL GetSaveFileNameW(OPENFILENAMEW* ofn) {
             panel.nameFieldStringValue = [NSString stringWithUTF8String:utf8FromWide(ofn->lpstrFile).c_str()];
         if (ofn->lpstrDefExt && *ofn->lpstrDefExt)
             panel.allowedFileTypes = @[[NSString stringWithUTF8String:utf8FromWide(ofn->lpstrDefExt).c_str()]];
-        if ([panel runModal] != NSModalResponseOK || !panel.URL) return FALSE;
+        if (runPanel(panel) != NSModalResponseOK || !panel.URL) return FALSE;
         return copyPath(panel.URL, ofn->lpstrFile, ofn->nMaxFile) ? TRUE : FALSE;
     }
 }
@@ -89,7 +103,7 @@ PIDLIST_ABSOLUTE SHBrowseForFolderW(BROWSEINFOW* bi) {
         panel.allowsMultipleSelection = NO;
         panel.canCreateDirectories = YES;
         panel.message = bi && bi->lpszTitle ? [NSString stringWithUTF8String:utf8FromWide(bi->lpszTitle).c_str()] : nil;
-        if ([panel runModal] != NSModalResponseOK || !panel.URL) return nullptr;
+        if (runPanel(panel) != NSModalResponseOK || !panel.URL) return nullptr;
         const std::wstring w = wideOf(panel.URL.path.UTF8String);
         auto* holder = static_cast<wchar_t*>(std::malloc((w.size() + 1) * sizeof(wchar_t)));
         std::wmemcpy(holder, w.c_str(), w.size() + 1);

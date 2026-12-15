@@ -16,9 +16,21 @@
 
 namespace neo2p {
 
+// data.bin and its sidecar stay together when a history restore replaces the plane's ops.
+inline constexpr const char* kMovieOrigin = "data.bin.run.json";
+bool publishRunMovie(const std::filesystem::path& staged, const std::filesystem::path& movie, const std::string& runId,
+                     int plane, const std::atomic<bool>& cancel, std::string& err);
+bool matchesRunMovie(const std::filesystem::path& movie, const std::string& runId, int plane);
+void removeRunMovie(const std::filesystem::path& movie, std::error_code& ec);
+
 // An optional identity for new result motion tables. Uses ordered member
 // recording identities (not ops mtimes); empty only if identity is unavailable.
 std::string motionRecordingFingerprint(const std::vector<const core::vproc::Recording*>& records);
+std::string motionRecordingFingerprint(const core::vproc::Recording& recording);
+// Interactive display may use a table covering only some paths. Every
+// included path must belong to these frames and this coordinate system.
+bool matchesMotionCache(const core::vproc::MotionTable& table,int frames,const core::vproc::Recording& first,
+                        const std::string& recordingId,const std::string& scanId,std::string& err);
 template<class M> std::string motionRecordingFingerprint(const std::vector<M>& members){
     std::vector<const core::vproc::Recording*> records;
     for(const auto& m:members)records.push_back(m.r.get());
@@ -48,7 +60,8 @@ public:
     explicit PreviousResults(const std::filesystem::path& root);
     bool motion(const std::vector<Member>& session,const std::vector<int>& which,
                 const std::string& scanId,const std::filesystem::path& explicitFile,
-                MotionSelection& selected,std::string& err,std::optional<core::motion::Interpolation> overrideMode={})const;
+                MotionSelection& selected,std::string& err,std::optional<core::motion::Interpolation> overrideMode={},
+                bool cacheOnly=false)const;
     bool scan(const std::vector<Member>& session,const std::vector<int>& which,
               std::filesystem::path& chosen,std::string& err)const;
 private:
@@ -82,6 +95,11 @@ public:
     bool record(const nlohmann::json& records,const std::string& sessionFingerprint,const std::string& scanFingerprint,
                 const std::vector<int>& planes,std::string& err);
     std::string id()const{return dir_.filename().u8string();}
+    // Publish after the GUI commits. Auto may backfill a missing cache from
+    // an older result. Replaying a file must never replace an existing cache.
+    std::shared_ptr<const core::vproc::MotionTable> motionForViewer;
+    bool fillMissingCacheOnly=false;
+    void publishMotionCache(const std::vector<Member>& session,std::string& report)const;
     std::filesystem::path file(const std::string& name,std::string& err) {
         namespace fs=std::filesystem;
         const auto base=root_/"_run_artifacts";

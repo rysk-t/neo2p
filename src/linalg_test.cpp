@@ -181,6 +181,22 @@ std::vector<float> movie(int nb, int Ly, int Lx, std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Rectangular products with a partial tile on both axes, including an empty inner dimension.
+    for (bool transpose : {false, true})
+        for (int inner : {0, 1, 17}) {
+            constexpr int rows = 13, cols = 19;
+            std::vector<double> a(rows * inner), b(inner * cols), out(rows * cols, -1);
+            for (size_t i = 0; i < a.size(); ++i) a[i] = int(i % 11) - 4;
+            for (size_t i = 0; i < b.size(); ++i) b[i] = int(i % 7) - 3;
+            neo2p::la::multiply(a.data(), b.data(), out.data(), rows, inner, cols, transpose);
+            for (int i = 0; i < rows; ++i)
+                for (int j = 0; j < cols; ++j) {
+                    double expected = 0;
+                    for (int k = 0; k < inner; ++k)
+                        expected += a[transpose ? k * rows + i : i * inner + k] * b[k * cols + j];
+                    check(out[i * cols + j] == expected, "rectangular multiply", out[i * cols + j] - expected, 0);
+                }
+        }
     {
         constexpr int n = 4103, nb = 3, k = 2;
         const double u[nb*k] = {1,2,0,-1,3,1};
@@ -254,8 +270,8 @@ int main(int argc, char** argv) {
     eigenCase("zero", std::vector<double>(size_t(50) * 50, 0.0), 50, 32);
 
     std::printf("2. gram\n");
-    for (int nb : {1, 5, 17, 64}) {
-        const int n = 1000 + nb;
+    for (int nb : {1, 3, 5, 6, 17, 64}) {
+        const int n = nb == 3 ? 3 : 1000 + nb;
         std::vector<double> X(size_t(nb) * n), G(size_t(nb) * nb);
         for (double& v : X) v = nz(rng);
         neo2p::la::gram(X.data(), nb, n, G.data());
@@ -268,7 +284,7 @@ int main(int argc, char** argv) {
         std::printf("  nb %3d n %4d: %.1e\n", nb, n, e / m);
     }
 
-    std::printf("3. pcaDenoise (blocks of 64 px): 1 thread, all threads (the same to the bit), the library on 1 thread\n");
+    std::printf("3. pcaDenoise (blocks of 64 px): 1 thread and all threads (the same to the bit)\n");
     struct Case { int nb, L; };
     std::vector<Case> cases = {{10, 128}, {60, 96}};
     if (bench) cases.push_back({200, 256}), cases.push_back({600, 192});
@@ -289,15 +305,32 @@ int main(int argc, char** argv) {
                     1e3 * t1 / (nbk * nbk), tN, same ? "same" : "DIFFERENT");
 #if defined(NEO2P_HAVE_MKL) || defined(NEO2P_ACCELERATE)
         std::vector<float> lib1, libN;
-        const double tLib = run(lib1, 1, false);
-        run(libN, 0, false);
+        const double tLib = run(lib1, 1, false), tLibN = run(libN, 0, false);
         check(lib1 == libN, "pcaDenoise (library): 1 thread vs all differ", 0, 0);
         double e = 0, dev = 0;  // against the size of what the denoise took away
         for (size_t i = 0; i < own1.size(); ++i) e = std::max(e, double(std::fabs(own1[i] - lib1[i]))), dev = std::max(dev, double(std::fabs(lib1[i] - m0[i])));
-        std::printf(", library %.2f s (own / library %.2f); max |own - library| %.2e, max |library - input| %.2e", tLib, t1 / tLib, e, dev);
+        std::printf(", library %.2f s (own / library %.2f), library all threads %.2f s; max |own - library| %.2e, max |library - input| %.2e",
+                    tLib, t1 / tLib, tLibN, e, dev);
         check(e < 1e-3 * dev + 1e-4, "pcaDenoise own vs the library", e, 1e-3 * dev);
 #endif
         std::printf("\n");
+    }
+    // With all components kept, reconstruction is the identity. Exercise a single
+    // block (16), repeated starts (17), and waves spanning several stripe wraps (53).
+    for (int h : {16, 17, 53}) {
+        constexpr int nb = 8, block = 16;
+        const int w = h == block ? block : 37;
+        const auto input = movie(nb, h, w, rng);
+        for (int threads : {1, 3, 8}) {
+            auto output = input;
+            check(neo2p::pcaDenoise(output, nb, h, w, block, threads), "stripe reconstruction failed", 0, 0);
+            double e = 0;
+            for (size_t i = 0; i < input.size(); ++i) {
+                if (!std::isfinite(output[i])) { e = INFINITY; break; }
+                e = std::max(e, std::fabs(double(output[i]) - input[i]));
+            }
+            check(e < 1e-4, "PCA stripe reconstruction with all components", e, 1e-4);
+        }
     }
     {  // a movie constant in time: every block 0 after the mean is taken off; the movie back as it was
         const int nb = 40, L = 96;

@@ -33,24 +33,29 @@ inline const std::array<TargetRule,4>& targets(){
         {"1p",DetectOptions{}.connected,true,5,false,"Suite2p recommends high_pass below 10 for full-field brightness changes; 5 is a starting point. Connected keeps neo2p's default (off). Only supported detection settings are changed."}
     }};return r;
 }
-inline nlohmann::json settings(const nlohmann::json& base,double diameter,bool physical,double ux,double uy,double tau,double fs,Target target){
+// Apply the detector's classifier default only on a switch. Preview, presets and Run share this proposal.
+inline nlohmann::json settings(const nlohmann::json& base,double diameter,bool physical,double ux,double uy,double tau,double fs,Target target,
+                               DetectMethod method=DetectOptions{}.method,const std::string& classifierBeforeSoma=kBuiltinClassifier){
     if(!std::isfinite(diameter)||diameter<=0||!std::isfinite(tau)||tau<=0||!std::isfinite(fs)||fs<=0||tau*fs>1e8)
         throw std::runtime_error("Enter a positive diameter, tau and frame rate.");
     auto j=base;const auto a=autoSettings(diameter,physical?uy:1.,physical?ux:1.);
     const auto& rule=targets().at(size_t(target));auto& d=j["detection"];
-    d["method"]=int(DetectMethod::Suite2p);d["diameter"]={a.diameterPx[0],a.diameterPx[1]};
+    const bool wasSoma=d.value("method",int(DetectMethod::Suite2p))==int(DetectMethod::NeoSoma);
+    d["method"]=int(method);d["diameter"]={a.diameterPx[0],a.diameterPx[1]};
     d["spatialScale"]=a.spatialScale;d["highpassNeuropil"]=a.spatialHpDetect;
     d["connected"]=rule.connected;d["somaCrop"]=rule.somaCrop;d["highpassTime"]=rule.highpass;
     j["minDiameterUm"]=physical&&(target==Target::Normal||target==Target::OneP)?a.minDiameterUm:0.;
     j["tau"]=tau;j["fs"]=fs;
     if(!rule.classifier)j["classifier"]="";
+    else if(!wasSoma&&method==DetectMethod::NeoSoma)j["classifier"]=kSomaClassifier;
+    else if(j.contains("classifier"))j["classifier"]=compatibleClassifier(method,j.at("classifier"),classifierBeforeSoma);
     return j;
 }
 inline std::string fieldLabel(const std::string& path){
     static const std::map<std::string,std::string> names={
         {"/tau","tau [s]"},{"/fs","fs [Hz]"},{"/nbinned","Maximum detection bins"},{"/binSize","Frames per bin (0: auto)"},
         {"/classifier","Classifier (empty: off)"},{"/minDiameterUm","Minimum diameter [um]"},
-        {"/detection/method","Detector (0: Suite2p)"},{"/detection/diameter/0","Diameter Y [px]"},{"/detection/diameter/1","Diameter X [px]"},
+        {"/detection/method","Detector (0 Suite2p, 1 LCCD, 2 Hybrid, 3 neoSoma)"},{"/detection/diameter/0","Diameter Y [px]"},{"/detection/diameter/1","Diameter X [px]"},
         {"/detection/spatialScale","spatial_scale"},{"/detection/highpassNeuropil","spatial_hp_detect"},{"/detection/highpassTime","high_pass"},
         {"/detection/connected","Connected masks"},{"/detection/somaCrop","Soma crop"}
     };const auto it=names.find(path);return it==names.end()?path:it->second;

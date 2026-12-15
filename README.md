@@ -42,16 +42,22 @@ The first time only, get past the OS security check (the binaries carry no publi
 
 1. Launch `neo2p-view.exe` (or `neo2p-view.app`) and open a recording from the start screen (`Open`, `Open folder...`, recent list, or drag and drop).
 2. Inspect the data: scrub or `Play` through time, switch `Proj` (mean / SD / max), and adjust `Display` contrast and colours.
-3. Click `Pre-processing` → `Compute` to run motion correction and view the corrected movie.
+3. Click `Pre-processing` → `Compute` to measure motion, or `Load saved` to view shifts already measured in `Signal Extraction`.
 4. Open `Signal Extraction`, verify frame rate and decay time (`tau`) — or use **Quick config...** / a preset — and click `Run` (or `Auto-optimize and re-run`).
 5. Curate the detected ROIs alongside their traces. Results are saved in suite2p format under `neo2p/plane<k>/` beside the recording.
 
+To reuse the main viewer's shifts without measuring again, choose `Registration` → `Viewer cache` in `Signal Extraction`. The recording order, plane split and scan correction must match, and the table must cover the selected planes. To match a different scan correction, use `Scan phase` → `Load` in the viewer to open the run's `scan_calibration.json`, check `Apply scan correction`, then click `Load saved`. For joined recordings the main viewer supports sharing shifts in raw coordinates only.
+
+`Auto` measures if no suitable table is available. `Measure` always recomputes. During measurement the progress bar and log show reference preparation, then the completed count and percentage.
+
 Workflow helpers in `Signal Extraction`:
 
-- **Quick config...**: Place the target-diameter circle on the maximum/mean projection, choose an indicator timescale, frame rate, and target structure (soma, dendrite, axon boutons, or 1p — detection tuning only, not a 1p registration pipeline), review the exact parameter diff, and apply or save as a preset.
+- **Quick config...**: Choose the recordings to join (with **Select all**), place the target-diameter circle on the maximum/mean projection, choose an indicator timescale, frame rate, target structure (soma, dendrite, axon boutons, or 1p — detection tuning only, not a 1p registration pipeline) and detector, review the exact parameter diff, and click **Use this configuration** (optionally saving it as a preset). Before `Run` can start, every recording checked is checked for its scan direction and the correction calibrated; while that runs, the line under `Run` says what it is waiting for (or why it cannot start).
+  - For `normal (soma)`, switching to neoSoma selects its classifier. Adjusting the ROI diameter with the same detector preserves the current classifier, including Off.
 - **Define area** (between Registration and Detection): `Draw area...` opens the image (the current result's mean/max image, or a 100-frame mean) to draw polygons or rectangles on. ROIs are then looked for only inside them, from the start of the detection; the `margins [px]` of Detection are shown on the same image. No area: the whole image.
 - **Presets (`Save preset...`)**: Store Main / Registration / Detection / Extraction / Deconvolution / Classification settings in `~/.neo2p/presets/<name>.json` (omitting frame rate, output path, and recording-specific files; geometry is saved in µm when pixel size is known). Right-click a custom preset button to overwrite or delete it.
 - **Run history**: Every completed run saves its settings and lightweight results (excluding large movies such as `data.bin`, `binned.npy`, `mov.npy`) to `detection_history/<UTC>/`. Pick an entry from the top-left drop-down to inspect read-only, copy settings to **New run** (**Use these settings**), or restore it (**Restore this result**, automatically backing up the current state as `before-restore`).
+- **Movie** in Signal Extraction plays the registered, unfiltered frames under the ROI outlines. Use the sliders to set playback speed (1–240 fps) and `Average` (1–16 frames). `Auto` restores the saved frame rate up to 30 fps. Averaging uses the current and preceding frames, skips missing samples, and affects only the display. If the recording is offline, Movie and the correlation map can use an unfiltered `data.bin` with a matching `data.bin.run.json`. Keep these files together. Older results without verifiable motion settings or movie provenance may need the original recording or a new run. An imported Suite2p project reads its own `data.bin` directly.
 
 ## Supported data formats
 
@@ -129,11 +135,20 @@ neo2p --run PATH OUTDIR [options]
 
 Each plane (path × channel) is written to `OUTDIR/plane<k>/`.
 
-### NeoSoma: soma-first detection
+### neoSoma (beta)
 
-When active dendrites dominate detection or somata appear as rings around dark nuclei, select **NeoSoma (low SNR)** (`--detector neosoma`) and set `diameter` to the outer soma diameter in px. NeoSoma detects somata in the mean image (including quiet cells) and recovers dim active cells from calcium transients. Tune sensitivity with **NeoSoma threshold** (`--soma-threshold`, default `3.5`). Trace extraction, deconvolution, and classification remain identical to other detectors.
+The [Neurofinder benchmark](docs/benchmark.md#cell-detection-under-added-pmt-noise-v095) compares neoSoma in **Both** and **Auto** modes with Suite2p and CaImAn. Across the eight original recordings, Both matched 51 more annotated cells than Auto and returned 210 more unmatched masks. Mean mask F1 was **0.3576** for Both and **0.3612** for Auto. Both modes used the same evaluation classifier trained on five recordings from other sites. The app’s classifier was trained on all 13 recordings.
 
-If the cell bodies themselves appear darker than the surrounding tissue in the mean image, enable **Detect dark soma cores**. This adds masks for enclosed dark regions of the expected cell size. In the CLI, use `--detector neosoma --soma-dark-cores` with either `--run` or `--detect`. The option is off by default.
+**Signal Extraction → Detection** and **Quick config** default to **neoSoma (beta)** for new runs. Set **diameter** to the outer soma diameter in pixels. Start with **neoSoma threshold** at `3.5`. Higher thresholds favor stronger candidates. **Soma polarity** is **Both** by default: it searches for bright somata and coherent activity, then adds radial contours of dark somata. The bright search also checks rings in the mean and maximum-minus-mean images for simultaneous signals on opposite sides. **Auto** uses the bright search alone unless dark somata dominate the field, where it switches to radial contour detection alone. In a field with many vessels or shadows, that switch can miss most cells. Choose **Bright** or **Dark** to force one branch. The base detector handles movies with fewer than four bins and cases where either diameter is below 5 px or exceeds half the corresponding crop dimension.
+
+Selecting neoSoma also selects its own classifier. **Use neoSoma classifier (beta)** and **Classification → neoSoma (Neurofinder, beta)** control the same model; turn it off there to use another classifier. It uses the ROI shape, local contrast and binned activity to set the initial Cell label at a score of `0.30` or above. The score measures similarity to Neurofinder annotations. Its scale depends on the training set and imaging conditions. Classification preserves every candidate and its fluorescence weights. A lower cutoff recovers more candidates. Check the results on your own recordings. Selecting a different detector restores the previous classifier.
+
+- ROIs drawn with an ellipse or **Magic wand** start as Cell regardless of score. The editor saves a center pixel (`med`) inside the mask and the selected built-in classifier's **Prob** in column 2 of `iscell.npy`. For neoSoma, the editor reconstructs local detection bins during trace extraction and saves `soma_score` in `stat.json`. If the original detection conditions cannot be reproduced, for example with detection-only filters or a mask crossing the detection crop, the score stays unavailable. Prob also stays unavailable with an external classifier or no classifier. Existing ROIs keep their stored values.
+  - `soma_excluded_frames` in `ops.json` records the frames excluded from detection during joint reads. Manual scoring skips those frames while the trace retains all available samples for its own plane. Older results whose original frame selection is unknown have no manual neoSoma score.
+- **Apply neoSoma** changes labels for all scored ROIs in this plane, including manual label edits. It preserves the original Prob column and skips unscored ROIs. Use **Show advanced features** to inspect SomaScore, within-plane review priority (SomaReview) and motion-related activity (MotionR2). NeoProb remains a separate review tool.
+- `stat.json` retains `soma_score`, optional `soma_motion_r2` and any `soma_outline_extra` pixels as full-image `[y,x]` pairs. The display shows additional pixels faintly. Fluorescence, neuropil and `stat.npy` use only the weighted `ypix`, `xpix`, `lam` mask.
+- The results panel and the run report (`run.txt`) show the polarity used on each plane, as `auto -> dark` when Auto chose it. `ops.json` and `detect.json` record `soma_polarity_used`, the model ID in `soma_score_model` and its initial threshold in `soma_score_default_cut`.
+- `--run` and `--detect` default to neoSoma. Use `--detector suite2p` for the previous detector or `--soma-polarity auto|bright|dark` to change neoSoma’s default polarity (`both`). `--run` with neoSoma uses `--classifier builtin:neosoma` unless another classifier is given; `--extract` takes it with a scored neoSoma `stat.json`. The model is built in and runs on the CPU.
 
 ### Output files (`OUTDIR/`)
 
@@ -162,9 +177,9 @@ Main `--run` options (defaults in brackets):
 | `--preset rcamp3`, `--preset jgcamp7f` | Indicator presets (resets earlier options) |
 | `--bin N`, `--nbins N` | Detection bin length [max(T / nbins, tau × fs)], up to [5000] bins |
 | `--diameter D`, `--spatial-scale N`, `--threshold S` | Detection settings [12 px, estimated, 1]; for NeoSoma, `D` is outer soma diameter |
-| `--detector suite2p\|lccd\|hybrid\|neosoma` | Detector [suite2p]; `hybrid` adds non-overlapping LCCD ROIs; `neosoma` prioritizes somata |
-| `--lccd-threshold Z`, `--soma-threshold Z` | Candidate threshold for LCCD / NeoSoma [3.5]. NeoSoma scores bright somata, activity peaks and dark somata in robust Z units. |
-| `--soma-dark-cores` | Include dark cell bodies in NeoSoma detection [off] |
+| `--detector suite2p\|lccd\|hybrid\|neosoma` | Detector [neosoma]. `hybrid` adds non-overlapping LCCD ROIs. `neosoma` prioritizes somata. |
+| `--lccd-threshold Z`, `--soma-threshold Z` | Candidate thresholds for LCCD and neoSoma [3.5] |
+| `--soma-polarity auto\|bright\|dark\|both` | neoSoma polarity [both]. The older `--soma-dark-cores` selects `both`. |
 | `--optimize`, `--optimize-trials N`, `--optimize-bins N` | Tune detection on one plane before running [off; all trials; up to 1000 bins] |
 | `--denoise` | suite2p PCA denoising before detection [off] (Suite2p and Hybrid Suite2p pass only) |
 | `--high-pass N` | Temporal high-pass window for detection, in bins [100] |
@@ -173,7 +188,7 @@ Main `--run` options (defaults in brackets):
 | `--xbin N` | Average every N columns along x after motion correction |
 | `--auto` | Estimate cell size from the mean image and set diameter, spatial scale, `spatial_hp_detect`, and minimum ROI size |
 | `--min-size UM` | Mark ROIs smaller than this diameter as non-cells |
-| `--classifier FILE` | Classifier [`neo2p_classifier.json` beside exe, else `~/.neo2p`, else built-in suite2p default] |
+| `--classifier FILE\|builtin:suite2p\|builtin:neosoma` | Classifier [neoSoma: `builtin:neosoma`; otherwise `neo2p_classifier.json` beside exe, else `~/.neo2p`, else built-in suite2p default] |
 | `--rois FILE` | Extract traces for given ROIs instead of running detection |
 | `--join PATH2`, `--depth N` | Process multiple recordings as one session |
 | `--data-bin` | Also write a suite2p `data.bin` registered binary |
@@ -187,7 +202,7 @@ Other commands: `--export` (TIFF export), `--align` (cross-day alignment), `--ro
 
 ## Cell classifier
 
-suite2p's default classifier is built in and used when no external classifier file is found. To use another suite2p classifier (e.g., `classifier_user.npy`), convert it once with Python (`numpy` only):
+With `--detector suite2p`, the built-in suite2p classifier is used when no external classifier file is found. To use another suite2p classifier (e.g., `classifier_user.npy`), convert it once with Python (`numpy` only):
 
 ```
 python tools/suite2p_classifier.py <suite2p>/classifiers/classifier.npy neo2p_classifier.json
@@ -279,7 +294,7 @@ neo2p is an independent C++ codebase; only functional detection and downstream e
 
 If you use neo2p in your research, please cite this repository (`CITATION.cff`):
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.4). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.5). https://github.com/rysk-t/neo2p (2026).
 
 We also recommend citing the methods used in your pipeline:
 

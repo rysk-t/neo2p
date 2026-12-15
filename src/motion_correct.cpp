@@ -2402,10 +2402,10 @@ void PlaneCorrector::registrationImage(const Frame& f, std::vector<int16_t>& out
 }
 
 #if !defined(NEO2P_HAVE_MKL) && !defined(NEO2P_HAVE_VDSP)
-// Cache-tiled upper-triangular float SYRK (G = Z * Z^T, Z is n x m row-major) using the same 4x4x8 vectorizable
-// accumulation pattern as linalg.cpp's gram() when MKL / Accelerate BLAS is absent.
+// Upper-triangular float SYRK (G = Z * Z^T). As in la::gram, a 3 x 3 tile
+// keeps the nine accumulators and six input vectors in AVX2 registers.
 static void syrkUpperFloat(const float* __restrict Z, int n, size_t m, float* __restrict G) {
-    constexpr int T = 4, V = 8, P = 512;
+    constexpr int T = 3, V = 8, P = 512;
     std::fill(G, G + size_t(n) * size_t(n), 0.f);
     for (size_t p0 = 0; p0 < m; p0 += P) {
         const size_t p1 = std::min(m, p0 + P);

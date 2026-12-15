@@ -2,6 +2,8 @@
 // Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE; third parties: NOTICE.md).
 
 #include "stat_io.h"
+#include "finite_bits.h"
+#include "soma_model.h"
 #include "shape.h"
 
 #include <cstdint>
@@ -18,6 +20,19 @@ namespace neo2p {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
+
+void addSomaMetadata(json& metadata, SomaPolarity used, const std::vector<uint8_t>& frameRead) {
+    metadata["soma_polarity_used"] = somaPolarityName(used);
+    metadata["soma_score_model"] = soma_model::identifier;
+    metadata["soma_score_default_cut"] = soma_model::threshold;
+    // A joint read may fail because a different plane is missing. An empty array explicitly
+    // means every frame in the bins was used. Standalone detection has no frame history.
+    if (!frameRead.empty()) {
+        const size_t total = metadata.at("bin").get<size_t>() * metadata.at("nbinned").get<size_t>();
+        auto& skipped = metadata["soma_excluded_frames"] = json::array();
+        for (size_t t = 0; t < total; ++t) if (!frameRead.at(t)) skipped.push_back(t);
+    }
+}
 
 namespace {
 
@@ -185,6 +200,10 @@ bool writeStatJson(const fs::path& file, const std::vector<RoiStat>& stat, std::
                      {"solidity", s.solidity},
                      {"manual", s.manual}});
         if (!s.type.empty()) a.back()["type"] = s.type;  // 
+        if (!s.somaOutlineExtra.empty()) a.back()["soma_outline_extra"] = s.somaOutlineExtra;
+        if (core::finiteBits(s.somaScore) && s.somaScore >= 0 && s.somaScore <= 1) a.back()["soma_score"] = s.somaScore;
+        if (core::finiteBits(s.somaMotionR2) && s.somaMotionR2 >= 0 && s.somaMotionR2 <= 1)
+            a.back()["soma_motion_r2"] = s.somaMotionR2;
     }
     if(!checkRunFile(file,err))return false;
     std::ofstream o(ioPath(file), std::ios::binary | std::ios::trunc);
@@ -219,6 +238,9 @@ bool readStatJson(const fs::path& file, std::vector<RoiStat>& stat, std::string&
             s.npixNorm = float(num("npix_norm", 0.0)), s.npixNormNoCrop = float(num("npix_norm_no_crop", 0.0));
             s.snr = float(num("snr", 0.0)), s.skew = float(num("skew", 0.0)), s.std = float(num("std", 0.0));
             s.manual = q.value("manual", false);
+            if (q.contains("soma_outline_extra")) q.at("soma_outline_extra").get_to(s.somaOutlineExtra);
+            s.somaScore = num("soma_score", std::numeric_limits<double>::quiet_NaN());
+            s.somaMotionR2 = num("soma_motion_r2", std::numeric_limits<double>::quiet_NaN());
             if (q.contains("type") && q["type"].is_string()) s.type = q["type"].get<std::string>();
             for (auto [key, v] : {std::pair<const char*, double*>{"roughness", &s.roughness}, {"solidity", &s.solidity}})
                 if (q.contains(key) && q[key].is_number()) *v = q[key].get<double>();  // null (NaN) or missing: not computed

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -13,6 +14,9 @@
 #include "detect.h"
 
 namespace neo2p {
+
+// Record the model even when another classifier supplies the initial Cell labels.
+void addSomaMetadata(nlohmann::json& metadata, SomaPolarity used, const std::vector<uint8_t>& frameRead = {});
 
 // Every ROI's roughness and solidity (RoiStat) from its pixels, the pixels umY x umX µm (1 x 1: unknown); only those
 // not computed yet unless all.

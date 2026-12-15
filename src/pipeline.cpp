@@ -10,6 +10,7 @@
 #include "signal_settings.h"
 #include "detection_history.h"
 #include "run_artifacts.h"
+#include "run_folders.h"
 #include "run_path.h"
 #include <optional>
 
@@ -112,7 +113,8 @@ json detectJson(const DetectOptions& d) {
     if (d.method == DetectMethod::NeoSoma) {
         result["detector"] = detectMethodName(d.method);
         result["soma_threshold"] = d.somaThreshold;
-        result["soma_dark_cores"] = d.somaDarkCores;
+        result["soma_polarity"] = neo2p::somaPolarityName(d.somaPolarity);
+        result["soma_dark_cores"] = d.somaPolarity == neo2p::SomaPolarity::Both;
         result["soma_tau_bins"] = d.somaTauBins;
         result["soma_crop"] = false;
     }
@@ -237,11 +239,11 @@ public:
         return ok && !f_.fail();
     }
     // Put in place as `to` (an earlier one replaced).
-    bool place(const fs::path& to, std::error_code& e) {
-        if (!close()) return false;
-        neo2p::renameRunEntry(path_, to, e, true);
-        if (!e) path_.clear();
-        return !e;
+    bool place(const fs::path& to, const std::string& runId, int plane, const std::atomic<bool>& cancel, std::string& err) {
+        if (!close()) return err = "Cannot close data.bin", false;
+        if (!publishRunMovie(path_, to, runId, plane, cancel, err)) return false;
+        path_.clear();
+        return true;
     }
 
 private:
@@ -359,8 +361,16 @@ bool pcaDenoise(std::vector<float>& mov, int nb, int Ly, int Lx, int block, int 
             const double my = (Lyb - 1) / 2.0 - 2 * sig, mx = (Lxb - 1) / 2.0 - 2 * sig;
             mask[size_t(y) * Lxb + x] = 1 / (1 + std::exp((cy - my) / sig)) * (1 / (1 + std::exp((cx - mx) / sig)));
         }
-    std::vector<double> rec(size_t(nb) * px, 0.0), norm(px, 0.0);
+    // Blocks arrive in y order. Only one block height of partially reconstructed
+    // rows is live, even when a wave of workers crosses a block-row boundary.
     const int n = Lyb * Lxb, nblk = ny * nx;
+    const size_t stripe = nblk == 1 ? 0 : size_t(Lyb) * Lx;
+    std::vector<double> rec(size_t(nb) * stripe, 0.0), norm(px, 0.0);
+    for (int y0 : ys)
+        for (int x0 : xs)
+            for (int y = 0; y < Lyb; ++y)
+                for (int x = 0; x < Lxb; ++x)
+                    norm[size_t(y0 + y) * Lx + x0 + x] += mask[size_t(y) * Lxb + x];
     // The blocks in waves of one per thread (2026-11-14), each with its own buffers, put back together in the blocks'
     // order: the same result as one block after another, whatever the threads. The buffers' size bounds the threads.
     struct Work {
@@ -445,32 +455,50 @@ bool pcaDenoise(std::vector<float>& mov, int nb, int Ly, int Lx, int block, int 
             }
         });
         if (failed) throw std::bad_alloc();
-        for (int i = 0; i < cnt; ++i) {
-            const int y0 = ys[size_t((b0 + i) / nx)], x0 = xs[size_t((b0 + i) % nx)];
-            const std::vector<double>& R = work[size_t(i)].R;
-            for (int y = 0; y < Lyb; ++y)
-                for (int x = 0; x < Lxb; ++x) {
-                    const double m = mask[size_t(y) * Lxb + x];
-                    norm[size_t(y0 + y) * Lx + size_t(x0 + x)] += m;
-                }
+        if (cancel && cancel->load()) return false;
+        if (nblk == 1) {
+            // No overlap or accumulation buffer. Keep the taper arithmetic for identical rounding.
+            const auto& R = work.front().R;
             for (int t = 0; t < nb; ++t)
-                for (int y = 0; y < Lyb; ++y) {
-                    double* dst = rec.data() + size_t(t) * px + size_t(y0 + y) * Lx + x0;
-                    const double* src = R.data() + size_t(t) * n + size_t(y) * Lxb;
-                    for (int x = 0; x < Lxb; ++x) dst[x] += src[x] * mask[size_t(y) * Lxb + x];
-                }
+                for (size_t p = 0; p < px; ++p)
+                    mov[size_t(t) * px + p] = float(R[size_t(t) * px + p] * mask[p] / norm[p] + mean[p]);
+            break;
         }
+        // Reassemble independent frames in parallel, preserving block order within each.
+        const int lanes = std::min(W, nb);
+        pool.run(lanes, [&](int lane) {
+            for (int t = lane; t < nb; t += lanes) {
+                double* rows = rec.data() + size_t(t) * stripe;
+                for (int i = 0; i < cnt; ++i) {
+                    const int by = (b0 + i) / nx, bx = (b0 + i) % nx;
+                    const int y0 = ys[size_t(by)], x0 = xs[size_t(bx)];
+                    const double* blockData = work[size_t(i)].R.data() + size_t(t) * n;
+                    for (int y = 0; y < Lyb; ++y) {
+                        double* dst = rows + size_t((y0 + y) % Lyb) * Lx + x0;
+                        const double* src = blockData + size_t(y) * Lxb;
+                        for (int x = 0; x < Lxb; ++x) dst[x] += src[x] * mask[size_t(y) * Lxb + x];
+                    }
+                    if (bx + 1 != nx) continue;
+                    // Future blocks cannot read or contribute to rows before the next start.
+                    const int end = by + 1 < ny ? ys[size_t(by + 1)] : Ly;
+                    for (int y = y0; y < end; ++y) {
+                        double* row = rows + size_t(y % Lyb) * Lx;
+                        const size_t p = size_t(y) * Lx;
+                        float* dst = mov.data() + size_t(t) * px + p;
+                        for (int x = 0; x < Lx; ++x) dst[x] = float(row[x] / norm[p + x] + mean[p + x]);
+                        if (y < Ly - Lyb) std::fill_n(row, Lx, 0.0);  // only if the row will be reused
+                    }
+                }
+            }
+        });
     }
-    if (cancel && cancel->load()) return false;
-    for (int t = 0; t < nb; ++t)
-        for (size_t i = 0; i < px; ++i) mov[size_t(t) * px + i] = float(rec[size_t(t) * px + i] / norm[i] + mean[i]);
-    return true;
+    return !cancel || !cancel->load();
 }
 
 bool pcaDenoise(std::vector<float>& mov, int nb, int Ly, int Lx, int block, int threads, bool ownOnly,
                 const std::atomic<bool>* cancel) {
     try {
-        return pcaDenoise(mov, nb, Ly, Lx, block, threads, ownOnly, nullptr, 1024u << 20, false, cancel);
+        return pcaDenoise(mov, nb, Ly, Lx, block, threads, ownOnly, nullptr, pcaWorkspaceBudget(), false, cancel);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -483,6 +511,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 bool runPipeline(const std::vector<Member>& session, const RunOptions& opt, const fs::path& output, std::vector<PlaneOutput>& out,
                  std::string& report, std::string& err, const std::atomic<bool>& cancel, std::atomic<int>* progress,RunArtifacts* transaction,
                  json* pendingHistory) {
+    if (opt.classifier == kSomaClassifier && opt.detect.method != DetectMethod::NeoSoma && opt.rois.empty())
+        return err = "Select the neoSoma detector to use its classifier", false;
     // A failure on the way (memory for the frames, which the motion pass's workers pass on; 2026-11-26) as the
     // run's error.
     try {
@@ -658,25 +688,28 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     MotionSelection autoSelected;
     if (o.motion == RunOptions::kAuto) {
         std::string why;
-        const auto sameMeasurement=[&](const decltype(measuring)& a){
-            const auto& b=measuring;
-            if(a.nonrigid!=b.nonrigid||a.refFrames!=b.refFrames||a.channel!=b.channel||a.adZero!=b.adZero||a.suite2p!=b.suite2p||
-               a.whiten!=b.whiten||a.smoothSigma!=b.smoothSigma||a.passes!=b.passes||a.maxRigid!=b.maxRigid||a.maxBlock!=b.maxBlock||
-               spreadReference(a,T,false)!=spreadReference(b,T,false))return false;
-            return !b.nonrigid||(a.block==b.block&&a.blockH==b.blockH);
+        const auto reusable=[&](bool cacheOnly,std::string& reason){
+            if(!artifacts.previous.motion(session,which,scanId,{},autoSelected,reason,o.interpolation,cacheOnly))return false;
+            if(!sameMotionMeasurement(autoSelected.table->opt,measuring,T))
+                return reason="measured with other settings: "+u8(autoSelected.file),false;
+            if(needFullPrecision&&!autoSelected.table->fullPrecision)
+                return reason="not saved at full precision: "+u8(autoSelected.file),false;
+            return true;
         };
-        if(!artifacts.previous.motion(session,which,scanId,{},autoSelected,why,o.interpolation)){}
-        else if(!sameMeasurement(autoSelected.table->opt))why="measured with other settings: "+u8(autoSelected.file);
-        else if(needFullPrecision&&!autoSelected.table->fullPrecision)why="not saved at full precision: "+u8(autoSelected.file);
-        else why.clear(),motionMode=RunOptions::kFile;
-        if(motionMode!=RunOptions::kFile){
+        // Old result references can disagree with the current scan or settings.
+        // Auto can still use a matching Compute, while File stays authoritative.
+        std::string cacheWhy;
+        if(reusable(false,why)||(gui&&autoSelected.source!=MotionFileSource::RecordingCache&&reusable(true,cacheWhy)))
+            motionMode=RunOptions::kFile;
+        else {
             report+="motion Auto: measuring ("+why+")\n";
             motionMode=RunOptions::kMeasure,autoSelected={};
         }
     }
-    if (motionMode == RunOptions::kFile) {
+    if (motionMode == RunOptions::kFile || motionMode == RunOptions::kCache) {
         MotionSelection selected=std::move(autoSelected);
-        if(!selected.table&&!artifacts.previous.motion(session,which,scanId,o.preprocessing.motionFile.empty()?o.mcFile:o.preprocessing.motionFile,selected,err,o.interpolation))return false;
+        if(!selected.table&&!artifacts.previous.motion(session,which,scanId,o.preprocessing.motionFile.empty()?o.mcFile:o.preprocessing.motionFile,
+                                                       selected,err,o.interpolation,motionMode==RunOptions::kCache))return false;
         if(o.motion==RunOptions::kAuto)report+="motion Auto: the saved table measured with the same settings and scan values reused\n";
         const auto& f=selected.file;
         mt=std::move(selected.table);
@@ -688,7 +721,12 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         // The loaded table can live in a mutable recording cache or be
         // supplied explicitly. The result must name the frozen table used.
         motionUsed=artifacts.file("motion.json",err);
-        if(motionUsed.empty()||!mt->save(motionUsed,err,true,motionRecordingFingerprint(session)))return false;
+        mt->recordingFingerprint=motionRecordingFingerprint(session);
+        if(motionUsed.empty()||!mt->save(motionUsed,err,true))return false;
+        if(gui&&o.motion==RunOptions::kAuto&&selected.source!=MotionFileSource::RecordingCache){
+            artifacts.motionForViewer=mt;
+            artifacts.fillMissingCacheOnly=true;
+        }
         report += "motion correction: " + u8(f.filename()) + fmt(" (%s%s)\n", mt->opt.nonrigid ? "nonrigid" : "rigid",
                                                                   mt->planes.size() > size_t(r.planes) ? ", lanes apart" : "");
     } else if (motionMode == RunOptions::kMeasure) {
@@ -701,17 +739,26 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         // always records the exact applied shifts, irrespective of mode.
         mt->fullPrecision=needFullPrecision;
         motion::ThreadPool mpool(o.threads);
+        // measureLanes processes all lanes together per (t,z). The scan-corrected
+        // chain visits each lane separately, once per frame and pass.
+        const int64_t perPath = int64_t(T) * std::max(1, measuring.passes) * (floatScan ? std::max(1, int(lanes.size())) : r.Z);
+        const bool countable = perPath <= std::numeric_limits<int>::max() / int(need.size());
+        if (o.stage) o.stage("Motion correction", countable ? int(perPath) * int(need.size()) : 0, 0);
+        std::atomic<int> localDone{0};
+        auto& done = progress && o.stage && countable ? *progress : localDone;
+        done = 0;
+        int pathIndex = 0;
         for (int s : need) {
             const auto t1 = Clock::now();
             std::vector<PlaneMotion> pm;
             std::string e2;
-            std::atomic<int> done{0};
             auto get = [&session, &readers, s](int t, int z, Frame& f) {
                 const Member& m = memberAt(session, t);
                 return readers.planeFrame(*m.r, t - m.t0, z, s, f);
             };
-            const bool measured=floatScan?chain.measure(s,mt->opt,lanes,mpool,pm,cancel,e2):
+            const bool measured=floatScan?chain.measure(s,mt->opt,lanes,mpool,pm,cancel,e2,&done):
                 measureLanes(s,T,r.Z,false,mt->opt,lanes,get,mpool,pm,cancel,done,e2);
+            if (!cancel && countable) done = ++pathIndex * int(perPath);  // include a skipped path
             if (!measured) {
                 if (cancel) return err = "Canceled", false;
                 report += fmt("path %d: motion not measured (%s)\n", s, e2.c_str());
@@ -724,7 +771,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         report += fmt("motion correction measured for %zu paths (%s%s, block %s px%s) in %.1f s\n", need.size(), mt->opt.nonrigid ? "nonrigid" : "rigid",
                       lanes.size() > 1 ? ", lanes apart" : "", mt->opt.blockPx().c_str(), joined ? ", one reference for every recording" : "", since(m0));
         motionUsed=artifacts.file("motion.json",err);
-        if(motionUsed.empty()||!mt->save(motionUsed,err,true,motionRecordingFingerprint(session)))return false;
+        mt->recordingFingerprint=motionRecordingFingerprint(session);
+        if(motionUsed.empty()||!mt->save(motionUsed,err,true))return false;
         artifacts.firstAlias(motionUsed,motionName,true);
     } else {
         report += "motion correction: none (skipped: Registration None, the frames used as recorded)\n";  // 
@@ -740,6 +788,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             motionWarnings.emplace(k,warning);report+=warning+"\n";std::cerr<<warning<<std::endl;
         }
     }
+    if(gui&&motionMode==RunOptions::kMeasure&&motionWarnings.empty())artifacts.motionForViewer=mt;
     const double motionS = since(m0);
     if(rawExtract&&mt&&mt->opt.interpolation==motion::Interpolation::Bicubic)return err="Raw-coordinate extraction is not supported with bicubic motion; use registered extraction",false;
     if(floatScan)report+="motion "+chain.takeReadTiming();
@@ -1045,6 +1094,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 
     if (o.detect.method == DetectMethod::NeoSoma) o.detect.somaTauBins = o.tau * fs / bin;
 
+    // GUI runs already own the plane rollback. Keep CLI movie rollback alive until every
+    // writer below has closed, including on errors after some planes have finished.
+    std::optional<run_detail::RunFolders> movieFolders;
     // The ROIs given, per plane
     std::vector<PlaneRun> runs(static_cast<size_t>(P));
     for (int q = 0; q < P; ++q) runs[size_t(q)].k = which[size_t(q)];
@@ -1214,6 +1266,15 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     // The pre-denoise noise references, allocated before any file is opened or emptied
     for (PlaneRun& p : runs)
         if(rawNoiseGuard&&p.given.empty())p.rawNoise=std::make_unique<BinnedDetectionNoise>(nb,px,o.detect.highpassTime);
+    // A locked data.bin must fail before any old image, trace or ROI is overwritten.
+    if (!gui && o.dataBin) {
+        movieFolders.emplace(report,err,true);
+        if (!movieFolders->output(outDir)) return false;
+        for (int k : which) {
+            fs::path dir;
+            if (!movieFolders->plane(k,dir)) return false;
+        }
+    }
     // The files, opened before the pass
     for (PlaneRun& p : runs) {
         fs::create_directories(p.dir, ec);
@@ -1498,14 +1559,12 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         bool placed = false;
         auto placeBin = [&] {
             if (!o.dataBin || placed) return true;
-            std::error_code e;
-            placed = p.bin.place(binPath, e);
-            if (!placed) err = "Cannot place data.bin (open in suite2p or another app?): " + u8(binPath);
+            placed = p.bin.place(binPath, artifacts.id(), k, cancel, err);
             return placed;
         };
         auto unplaceBin = [&] {
             std::error_code e;
-            if (placed) neo2p::removeRunEntry(binPath, e), err += e ? " (could not remove data.bin: mismatched with previous ops; delete it before extracting again)" : " (data.bin was removed: run extraction again)";
+            if (placed) neo2p::removeRunMovie(binPath, e), err += e ? " (could not remove data.bin: mismatched with previous ops; delete it before extracting again)" : " (data.bin was removed: run extraction again)";
         };
         std::vector<float> mean(px, 0.f);
 
@@ -1642,7 +1701,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                                  {"circular_neuropil", false}};
             ops["dcnv_preprocess"] = {{"baseline", "maximin"}, {"win_baseline", ex.winBaseline}, {"sig_baseline", ex.sigBaseline}, {"prctile_baseline", 8.0}};
         } else if (neo2p::runPathExists(binPath, ec)) {
-            neo2p::removeRunEntry(binPath, ec);
+            neo2p::removeRunMovie(binPath, ec);
             if (ec) report += fmt("plane%d: an earlier data.bin could not be removed (in use?): %s\n", k, u8(binPath).c_str());
         }
         bool classifierWritten=false;
@@ -1766,6 +1825,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 if (!detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, Wo, dop, det, err, &cancel, blocks, rawNoise.empty()?nullptr:&rawNoise)) return err = ps.name + ": " + err, false;
                 if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
                 ops["detection_limit_reached"]=det.limitReached;
+                if (dop.method == DetectMethod::NeoSoma) addSomaMetadata(ops, det.somaPolarityUsed, p.there);
                 if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
                 if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
                 if(rawSelected)useDetectionScale(det,rawScale);
@@ -1852,7 +1912,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                         {"rois", po.rois},
                         {"cells", po.cells},
                         {"source", !p.given.empty() ? "given (--rois)" :
-                                   o.detect.method == DetectMethod::NeoSoma ? "detected (NeoSoma, low SNR)" :
+                                   o.detect.method == DetectMethod::NeoSoma ? "detected (neoSoma)" :
                                    o.detect.method == DetectMethod::Lccd ? "detected (LCCD)" :
                                    o.detect.method == DetectMethod::Hybrid ? "detected (Suite2p + LCCD)" :
                                    "detected (suite2p 1.1 sparsery)"},
@@ -1887,7 +1947,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             if (p.given.empty()) {  // suite2p's scale: the 50 strongest peaks' vote
                 sc = fmt(", spatial scale %d px", det.spatscalePix);
                 if (o.detect.method == DetectMethod::NeoSoma) {
-                    sc += " (NeoSoma diameter)";
+                    sc += " (NeoSoma diameter), polarity " + somaPolarityReport(o.detect.somaPolarity, det.somaPolarityUsed);
                 } else if (o.detect.method == DetectMethod::Lccd) {
                     sc += " (LCCD diameter)";
                 } else if (o.detect.method == DetectMethod::Hybrid) {
@@ -1946,7 +2006,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         history={{"program", gui?"neo2p-view":"neo2p"},
                                       {"settings", [&]{auto s=signalSettings(o,o.nbins,o.xbin);
                                           s["fs"]=o.fs;s["keepBinned"]=o.keepBinned;s["writeBin"]=o.dataBin;
-                                          s["registration"]={{"mode",o.motion==RunOptions::kNone?3:o.motion==RunOptions::kFile?2:o.motion==RunOptions::kAuto?0:1},
+                                          s["registration"]={{"mode",o.motion==RunOptions::kNone?3:o.motion==RunOptions::kFile?2:o.motion==RunOptions::kAuto?0:o.motion==RunOptions::kCache?4:1},
                                               {"nonrigid",o.mc.nonrigid},{"block",o.mc.side()},{"blockUm",o.mc.blockUm},
                                               {"interpolation",o.interpolation?int(*o.interpolation):-1}};
                                           return s;}()},
@@ -1962,7 +2022,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                                       {"threads", o.threads},
                                       {"planes", std::move(historyPlanes)}};
     }
-    return true;
+    return !movieFolders || movieFolders->keep();
 }
 
 }  // namespace neo2p

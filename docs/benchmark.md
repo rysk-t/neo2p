@@ -1,6 +1,8 @@
 # Benchmark
 
-Measured on 2026-12-08 and 09 with neo2p v0.9.0 (the Windows download) on two public recordings and one Windows PC. Each time is the median of three runs (the file cache warm), all cores, unless said otherwise.
+The [cell detection benchmark](#cell-detection-under-added-pmt-noise-v095) compares mask accuracy on eight Neurofinder recordings. The timing benchmarks below use two other recordings.
+
+Unless specified otherwise, we measured processing times on 2026-12-08 and 09 with neo2p v0.9.0 (the Windows download) on one Windows PC. Each time is the median of three runs with the file cache warm and all cores available.
 
 ## The recordings
 
@@ -176,6 +178,67 @@ A stage too short to see at the chart's scale (spike deconvolution and classific
 - The stages: `python tools/bench_stages.py FOLDER WORK --fs 7.65 --neo2p PATH/neo2p --classifier PATH/neo2p_classifier.json` in the same environment (torch with CUDA), the classifier being suite2p's converted by `tools/suite2p_classifier.py`; every step's times go to `WORK/stages.json`, and a step already there is not run again.
 - The charts in `docs/images/` summarize the measurements in the tables above (`python tools/plot_benchmark.py`).
 - The three tools: `python tools/bench_mc3.py --tool neo2p|suite2p|caiman FOLDER WORK --fs FS [--neo2p PATH/neo2p] [--caiman-procs 14 --splits 14]`, neo2p and suite2p in suite2p 1.1.0's environment and CaImAn in its own, `CAIMAN_TEMP` set to WORK (CaImAn writes its corrected movie there). Each run writes `WORK/result.json`; `python tools/plot_mc3.py ROOT --raw r1=... --raw r2=...` draws `docs/images/benchmark_mc3_*.svg` from `ROOT/r1` and `ROOT/r2` (one folder per round and tool, `r<round>_<tool>`).
+
+## Cell detection under added PMT noise (v0.9.5)
+
+**Both**, the current neoSoma default, found more annotated cells than **Auto**, the original v0.9.5 default. On the eight original movies, Both matched 961 of 2,658 annotations and returned 1,941 unmatched masks. Auto matched 910 and returned 1,731 unmatched masks. Mean recall rose from 39.7% to 41.5% and mean precision fell from 35.3% to 33.5%.
+
+At 4× added shot noise, mean mask F1 was **0.2986 for Both and 0.2990 for Auto**. Each setting outscored Suite2p and CaImAn on all eight recordings at this level. Recall fell to 24.7% for Both and 23.0% for Auto. The curves show Both alongside the other detectors. The table and mask counts also include Auto.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/benchmark_cells_noise_dark.svg">
+  <img src="images/benchmark_cells_noise.svg" alt="Mean mask F1 from the original movies to 4× added shot noise. neoSoma (Both) falls from 0.358 to 0.299, Suite2p from 0.343 to 0.143 and CaImAn from 0.314 to 0.212.">
+</picture>
+
+Each cell gives **mean mask F1** followed by the percentage of that setting’s original F1 retained. Retention measures the change in the average score. It does not track individual cells.
+
+| Added noise | neoSoma (Both) | neoSoma (Auto) | Suite2p | CaImAn |
+|---|---:|---:|---:|---:|
+| 0 (original) | 0.3576 (100.0%) | 0.3612 (100.0%) | 0.3425 (100.0%) | 0.3135 (100.0%) |
+| 0.5× | 0.3624 (101.3%) | 0.3675 (101.7%) | 0.3418 (99.8%) | 0.3122 (99.6%) |
+| 1× | 0.3552 (99.3%) | 0.3591 (99.4%) | 0.3218 (93.9%) | 0.3152 (100.5%) |
+| 1.5× | 0.3475 (97.2%) | 0.3508 (97.1%) | 0.2904 (84.8%) | 0.3147 (100.4%) |
+| 2× | 0.3457 (96.7%) | 0.3471 (96.1%) | 0.2587 (75.5%) | 0.3068 (97.9%) |
+| 3× | 0.3283 (91.8%) | 0.3308 (91.6%) | 0.2067 (60.4%) | 0.2476 (79.0%) |
+| 4× | 0.2986 (83.5%) | 0.2990 (82.8%) | 0.1432 (41.8%) | 0.2120 (67.6%) |
+
+[Download the scores, precision, recall and mask counts (CSV)](benchmark_cells.csv)
+
+**How to read the curves.** Each point averages the F1 scores of eight recordings, giving each recording equal weight. We used the original movie once and averaged three noise draws per recording at each other level. Shading spans the lowest and highest eight-recording means across draws. F1 can rise slightly above its baseline when fewer unmatched detections offset a loss in matches.
+
+<details>
+<summary>Ground truth and detections at all seven noise levels</summary>
+
+Each panel uses the same area per mask. The left circle represents all 2,658 annotated cells (GT). The right circle represents the masks selected by the method. Their overlap counts one-to-one matches. Counts are totals over recordings, averaged over draws and rounded. Unmatched detections can include unannotated cells and masks that only partly overlap an annotation.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/benchmark_cells_overlap_dark.svg">
+  <img src="images/benchmark_cells_overlap.svg" alt="Missed annotations, matches and unmatched detections for every setting and noise level. At 4×, neoSoma matched 538 masks with Both and 486 with Auto, Suite2p matched 174 and CaImAn 336. Counts for every panel are in the CSV.">
+</picture>
+
+</details>
+
+### Recordings and scoring
+
+We used 13 labeled [Neurofinder training recordings](https://github.com/codeneuro/neurofinder#datasets). We selected the original detector settings on the movies from UCL (01), Columbia (03) and Harvard (04). We then reran neoSoma with polarity fixed to Both, keeping the other settings and inputs unchanged. The evaluation set comprised eight Janelia recordings (00.00–00.05 and 02.00–02.01). Each method received the same registered movies in approximately one-second bins and a single diameter per recording, the median equivalent circular diameter of the GT masks.
+
+We matched selected masks to GT masks one to one at pixel intersection over union (IoU) ≥ 0.50, maximizing the number of matches and breaking ties by total IoU. For each recording and draw, F1 equals twice the match count divided by the sum of the selected and annotated mask counts. For neoSoma we scored the full detection contour, including the extra outline pixels that carry no fluorescence weight.
+
+### Detector and classifier settings
+
+Detector settings and selection thresholds stayed fixed across noise levels. We trained the evaluation classifiers for neoSoma and Suite2p on original and simulated movies from the five recordings at the three development sites. **Both and Auto used the same neoSoma classifier, trained on Auto candidates.** The app’s bundled classifier was trained on all 13 recordings and was excluded from this evaluation. CaImAn used its bundled CNN throughout.
+
+Auto selected the bright and activity search on every evaluation movie. Both also searched for dark contours. These recordings therefore do not test fields where Auto would switch to dark contours alone.
+
+| Method | Candidate generation | Selection |
+|---|---|---|
+| neoSoma (beta), v0.9.5 | Both or Auto polarity, threshold 3.5, decay 1 bin | neoSoma score ≥ 0.30 |
+| Suite2p 1.1.0 | sparsery, threshold scaling 0.45, temporal high-pass 100, PCA and soma cropping off | Retrained Suite2p score > 0.70 |
+| CaImAn 1.13.2 | Patch CNMF with full-field refit, mask threshold 0.25 | Spatial correlation, component SNR and pretrained CNN with high thresholds 0.90, 4 and 0.50 |
+
+**Noise model.** Level 0 is the original movie. The multiplier specifies the added shot-noise standard deviation at a reference brightness, relative to an estimate from consecutive frames. The simulation models Poisson arrivals, variable photomultiplier (PMT) gain, stray light, amplifier noise and blur along alternating scan lines. It preserves signed pixel values. The multiplier cannot be translated directly into an instrument gain or a measured signal-to-noise ratio.
+
+**Scope.** This is a retrospective CPU comparison of mask accuracy at one evaluation site. The recordings had been inspected during earlier algorithm development. Results may depend on annotation style, preprocessing and noise model. The three draws measure variation from the simulation within the same recordings.
 
 ## NeoSoma cell detection on Neurofinder
 

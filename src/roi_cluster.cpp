@@ -9,7 +9,12 @@
 #include <numeric>
 #include <random>
 
+#ifdef NEO2P_ACCELERATE
+#include <mkl_cblas.h>
+#include <mkl_lapacke.h>
+#else
 #include "linalg.h"
+#endif
 
 namespace neo2p::cluster {
 namespace {
@@ -52,7 +57,19 @@ bool embed(const std::vector<float>& values, int R, int T, std::vector<double>& 
     const bool byRows = R <= B;
     const int n = byRows ? R : B;
     dims = std::max(1, std::min({32, n - 1, std::min(R, B)}));
-    std::vector<double> G(size_t(n) * n), U(size_t(n) * dims), w(static_cast<size_t>(dims));
+    std::vector<double> G(size_t(n) * n), U(size_t(n) * dims), w(static_cast<size_t>(n));
+#ifdef NEO2P_ACCELERATE
+    // X is R x B in both cases. Use X^T X directly for tall inputs, without a second copy of X.
+    cblas_dsyrk(CblasRowMajor, CblasUpper, byRows ? CblasNoTrans : CblasTrans, n, byRows ? B : R,
+                1.0, X.data(), B, 0.0, G.data(), n);
+    if (stopped(cancel)) return err = "Canceled", false;
+    lapack_int found = 0;
+    std::vector<lapack_int> support(size_t(2) * dims);
+    const auto info = LAPACKE_dsyevr(LAPACK_ROW_MAJOR, 'V', 'I', 'U', n, G.data(), n, 0, 0, n - dims + 1, n, 0.0,
+                                     &found, w.data(), U.data(), dims, support.data());
+    if (stopped(cancel)) return err = "Canceled", false;
+    if (info != 0 || found != dims) return err = "Cluster map: eigenvectors failed", false;
+#else
     if (byRows) la::gram(X.data(), R, B, G.data());
     else {
         std::vector<double> Xt(size_t(B) * R);
@@ -62,18 +79,24 @@ bool embed(const std::vector<float>& values, int R, int T, std::vector<double>& 
     }
     if (stopped(cancel)) return err = "Canceled", false;
     if (la::topEigen(G.data(), n, dims, U.data(), w.data(), cancel) != dims) return err = stopped(cancel) ? "Canceled" : "Cluster map: eigenvectors failed", false;
+#endif
     E.assign(size_t(R) * dims, 0.0);
-    for (int j = 0; j < dims; ++j) {
-        const double lam = std::max(0.0, w[size_t(j)]);
-        if (byRows) {  // E = U sqrt(lambda)
-            const double s = std::sqrt(lam);
+    if (byRows) {  // E = U sqrt(lambda)
+        for (int j = 0; j < dims; ++j) {
+            const double s = std::sqrt(std::max(0.0, w[size_t(j)]));
             for (int r = 0; r < R; ++r) E[size_t(r) * dims + j] = U[size_t(r) * dims + j] * s;
-        } else  // E = X V
+        }
+    } else {  // E = X V
+#ifdef NEO2P_ACCELERATE
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, R, dims, B, 1.0, X.data(), B, U.data(), dims, 0.0, E.data(), dims);
+#else
+        for (int j = 0; j < dims; ++j)
             for (int r = 0; r < R; ++r) {
                 double s = 0;
                 for (int b = 0; b < B; ++b) s += X[size_t(r) * B + b] * U[size_t(b) * dims + j];
                 E[size_t(r) * dims + j] = s;
             }
+#endif
     }
     return true;
 }

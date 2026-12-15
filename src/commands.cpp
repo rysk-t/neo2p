@@ -488,6 +488,7 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     int planesByFrame = 0;  // --planes-by-frame: openEntry's
     std::vector<fs::path> joins;  // a session: the recordings after PATH (--join), or a folder's (--depth)
     int depth = 1;
+    bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
     for (int i = first; i < argc; ++i) {
         const std::wstring a = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
         explicitPreprocess|=a==L"--scan"||a==L"--scan-file"||a==L"--scan-kernel"||a==L"--scan-bidirectional"||
@@ -510,7 +511,7 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         else if (a == L"--join") ok = !v.empty(), joins.push_back(fs::path(v));  // another recording after the ones before
         else if (a == L"--depth") ok = number(1, 64, d) && d == std::floor(d), depth = int(d);  // PATH a folder: its recordings this far down
         else if (a == L"--no-cells") ro.cells = false, flag = true;
-        else if (a == L"--soma-dark-cores") ro.detect.somaDarkCores = true, flag = true;
+        else if (a == L"--soma-dark-cores") ro.detect.somaPolarity = neo2p::SomaPolarity::Both, polarityGiven = true, flag = true;
         else if (a == L"--denoise") ro.denoise = true, flag = true;
         else if (a == L"--no-denoise") ro.denoise = false, flag = true;
         else if(a==L"--extract-raw") {
@@ -682,6 +683,8 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         } else if (a == L"--lccd-threshold") {
             ok = number(0, std::numeric_limits<double>::max(), d) && d > 0;
             ro.detect.lccdThreshold = d;
+        } else if (a == L"--soma-polarity") {
+            ok = neo2p::parseSomaPolarity(u8(fs::path(v)), ro.detect.somaPolarity), polarityGiven = true;
         } else if (a == L"--soma-threshold") {
             ok = number(0, std::numeric_limits<double>::max(), d) && d > 0;
             ro.detect.somaThreshold = d;
@@ -704,8 +707,10 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         if (!ok) return fail("bad option " + u8(fs::path(a)) + (flag || v.empty() ? "" : " " + u8(fs::path(v))));
         if (!flag) ++i;
     }
-    if (ro.detect.somaDarkCores && ro.detect.method != neo2p::DetectMethod::NeoSoma)
-        return fail("--soma-dark-cores requires --detector neosoma");
+    if (polarityGiven && ro.detect.method != neo2p::DetectMethod::NeoSoma)
+        return fail("--soma-polarity / --soma-dark-cores requires --detector neosoma");
+    if (ro.classifier == neo2p::kSomaClassifier && ro.detect.method != neo2p::DetectMethod::NeoSoma && ro.rois.empty())
+        return fail("builtin:neosoma requires --detector neosoma");
     if (ro.optimize && (!ro.cells || !ro.rois.empty()))
         return fail("--optimize requires ROI detection (use without --no-cells or --rois)");
     if (ro.interpolation && ro.motion == neo2p::RunOptions::kNone) return fail("--mc-interpolation requires motion correction");
@@ -735,6 +740,8 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     if(!ro.mcFile.empty()&&!ro.preprocessing.motionFile.empty()&&ro.mcFile!=ro.preprocessing.motionFile)return fail("Conflicting explicit motion files");
     if(!ro.preprocessing.motionFile.empty()&&ro.motion!=neo2p::RunOptions::kFile)return fail("--motion-file requires --mc file");
     if(!ro.preprocessing.alignFile.empty()&&!ro.preprocessing.alignReference.empty())return fail("--align-file and --align-ref are mutually exclusive");
+    if (ro.cells && ro.classifier.empty() && ro.detect.method == neo2p::DetectMethod::NeoSoma && ro.rois.empty())
+        ro.classifier = neo2p::kSomaClassifier;  // neoSoma's own classifier by default (v0.9.5)
     if (ro.cells && ro.classifier.empty()) {  // the default: neo2p_classifier.json beside the exe (tools/suite2p_classifier.py)
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -789,12 +796,13 @@ struct CellArgs {
 };
 CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = false) {
     CellArgs c;
+    bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
     for (int i = first; i < argc && c.bad.empty(); ++i) {
         const std::wstring a = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
         double p = 0, q = 0;
         bool ok = !v.empty();
         if (detecting && a == L"--soma-dark-cores") {
-            c.det.somaDarkCores = true;
+            c.det.somaPolarity = neo2p::SomaPolarity::Both, polarityGiven = true;
             continue;
         }
         if (a == L"--image" || a == L"--crop") {
@@ -802,6 +810,8 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
             (a == L"--image" ? c.Ly : c.y0) = int(p), (a == L"--image" ? c.Lx : c.x0) = int(q);
         } else if (a == L"--classifier") {
             c.classifier = fs::path(v).u8string();
+        } else if (detecting && a == L"--soma-polarity") {
+            ok = neo2p::parseSomaPolarity(fs::path(v).u8string(), c.det.somaPolarity), polarityGiven = true;
         } else if (detecting && a == L"--detector") {
             ok = v == L"suite2p" || v == L"neosoma" || v == L"soma";
             c.det.method = (v == L"neosoma" || v == L"soma") ? neo2p::DetectMethod::NeoSoma : neo2p::DetectMethod::Suite2p;
@@ -831,8 +841,8 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         if (!ok) c.bad = "bad option " + fs::path(a).u8string() + (v.empty() ? "" : " " + fs::path(v).u8string());
         ++i;
     }
-    if (c.bad.empty() && c.det.somaDarkCores && c.det.method != neo2p::DetectMethod::NeoSoma)
-        c.bad = "--soma-dark-cores requires --detector neosoma";
+    if (c.bad.empty() && polarityGiven && c.det.method != neo2p::DetectMethod::NeoSoma)
+        c.bad = "--soma-polarity / --soma-dark-cores requires --detector neosoma";
     return c;
 }
 
@@ -924,12 +934,16 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
             (!rawNoise.empty() && !neo2p::writeNpy(outDir / L"noise_raw.npy", "<f4", shape, rawNoise)))
             return o << "cannot write detection noise maps\n", 1;
     }
-    if (c.det.method == neo2p::DetectMethod::NeoSoma)
+    if (c.det.method == neo2p::DetectMethod::NeoSoma) {
         j.update({{"detector", "neosoma"}, {"soma_threshold", c.det.somaThreshold}, {"soma_tau_bins", c.det.somaTauBins},
-                  {"soma_dark_cores", c.det.somaDarkCores}});
+                  {"soma_polarity", neo2p::somaPolarityName(c.det.somaPolarity)},
+                  {"soma_dark_cores", c.det.somaPolarity == neo2p::SomaPolarity::Both}});
+        neo2p::addSomaMetadata(j, d.somaPolarityUsed);
+    }
     std::ofstream(outDir / L"detect.json") << j.dump() << "\n";
-    o << fmt("%d bins of %d x %d (at %d, %d of %d x %d): %d ROIs found, %zu after roi_stats, scale %d px%s, %.1f s\n", nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, d.found,
-             d.stat.size(), d.spatscalePix, d.scaleEstimated ? " (estimated)" : "", secs);
+    o << fmt("%d bins of %d x %d (at %d, %d of %d x %d): %d ROIs found, %zu after roi_stats, scale %d px%s%s, %.1f s\n", nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, d.found,
+             d.stat.size(), d.spatscalePix, d.scaleEstimated ? " (estimated)" : "",
+             c.det.method == neo2p::DetectMethod::NeoSoma ? (", neoSoma polarity " + neo2p::somaPolarityReport(c.det.somaPolarity, d.somaPolarityUsed)).c_str() : "", secs);
     return 0;
 }
 

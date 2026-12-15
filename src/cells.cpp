@@ -3,6 +3,7 @@
 // Writes the files suite2p 1.1 writes (F.npy, stat.npy, ...); the computations are the suite2p port in detect.* and extract.*.
 
 #include "cells.h"
+#include "finite_bits.h"
 
 #include <chrono>
 
@@ -24,6 +25,10 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
         if(!checkRunFile(outDir/f,err))return false;
     Classifier cls;
     if (!classifier.empty() && !cls.load(classifier, err, false)) return false;
+    if (cls.usesSoma)
+        for (const auto& roi : stat)
+            if (!core::finiteBits(roi.somaScore) || roi.somaScore < 0 || roi.somaScore > 1)
+                return err = "The neoSoma classifier needs scores from a new neoSoma detection", false;
     const auto t0 = std::chrono::steady_clock::now();
     Masks m;
     createMasks(stat, Ly, Lx, o, m);

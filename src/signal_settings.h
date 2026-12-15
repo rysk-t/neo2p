@@ -9,6 +9,11 @@
 #include <cctype>
 
 namespace neo2p {
+// The neoSoma classifier requires a neoSoma score. Preserve explicit alternatives, including Off.
+inline std::string compatibleClassifier(DetectMethod method, const std::string& selected, const std::string& beforeSoma) {
+    return method != DetectMethod::NeoSoma && selected == kSomaClassifier ? beforeSoma : selected;
+}
+
 inline nlohmann::json portableSignalSettings(nlohmann::json j,bool known,double ux,double uy,
                                              const std::vector<std::filesystem::path>& recordingRoots,
                                              const std::vector<std::filesystem::path>& classifierRoots={}){
@@ -69,7 +74,8 @@ inline nlohmann::json detectionSettings(const DetectOptions& o){
     FIELD(diameter);FIELD(highpassTime);FIELD(thresholdScaling);FIELD(rawNoiseFloorRatio);FIELD(rawNoiseFloorQuantile);
     FIELD(retainNoiseMaps);FIELD(maxRois);FIELD(highpassNeuropil);FIELD(spatialScale);FIELD(maxOverlap);
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
-    FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);FIELD(somaDarkCores);
+    FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
+    j["somaPolarity"]=somaPolarityName(o.somaPolarity);
 #undef FIELD
     j["method"]=int(o.method);return j;
 }
@@ -81,7 +87,9 @@ inline void readDetectionSettings(const nlohmann::json& j,DetectOptions& o){
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
     FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
 #undef FIELD
-    o.somaDarkCores = j.value("somaDarkCores", false);  // Presets saved before this option used bright anatomy and activity.
+    // Preserve the explicitly requested dark-core pass in earlier presets; otherwise the current default.
+    const auto polarity = j.value("somaPolarity", std::string(j.value("somaDarkCores", false) ? "both" : somaPolarityName(DetectOptions{}.somaPolarity)));
+    if (!parseSomaPolarity(polarity, o.somaPolarity)) throw std::runtime_error("Invalid neoSoma polarity");
     int method=j.value("method",int(o.method));if(method<0||method>3)throw std::runtime_error("Invalid detector");o.method=DetectMethod(method);
 }
 inline nlohmann::json extractionSettings(const ExtractOptions& o){

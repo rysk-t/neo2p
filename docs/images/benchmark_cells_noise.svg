@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="432" viewBox="0 0 1040 432" role="img" aria-labelledby="title description">
+<title id="title">Cell detection under simulated PMT noise</title><desc id="description">Mask F1 and F1 relative to the original movie. Values are in the adjacent table.</desc>
+<rect width="1040" height="432" fill="#ffffff"/>
+<g font-family="Arial, Helvetica, sans-serif" font-variant-numeric="tabular-nums">
+<polyline points="162.00,28.00 204.00,28.00" fill="none" stroke="#00766b" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="183.00" cy="28.00" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<text x="217.00" y="34.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="start">neoSoma (Both)</text>
+<polyline points="427.00,28.00 469.00,28.00" fill="none" stroke="#b74615" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="443.00,23.00 453.00,23.00 453.00,33.00 443.00,33.00" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<text x="482.00" y="34.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="start">Suite2p</text>
+<polyline points="692.00,28.00 734.00,28.00" fill="none" stroke="#5741ba" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="706.00,33.00 713.00,21.00 720.00,33.00" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<text x="747.00" y="34.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="start">CaImAn</text>
+<text x="64.00" y="81.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="start">Mask F1</text>
+<polyline points="64.00,322.00 420.00,322.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="53.00" y="327.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0.00</text>
+<polyline points="64.00,268.00 420.00,268.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="53.00" y="273.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0.10</text>
+<polyline points="64.00,214.00 420.00,214.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="53.00" y="219.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0.20</text>
+<polyline points="64.00,160.00 420.00,160.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="53.00" y="165.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0.30</text>
+<polyline points="64.00,106.00 420.00,106.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="53.00" y="111.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0.40</text>
+<text x="64.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">0</text>
+<text x="108.50" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">0.5</text>
+<text x="153.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">1</text>
+<text x="197.50" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">1.5</text>
+<text x="242.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">2</text>
+<text x="331.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">3</text>
+<text x="420.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">4</text>
+<polygon points="64.00,128.87 108.50,125.61 153.00,128.53 197.50,133.70 242.00,131.41 331.00,143.41 420.00,157.77 420.00,163.66 331.00,146.36 242.00,141.43 197.50,134.69 153.00,132.31 108.50,126.95 64.00,128.87" fill="#00766b" opacity=".20"/>
+<polyline points="64.00,128.87 108.50,126.31 153.00,130.20 197.50,134.33 242.00,135.33 331.00,144.72 420.00,160.78" fill="none" stroke="#00766b" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="64.00" cy="128.87" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="108.50" cy="126.31" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="153.00" cy="130.20" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="197.50" cy="134.33" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="242.00" cy="135.33" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="331.00" cy="144.72" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="420.00" cy="160.78" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<text x="432.00" y="166.56" font-size="17" font-weight="700" fill="#00766b" text-anchor="start">0.299</text>
+<polygon points="64.00,137.04 108.50,136.66 153.00,146.58 197.50,163.66 242.00,179.40 331.00,207.65 420.00,242.51 420.00,246.66 331.00,212.17 242.00,184.24 197.50,166.87 153.00,149.45 108.50,138.52 64.00,137.04" fill="#b74615" opacity=".20"/>
+<polyline points="64.00,137.04 108.50,137.41 153.00,148.23 197.50,165.19 242.00,182.28 331.00,210.37 420.00,244.69" fill="none" stroke="#b74615" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="59.00,132.04 69.00,132.04 69.00,142.04 59.00,142.04" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="103.50,132.41 113.50,132.41 113.50,142.41 103.50,142.41" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="148.00,143.23 158.00,143.23 158.00,153.23 148.00,153.23" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="192.50,160.19 202.50,160.19 202.50,170.19 192.50,170.19" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="237.00,177.28 247.00,177.28 247.00,187.28 237.00,187.28" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="326.00,205.37 336.00,205.37 336.00,215.37 326.00,215.37" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="415.00,239.69 425.00,239.69 425.00,249.69 415.00,249.69" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<text x="432.00" y="250.47" font-size="17" font-weight="700" fill="#b74615" text-anchor="start">0.143</text>
+<polygon points="64.00,152.68 108.50,151.18 153.00,150.44 197.50,151.23 242.00,155.08 331.00,187.99 420.00,206.96 420.00,208.52 331.00,188.48 242.00,157.26 197.50,153.05 153.00,153.51 108.50,155.18 64.00,152.68" fill="#5741ba" opacity=".20"/>
+<polyline points="64.00,152.68 108.50,153.42 153.00,151.78 197.50,152.07 242.00,156.32 331.00,188.31 420.00,207.52" fill="none" stroke="#5741ba" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="57.00,157.68 64.00,145.68 71.00,157.68" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="101.50,158.42 108.50,146.42 115.50,158.42" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="146.00,156.78 153.00,144.78 160.00,156.78" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="190.50,157.07 197.50,145.07 204.50,157.07" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="235.00,161.32 242.00,149.32 249.00,161.32" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="324.00,193.31 331.00,181.31 338.00,193.31" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="413.00,212.52 420.00,200.52 427.00,212.52" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<text x="432.00" y="213.30" font-size="17" font-weight="700" fill="#5741ba" text-anchor="start">0.212</text>
+<text x="242.00" y="380.44" font-size="16" font-weight="400" fill="#465f72" text-anchor="middle">Added shot noise (×)</text>
+<text x="578.00" y="81.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="start">F1 retained</text>
+<polyline points="578.00,322.00 934.00,322.00" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="327.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">0%</text>
+<polyline points="578.00,282.73 934.00,282.73" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="287.83" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">20%</text>
+<polyline points="578.00,243.45 934.00,243.45" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="248.55" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">40%</text>
+<polyline points="578.00,204.18 934.00,204.18" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="209.28" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">60%</text>
+<polyline points="578.00,164.91 934.00,164.91" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="170.01" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">80%</text>
+<polyline points="578.00,125.64 934.00,125.64" fill="none" stroke="#d2dfe7" stroke-width="1.3" stroke-linejoin="round"/>
+<text x="567.00" y="130.74" font-size="15" font-weight="400" fill="#465f72" text-anchor="end">100%</text>
+<text x="578.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">0</text>
+<text x="622.50" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">0.5</text>
+<text x="667.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">1</text>
+<text x="711.50" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">1.5</text>
+<text x="756.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">2</text>
+<text x="845.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">3</text>
+<text x="934.00" y="348.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">4</text>
+<polygon points="578.00,125.64 622.50,122.32 667.00,125.29 711.50,130.54 756.00,128.21 845.00,140.42 934.00,155.02 934.00,161.01 845.00,143.42 756.00,138.41 711.50,131.55 667.00,129.13 622.50,123.68 578.00,125.64" fill="#00766b" opacity=".20"/>
+<polyline points="578.00,125.64 622.50,123.03 667.00,126.99 711.50,131.19 756.00,132.21 845.00,141.76 934.00,158.08" fill="none" stroke="#00766b" stroke-width="3" stroke-linejoin="round"/>
+<circle cx="578.00" cy="125.64" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="622.50" cy="123.03" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="667.00" cy="126.99" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="711.50" cy="131.19" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="756.00" cy="132.21" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="845.00" cy="141.76" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<circle cx="934.00" cy="158.08" r="6.00" fill="#00766b" stroke="#ffffff" stroke-width="1.3"/>
+<text x="946.00" y="163.86" font-size="17" font-weight="700" fill="#00766b" text-anchor="start">83.5%</text>
+<polygon points="578.00,125.64 622.50,125.24 667.00,135.77 711.50,153.90 756.00,170.61 845.00,200.60 934.00,237.61 934.00,242.02 845.00,205.40 756.00,175.74 711.50,157.31 667.00,138.81 622.50,127.21 578.00,125.64" fill="#b74615" opacity=".20"/>
+<polyline points="578.00,125.64 622.50,126.03 667.00,137.52 711.50,155.53 756.00,173.67 845.00,203.49 934.00,239.92" fill="none" stroke="#b74615" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="573.00,120.64 583.00,120.64 583.00,130.64 573.00,130.64" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="617.50,121.03 627.50,121.03 627.50,131.03 617.50,131.03" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="662.00,132.52 672.00,132.52 672.00,142.52 662.00,142.52" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="706.50,150.53 716.50,150.53 716.50,160.53 706.50,160.53" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="751.00,168.67 761.00,168.67 761.00,178.67 751.00,178.67" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="840.00,198.49 850.00,198.49 850.00,208.49 840.00,208.49" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="929.00,234.92 939.00,234.92 939.00,244.92 929.00,244.92" fill="#b74615" stroke="#ffffff" stroke-width="1.3"/>
+<text x="946.00" y="245.70" font-size="17" font-weight="700" fill="#b74615" text-anchor="start">41.8%</text>
+<polygon points="578.00,125.64 622.50,123.89 667.00,123.03 711.50,123.95 756.00,128.41 845.00,166.58 934.00,188.58 934.00,190.40 845.00,167.15 756.00,130.94 711.50,126.06 667.00,126.60 622.50,128.53 578.00,125.64" fill="#5741ba" opacity=".20"/>
+<polyline points="578.00,125.64 622.50,126.49 667.00,124.59 711.50,124.92 756.00,129.85 845.00,166.95 934.00,189.24" fill="none" stroke="#5741ba" stroke-width="3" stroke-linejoin="round"/>
+<polygon points="571.00,130.64 578.00,118.64 585.00,130.64" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="615.50,131.49 622.50,119.49 629.50,131.49" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="660.00,129.59 667.00,117.59 674.00,129.59" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="704.50,129.92 711.50,117.92 718.50,129.92" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="749.00,134.85 756.00,122.85 763.00,134.85" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="838.00,171.95 845.00,159.95 852.00,171.95" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<polygon points="927.00,194.24 934.00,182.24 941.00,194.24" fill="#5741ba" stroke="#ffffff" stroke-width="1.3"/>
+<text x="946.00" y="195.02" font-size="17" font-weight="700" fill="#5741ba" text-anchor="start">67.6%</text>
+<text x="756.00" y="380.44" font-size="16" font-weight="400" fill="#465f72" text-anchor="middle">Added shot noise (×)</text>
+<text x="520.00" y="417.10" font-size="15" font-weight="400" fill="#465f72" text-anchor="middle">Eight recordings   ·   0 = original movie   ·   Shading spans three noise draws   ·   Mask IoU ≥ 0.50</text>
+</g>
+</svg>

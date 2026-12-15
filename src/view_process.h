@@ -76,6 +76,14 @@ struct MotionOptions {
 inline bool spreadReference(const MotionOptions& o, int T, bool alongZ) {
     return !alongZ && (o.suite2p || (o.spreadRef && T > o.refFrames));
 }
+// Interpolation is chosen when applying the shifts, not when measuring them.
+inline bool sameMotionMeasurement(const MotionOptions& a, const MotionOptions& b, int T) {
+    return a.nonrigid == b.nonrigid && a.refFrames == b.refFrames && a.channel == b.channel &&
+           a.adZero == b.adZero && a.suite2p == b.suite2p && a.whiten == b.whiten &&
+           a.smoothSigma == b.smoothSigma && a.passes == b.passes && a.maxRigid == b.maxRigid &&
+           a.maxBlock == b.maxBlock && spreadReference(a, T, false) == spreadReference(b, T, false) &&
+           (!b.nonrigid || (a.block == b.block && a.blockH == b.blockH));
+}
 
 // One plane's shifts, frame by frame ([t * Z + z]). A frame with ok false was not measured, or had no clear correlation
 // peak (motion::Options::minZRigid: a frame without light, or one blurred mid-motion); it is corrected by its neighbours'

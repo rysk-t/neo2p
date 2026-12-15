@@ -446,10 +446,11 @@ void detectorCaps(const std::vector<float>& bins) {
             "Detection cap propagated for each detector (Hybrid LCCD-only case)");
     }
 }
-void suite2pDefault(const std::vector<float>& bins) {
+void explicitSuite2p(const std::vector<float>& bins) {
     auto old = bins, current = bins;
     DetectOptions opts;
-    require(opts.method == DetectMethod::Suite2p && opts.lccdThreshold == 3.5 && opts.lccdRadius == 0, "Suite2p defaults");
+    require(opts.method == DetectMethod::NeoSoma && opts.lccdThreshold == 3.5 && opts.lccdRadius == 0, "Detector defaults");
+    opts.method = DetectMethod::Suite2p;
     opts.threads = 2;
     std::string err;
     DetectOutput a, b;
@@ -638,7 +639,7 @@ int main() {
         mergeFilters();
         indexedDuplicates();
         optimize(bins);
-        suite2pDefault(bins);
+        explicitSuite2p(bins);
         detectorCaps(bins);
         const auto root = fs::temp_directory_path() /
             ("neo2p-lccd-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));

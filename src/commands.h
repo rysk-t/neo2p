@@ -113,11 +113,12 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 //     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
 //     [--data-bin] [--rois FILE] [--threads N] [--no-cells] [--denoise|--no-denoise] [--high-pass N] [--diameter D] [--spatial-scale N] [--optimize]
 //     [--threshold S] [--connected] [--classifier FILE] [--preset rcamp3|jgcamp7f] [--min-size UM] [--auto] [--planes-by-frame N]
-//     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z] [--soma-dark-cores]
-// Suite2p is the default. LCCD finds active somas in time blocks, and Hybrid adds distinct LCCD masks to the Suite2p results.
-// NeoSoma prioritizes mean-image cell bodies (including rings) and adds noise-normalized, temporally coherent activity.
-// Both Z thresholds default to 3.5 and must be finite and positive. NeoSoma uses diameter (outer size) and tau/bin duration,
-// not the Suite2p scale, threshold or PCA denoise. --optimize searches the selected detector:
+//     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z] [--soma-polarity auto|bright|dark|both]
+// neoSoma is the default. LCCD finds active somas in time blocks, and Hybrid adds distinct LCCD masks to the Suite2p results.
+// neoSoma uses anatomy, pooled activity and coherent rings. Auto switches to radial contours on dark-dominant images.
+// LCCD and neoSoma thresholds default to 3.5. neoSoma uses diameter (outer size) and tau/bin duration.
+// --classifier builtin:neosoma selects the default Neurofinder model for neoSoma detections.
+// --optimize searches the selected detector:
 // --optimize-trials N (at most N trials per detector, the current settings first; 0, the default: all), --optimize-bins N
 // (at most N bins searched, 2 or more, a contiguous run from the middle; 1000 by default, 0: all).
 //     [--join PATH2 [--join PATH3 ...]] [--depth N]
@@ -138,24 +139,25 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 // path at a time with the time-multiplex lanes apart, as the window's motion correction; --xbin N: x binned by N after
 // it; then the mean / std / max images, the binned movie (suite2p's bin from --tau, 1 s, and the frame rate, from the
 // recording or --fs; --bin N frames instead; --keep-binned: kept), the corrected movie (--movie); then the cells
-// (--no-cells: not): suite2p 1.1's detection on the binned movie (--diameter px, 12; --spatial-scale 1 .. 4, estimated
+// (--no-cells: not): detection on the binned movie (--diameter px, 12; Suite2p: --spatial-scale 1 .. 4, estimated
 // when not given; --threshold, threshold_scaling 1; --high-pass; --denoise, PCA blocks of 64 px; --margins left out
 // besides the motion's crop; --detect-area, a polygon as fractions of the image, more than one: their union, ROIs looked
 // for inside it only), or the ROIs given (--rois, neo2p::loadRois), their F / Fneu from the recording read again,
-// spks (OASIS, tau), iscell (--classifier FILE from tools/suite2p_classifier.py, else neo2p_classifier.json beside the exe
-// when there, else every ROI a cell). --preset rcamp3|jgcamp7f: the RCaMP3 or jGCaMP7f settings (rcamp3Preset, jgcamp7fPreset; later options override it);
+// spks (OASIS, tau), iscell (--classifier FILE, builtin:suite2p or builtin:neosoma).
+// --preset rcamp3|jgcamp7f: the RCaMP3 or jGCaMP7f settings (rcamp3Preset, jgcamp7fPreset; later options override it);
 // --min-size UM: smaller ROIs made not cells (markSmall); --auto: diameter, spatial_scale and min_size from the cells'
 // size in the mean of 200 frames. OUTDIR/run.txt says what was done (or the error).
 int runCheck(const std::filesystem::path& path, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
 // --detect BINNED.npy OUTDIR [--image Ly,Lx] [--crop y0,x0] [--diameter D] [--spatial-scale N] [--threshold S]
-//     [--detector suite2p|neosoma] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-dark-cores]
+//     [--detector suite2p|neosoma] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-polarity auto|bright|dark|both]
 // [--noise-reference RAW_BINNED.npy [--noise-floor R | --noise-floor-quantile Q]] [--noise-diagnostics 1]
-// [--threads N]: suite2p's detection alone on a binned movie (nb x Lyc x Lxc float32, cropped at y0, x0 of an Ly x Lx
+// [--threads N]: detection alone on a binned movie (nb x Lyc x Lxc float32, cropped at y0, x0 of an Ly x Lx
 // image): OUTDIR/stat.json, stat.npy, detect.json (sparsery's Vmax, ihop, Vsplit, the scale and its vote), run.txt.
 int detectCheck(const std::filesystem::path& binned, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
-// --extract STAT.json MOVIE OUTDIR --fs HZ --tau S [--image Ly,Lx] [--classifier FILE] [--threads N]: stage 3 from the
+// --extract STAT.json MOVIE OUTDIR --fs HZ --tau S [--image Ly,Lx] [--classifier FILE|builtin:suite2p|builtin:neosoma] [--threads N]
+// builtin:neosoma requires scored stat.json. Stage 3 from the
 // ROIs on (cells.h) over a registered movie: a .npy (T x Ly x Lx, int16 or float32) or a raw int16 file (suite2p's
 // data.bin; --image needed): OUTDIR/F, Fneu, spks, iscell, stat (.npy; stat.json), run.txt.
 int extractCheck(const std::filesystem::path& statFile, const std::filesystem::path& movie, const std::filesystem::path& outDir,

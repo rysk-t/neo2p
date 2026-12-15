@@ -2,7 +2,11 @@
 // Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE; third parties: NOTICE.md).
 
 #include "finite_bits.h"
+#include "simd_backend.h"
 #include "soma.h"
+#include "soma_projection.h"
+#include "soma_covariance.h"
+#include "soma_reservations.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +33,10 @@ float quantile(std::vector<float>& v, double q) {
     return pos == std::floor(pos) ? *lo : float(*lo + (*std::min_element(lo + 1, v.end()) - double(*lo)) * (pos - std::floor(pos)));
 }
 
+float noiseFromMad(double mad) {
+    return float(mad / (0.67448975 * std::sqrt(2.0)));
+}
+
 // Fast noise in the units of the unfiltered bins. With quantized/very sparse data MAD can be zero;
 // fall back to the RMS of the differences rather than giving those pixels infinite gain.
 float fastNoise(std::vector<float>& diff) {
@@ -40,7 +48,7 @@ float fastNoise(std::vector<float>& diff) {
         ss += double(d) * d;
     }
     const double mad = quantile(diff, 0.5);
-    return float(mad > 0 ? mad / (0.67448975 * std::sqrt(2.0)) : std::sqrt(ss / (2 * diff.size())));
+    return mad > 0 ? noiseFromMad(mad) : float(std::sqrt(ss / (2 * diff.size())));
 }
 
 template <class F>
@@ -191,10 +199,20 @@ bool noiseAndMean(const std::vector<float>& mov, SomaEvidence& e, std::vector<fl
             for (size_t j = 0; j < count; ++j) diffs[size_t(i) * count + j] =
                 core::finiteBits(a[j]) && core::finiteBits(b[j]) ? b[j] - a[j] : nan;
         }
+        // Zero MAD, incomplete groups and missing bins use the scalar estimator below.
+        std::array<float, columns> mad{};
+#ifdef NEO2P_X86_64_SIMD
+        if (core::cpuHasAvx2Fma())
+            for (size_t j = 0; j + 8 <= count; j += 8) core::mad8(diffs.data() + j, count, nd, mad.data() + j);
+#endif
         for (size_t j = 0; j < count && !canceled(cancel); ++j) {
             const size_t p = start + j;
             e.samples[p] = n[j];
             e.meanImg[p] = n[j] ? float(sum[j] / n[j]) : 0.f;
+            if (mad[j] > 0) {
+                noise[p] = noiseFromMad(mad[j]);
+                continue;
+            }
             work.clear();
             for (int i = 0; i < nd; ++i)
                 if (core::finiteBits(diffs[size_t(i) * count + j])) work.push_back(diffs[size_t(i) * count + j]);
@@ -229,7 +247,7 @@ bool activityMaps(const std::vector<float>& mov, const std::vector<float>& noise
     std::vector<int> count(px);
     std::vector<float> residual(px), scratch(px), surround(px), state(px), norm(px), matched(px), second(px);
     std::vector<Correlation> corr(px);
-    e.pnr.assign(px, 0.f), e.vcorr.resize(px), e.activity.resize(px);
+    e.pnr.assign(px, 0.f), e.vcorr.resize(px);
     split(pool, px, [&](size_t first, size_t last) {
         for (int t = std::max(0, nb - 1 - half); t < nb && !canceled(cancel); ++t) {
             const float* row = mov.data() + size_t(t) * px;
@@ -300,15 +318,11 @@ bool activityMaps(const std::vector<float>& mov, const std::vector<float>& noise
         // A two-bin upper tail of the noise-normalized matched response rather than an unfiltered
         // maximum. Positive spatial coherence is necessary for a high activity score.
         e.pnr[p] = 0.5f * (e.pnr[p] + second[p]);
-        e.activity[p] = std::max(0.f, e.vcorr[p]) * std::max(0.f, e.pnr[p] - 1.f);
     }
     return true;
 }
 
-struct Seed {
-    int y, x;
-    float score;
-};
+using Seed = SomaActivityPlan::Point;
 
 std::vector<Seed> peaks(const std::vector<float>& map, int h, int w, double threshold, const std::atomic<bool>* cancel,
                         const std::vector<float>* anatomy = nullptr) {
@@ -515,7 +529,11 @@ struct LocalFootprint {
     size_t index(int y, int x) const { return size_t(y - y0) * width + (x - x0); }
 };
 
-enum class SomaSource { Bright, Activity, Dark };
+bool usesBrightSomas(SomaPolarity mode) { return mode == SomaPolarity::Bright || mode == SomaPolarity::Both; }
+bool usesDarkSomas(SomaPolarity mode) { return mode == SomaPolarity::Dark || mode == SomaPolarity::Both; }
+SomaPolarity configuredPolarity(const DetectOptions& o) {
+    return o.somaPolarity == SomaPolarity::Auto ? SomaPolarity::Bright : o.somaPolarity;
+}
 
 // A dark band can look like a disk after clipping a mask to one cell diameter.
 // Check whether the dark core actually ends on the far side of each diameter.
@@ -820,12 +838,44 @@ bool activityFootprint(const std::vector<float>& mov, const SomaEvidence& e, con
     return projectActivity(mov, e, seed, matched, neuropil, corr.n, effective, footprint, cancel);
 }
 
+std::vector<float> projectionResponse(const std::vector<float>& image, const SomaEvidence& reference, bool invert,
+                                      SomaEvidence& e, ThreadPool& pool, const std::atomic<bool>* cancel) {
+    const int h = reference.height, w = reference.width;
+    e.height = h, e.width = w;
+    e.radiusY = reference.radiusY, e.radiusX = reference.radiusX;
+    e.samples.resize(image.size());
+    e.meanImg.resize(image.size());
+    for (size_t i = 0; i < image.size(); ++i) {
+        e.samples[i] = reference.samples[i] > 0 && core::finiteBits(image[i]);
+        if (e.samples[i]) e.meanImg[i] = invert ? -image[i] : image[i];
+    }
+
+    // The 2x2 diagonal difference removes a constant and a linear spatial ramp.
+    // Dividing by two gives unit noise gain for four independent samples.
+    std::vector<float> details;
+    for (int y = 0; y + 1 < h; ++y)
+        for (int x = 0; x + 1 < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            if (e.samples[i] && e.samples[i + 1] && e.samples[i + w] && e.samples[i + w + 1])
+                details.push_back(float(((double(e.meanImg[i]) - e.meanImg[i + 1]) -
+                                         (double(e.meanImg[i + w]) - e.meanImg[i + w + 1])) / 2));
+        }
+    const float center = quantile(details, 0.5);
+    for (float& v : details) v = std::abs(v - center);
+    e.meanNoise.assign(image.size(), std::max(1.e-8f, 1.4826f * quantile(details, 0.5)));
+    auto response = anatomyResponse(e, pool, cancel);
+    if (!canceled(cancel)) anatomyZ(response, e, cancel);
+    return response;
+}
+
 }  // namespace
 
 bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const DetectOptions& o,
-                      SomaEvidence& out, std::string& err, const std::atomic<bool>* cancel) {
+                      SomaPolarity polarity, SomaEvidence& out, std::string& err, const std::atomic<bool>* cancel) {
     out = {};
     if (canceled(cancel)) return err = "Canceled", false;
+    const bool bright = usesBrightSomas(polarity), dark = usesDarkSomas(polarity);
+    if (!bright && !dark) return err = "NeoSoma: invalid polarity", false;
     if (nb < 2 || h < 1 || w < 1 || mov.size() != size_t(nb) * h * w) return err = "NeoSoma: invalid binned movie", false;
     if (!(o.diameter[0] > 0 && o.diameter[0] <= 200 && o.diameter[1] > 0 && o.diameter[1] <= 200) ||
         !(o.somaTauBins >= 0 && core::finiteBits(o.somaTauBins)) || o.highpassTime < 1 || o.highpassNeuropil < 1)
@@ -842,65 +892,91 @@ bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const
     if (!noiseAndMean(mov, e, noise, pool, cancel) ||
         !activityMaps(mov, noise, o.highpassNeuropil, e, pool, cancel)) return err = "Canceled", false;
     if (canceled(cancel)) return err = "Canceled", false;
-    // Ring/disc centre proposals in the mean image, normalized by the local uncertainty
-    // of the mean. Construct masks later from the real foreground, not centre intensity.
-    e.meanSeeds = anatomyResponse(e, pool, cancel);
-    if (canceled(cancel)) return err = "Canceled", false;
-    anatomyZ(e.meanSeeds, e, cancel);
-    if (canceled(cancel)) return err = "Canceled", false;
-    if (o.somaDarkCores) e.darkSeeds = darkCenters(e, pool, cancel);
-    if (canceled(cancel)) return err = "Canceled", false;
-    e.activitySeeds = dog(e.activity, e, 0.45, 1.0, pool, cancel);
-    if (canceled(cancel)) return err = "Canceled", false;
-    robustZ(e.activitySeeds, e.samples);
-    e.activity = blur(e.activity, h, w, 0.8, 0.8, pool, cancel);  // only for forming masks, after measuring correlation
+    if (bright) {
+        // Ring/disc centre proposals in the mean image, normalized by the local uncertainty of the mean.
+        e.meanSeeds = anatomyResponse(e, pool, cancel);
+        if (canceled(cancel)) return err = "Canceled", false;
+        anatomyZ(e.meanSeeds, e, cancel);
+        if (canceled(cancel)) return err = "Canceled", false;
+        e.activity.resize(e.pnr.size());
+        for (size_t p = 0; p < e.activity.size(); ++p)
+            e.activity[p] = std::max(0.f, e.vcorr[p]) * std::max(0.f, e.pnr[p] - 1.f);
+        if (o.somaCovarianceSeeds) {
+            if (nb < 4) return err = "NeoSoma: covariance seeds require at least four bins", false;
+            std::vector<float> map;
+            if (!detail::somaCovarianceMap(mov, e, noise, map, cancel)) return err = "Canceled", false;
+            SomaEvidence projection;
+            e.activitySeeds = projectionResponse(map, e, false, projection, pool, cancel);
+        } else {
+            e.activitySeeds = dog(e.activity, e, 0.45, 1.0, pool, cancel);
+            if (canceled(cancel)) return err = "Canceled", false;
+            robustZ(e.activitySeeds, e.samples);
+        }
+        e.activity = blur(e.activity, h, w, 0.8, 0.8, pool, cancel);  // only for forming masks
+        if (canceled(cancel)) return err = "Canceled", false;
+    }
+    if (dark) e.darkSeeds = darkCenters(e, pool, cancel);
     if (canceled(cancel)) return err = "Canceled", false;
     out = std::move(e);
     return true;
 }
 
 bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e, int y0, int x0, int h, int w,
-                            const DetectOptions& o, DetectOutput& out, std::string& err, const std::atomic<bool>* cancel) {
+                            const DetectOptions& o, SomaPolarity polarity, DetectOutput& out, std::string& err,
+                            const std::atomic<bool>* cancel, std::vector<SomaDetectionSeed>* acceptedSeeds,
+                            const SomaActivityPlan* activityPlan) {
     out = {};
+    if (acceptedSeeds) acceptedSeeds->clear();
     if (canceled(cancel)) return err = "Canceled", false;
     const int ch = e.height, cw = e.width;
     const size_t px = size_t(ch) * cw;
+    const bool bright = usesBrightSomas(polarity), dark = usesDarkSomas(polarity);
+    if (!bright && !dark) return err = "NeoSoma: invalid polarity", false;
     if (ch < 1 || cw < 1 || h < ch || w < cw || y0 < 0 || x0 < 0 || y0 > h - ch || x0 > w - cw ||
         e.bins < 2 || mov.size() != size_t(e.bins) * px || !(e.radiusY > 0 && e.radiusY <= 100 && e.radiusX > 0 && e.radiusX <= 100) ||
         e.halfWindow < 0 || e.halfWindow >= e.bins || !(e.decay >= 0 && e.decay <= 1) ||
         e.samples.size() != px || e.meanImg.size() != px || e.meanNoise.size() != px || e.vcorr.size() != px ||
-        e.pnr.size() != px || e.activity.size() != px || e.meanSeeds.size() != px || e.activitySeeds.size() != px ||
-        (o.somaDarkCores && e.darkSeeds.size() != px))
+        e.pnr.size() != px || (bright && (e.activity.size() != px || e.meanSeeds.size() != px || e.activitySeeds.size() != px)) ||
+        (dark && e.darkSeeds.size() != px))
         return err = "NeoSoma: invalid crop or evidence", false;
     if (!(o.somaThreshold > 0 && core::finiteBits(o.somaThreshold)) || !(o.maxOverlap >= 0 && core::finiteBits(o.maxOverlap)))
         return err = "NeoSoma: invalid threshold or overlap", false;
     if (o.area && o.area->size() != px) return err = "NeoSoma: the area's mask is not the movie's size", false;
+    if (activityPlan) {
+        if (!bright || o.somaCovarianceSeeds)
+            return err = "NeoSoma: incompatible activity proposals", false;
+        for (const auto& p : activityPlan->points)
+            if (p.y < 0 || p.x < 0 || p.y >= ch || p.x >= cw || !(p.score > 0 && core::finiteBits(p.score)))
+                return err = "NeoSoma: invalid activity proposal", false;
+    }
     const BackgroundRing ring(e);
-    std::vector<uint8_t> blocked(px);
-    // -1: free, -2: already shared, >=0: index of the sole owning ROI. Protect earlier
-    // anatomical masks as well as new ones against aggregate overlap from several other masks.
-    std::vector<int> owner(px, -1);
-    std::vector<size_t> overlaps;
+    detail::SomaReservations reserved(ch, cw, e.radiusY, e.radiusX, std::min(0.5, o.maxOverlap));
+    std::vector<SomaDetectionSeed> seedsBeforeStats;
     const double maxOverlap = std::min(0.5, o.maxOverlap);
     // NeoSoma-first: plausible anatomical cells, including quiet ones, cannot be crowded out by
     // many active dendrite pieces. Next add distinct cells supported only by coherent activity.
     for (const auto source : {SomaSource::Bright, SomaSource::Activity, SomaSource::Dark}) {
         if (int(out.stat.size()) >= o.maxRois) break;
-        if (source == SomaSource::Dark && !o.somaDarkCores) break;
+        if (source == SomaSource::Dark ? !dark : !bright) continue;
         // Exclude earlier bright and active masks. Freeze this map so newly accepted
         // dark masks do not change the background of subsequent candidates.
         std::vector<uint8_t> excluded;
         if (source == SomaSource::Dark) {
             excluded.resize(px);
-            for (size_t p = 0; p < px; ++p) excluded[p] = owner[p] != -1;
+            for (size_t p = 0; p < px; ++p) excluded[p] = reserved.owner(p) != -1;
         }
         const bool activity = source == SomaSource::Activity;
         const auto& map = activity ? e.activitySeeds : source == SomaSource::Dark ? e.darkSeeds : e.meanSeeds;
-        const auto seeds = peaks(map, ch, cw, o.somaThreshold, cancel, activity ? &e.meanSeeds : nullptr);
+        const bool planned = activity && activityPlan;
+        const size_t first = out.stat.size();
+        std::vector<Seed> local;
+        if (!planned) local = peaks(map, ch, cw, o.somaThreshold, cancel, activity ? &e.meanSeeds : nullptr);
+        const auto& seeds = planned ? activityPlan->points : local;
         for (const Seed& seed : seeds) {
             if (canceled(cancel)) return err = "Canceled", false;
+            if (planned && out.stat.size() - first >= activityPlan->limit) break;
             if (int(out.stat.size()) >= o.maxRois) break;
-            if (blocked[size_t(seed.y) * cw + seed.x]) continue;
+            if (reserved.blocked(seed.y, seed.x)) continue;
             if (!inDetectArea(o, seed.y, seed.x, ch, cw)) continue;  // (2026-12-10) the area: no cell seeded outside
             RoiStat roi;
             std::vector<size_t> mask, background;
@@ -913,35 +989,12 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
                 if (!makeMask(e, seed, ring, source, o.connected, roi, mask, background, excluded, &footprint)) continue;
             }
             if (!inDetectArea(o, roi.med[0], roi.med[1], ch, cw)) continue;
-            size_t overlap = 0;
-            std::vector<int> newlyShared;
-            for (size_t p : mask) {
-                overlap += owner[p] != -1;
-                if (owner[p] >= 0) newlyShared.push_back(owner[p]);
-            }
-            if (double(overlap) / mask.size() > maxOverlap) continue;
-            std::sort(newlyShared.begin(), newlyShared.end());
-            bool acceptable = true;
-            for (size_t j = 0; j < newlyShared.size();) {
-                const size_t r = size_t(newlyShared[j]);
-                size_t end = j + 1;
-                while (end < newlyShared.size() && newlyShared[end] == newlyShared[j]) ++end;
-                if (double(overlaps[r] + end - j) / out.stat[r].xpix.size() > maxOverlap) { acceptable = false; break; }
-                j = end;
-            }
-            if (!acceptable) continue;
-            for (int r : newlyShared) ++overlaps[size_t(r)];
-            for (size_t p : mask) owner[p] = owner[p] == -1 ? int(out.stat.size()) : -2;
-            overlaps.push_back(overlap);
-            for (int y = std::max(0, seed.y - int(std::ceil(e.radiusY))); y <= std::min(ch - 1, seed.y + int(std::ceil(e.radiusY))); ++y)
-                for (int x = std::max(0, seed.x - int(std::ceil(e.radiusX))); x <= std::min(cw - 1, seed.x + int(std::ceil(e.radiusX))); ++x) {
-                    const double dy = (y - seed.y) / e.radiusY, dx = (x - seed.x) / e.radiusX;
-                    if (dy * dy + dx * dx <= 0.75 * 0.75) blocked[size_t(y) * cw + x] = 1;
-                }
+            if (!reserved.accept(seed.y, seed.x, mask)) continue;
             for (int& y : roi.ypix) y += y0;
             for (int& x : roi.xpix) x += x0;
             roi.med[0] += y0, roi.med[1] += x0;
             out.stat.push_back(std::move(roi));
+            if (acceptedSeeds) seedsBeforeStats.push_back({seed.y + y0, seed.x + x0, seed.score, source});
         }
     }
     if (canceled(cancel)) return err = "Canceled", false;
@@ -953,15 +1006,82 @@ bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e
     stats.somaCrop = false;  // already a soma mask, possibly a ring; do not crop the shell in the statistics
     stats.maxOverlap = maxOverlap;  // also populate actual overlap flags when the user allows 100%
     roiStats(out.stat, h, w, stats);
-    return canceled(cancel) ? (err = "Canceled", false) : true;
+    if (canceled(cancel)) return err = "Canceled", false;
+    if (acceptedSeeds) {
+        if (out.stat.size() == seedsBeforeStats.size()) {
+            *acceptedSeeds = std::move(seedsBeforeStats);
+        } else {
+            // roiStats can discard masks. Every surviving mask has a solely owned pixel
+            // because the aggregate overlap cap above is at most 50%.
+            for (const auto& roi : out.stat) {
+                for (size_t i = 0; i < roi.ypix.size(); ++i) {
+                    const int id = reserved.owner(size_t(roi.ypix[i] - y0) * cw + (roi.xpix[i] - x0));
+                    if (id < 0) continue;
+                    acceptedSeeds->push_back(seedsBeforeStats[size_t(id)]);
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool detectSoma(const std::vector<float>& mov, int nb, int ch, int cw, int y0, int x0, int h, int w,
+                const DetectOptions& o, SomaPolarity polarity, DetectOutput& out, std::string& err, const std::atomic<bool>* cancel) {
+    out = {};
+    SomaEvidence evidence;
+    return makeSomaEvidence(mov, nb, ch, cw, o, polarity, evidence, err, cancel) &&
+           detectSomaFromEvidence(mov, evidence, y0, x0, h, w, o, polarity, out, err, cancel);
+}
+
+bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const DetectOptions& o,
+                      SomaEvidence& out, std::string& err, const std::atomic<bool>* cancel) {
+    return makeSomaEvidence(mov, nb, h, w, o, configuredPolarity(o), out, err, cancel);
+}
+
+bool detectSomaFromEvidence(const std::vector<float>& mov, const SomaEvidence& e, int y0, int x0, int h, int w,
+                            const DetectOptions& o, DetectOutput& out, std::string& err, const std::atomic<bool>* cancel) {
+    return detectSomaFromEvidence(mov, e, y0, x0, h, w, o, configuredPolarity(o), out, err, cancel);
 }
 
 bool detectSoma(const std::vector<float>& mov, int nb, int ch, int cw, int y0, int x0, int h, int w,
                 const DetectOptions& o, DetectOutput& out, std::string& err, const std::atomic<bool>* cancel) {
-    out = {};
-    SomaEvidence evidence;
-    return makeSomaEvidence(mov, nb, ch, cw, o, evidence, err, cancel) &&
-           detectSomaFromEvidence(mov, evidence, y0, x0, h, w, o, out, err, cancel);
+    return detectSoma(mov, nb, ch, cw, y0, x0, h, w, o, configuredPolarity(o), out, err, cancel);
+}
+
+bool fitSomaProjection(const std::vector<float>& image, const SomaEvidence& reference,
+                       const DetectOptions& o, bool invert,
+                       std::vector<SomaProjectionCandidate>& candidates, std::string& err) {
+    return fitSomaProjection(image, reference, o, invert, candidates, err, nullptr);
+}
+
+bool fitSomaProjection(const std::vector<float>& image, const SomaEvidence& reference,
+                       const DetectOptions& o, bool invert, std::vector<SomaProjectionCandidate>& candidates,
+                       std::string& err, const std::atomic<bool>* cancel) {
+    candidates.clear();
+    if (canceled(cancel)) return err = "Canceled", false;
+    const int h = reference.height, w = reference.width;
+    if (h < 1 || w < 1 || image.size() != size_t(h) * w || image.size() != reference.samples.size() ||
+        !(reference.radiusY > 0 && reference.radiusY <= 100 && reference.radiusX > 0 && reference.radiusX <= 100) ||
+        !(o.somaThreshold > 0 && core::finiteBits(o.somaThreshold)) ||
+        (o.area && o.area->size() != image.size()))
+        return err = "NeoSoma: invalid projection size, radius, threshold or area", false;
+    SomaEvidence e;
+    ThreadPool pool(o.threads);
+    auto response = projectionResponse(image, reference, invert, e, pool, cancel);
+    if (canceled(cancel)) return err = "Canceled", false;
+    const BackgroundRing ring(e);
+    for (const auto& seed : peaks(response, h, w, o.somaThreshold, cancel)) {
+        if (canceled(cancel)) { candidates.clear(); return err = "Canceled", false; }
+        if (!inDetectArea(o, seed.y, seed.x, h, w)) continue;
+        std::vector<size_t> pixels, background;
+        RoiStat roi;
+        if (makeMask(e, seed, ring, SomaSource::Bright, o.connected, roi, pixels, background, {}) &&
+            inDetectArea(o, roi.med[0], roi.med[1], h, w))
+            candidates.push_back({seed.y, seed.x, seed.score, std::move(roi)});
+    }
+    if (canceled(cancel)) { candidates.clear(); return err = "Canceled", false; }
+    return true;
 }
 
 }  // namespace neo2p

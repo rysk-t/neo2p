@@ -62,6 +62,27 @@ void writeJson(const fs::path& path, const json& data) {
     require(bool(out), "Cannot write " + path.u8string());
 }
 
+void testReviewRanking() {
+    std::vector<neo2p::RoiStat> rows(4);
+    for (int i = 0; i < 4; ++i) {
+        auto& r = rows[i];
+        const double v = i < 2 ? 1. : i;
+        r.compact = 5 - v;
+        r.npix = int(v);
+        r.solidity = r.imgCorr = r.vcorrRing = r.maxProjRing = v;
+        r.snr = r.skew = float(5 - v);
+        r.peakZ = r.spksMaxZ = r.maxFExcessZ = 5 - v;
+        r.neoProb = .41;
+    }
+    // Tied rows occupy mid-percentile 1/4 in structure and 3/4 in function.
+    const auto scores = s2p::neoProbReviewScores(rows);
+    require(scores == std::vector<double>({.375, .375, .5625, .6875}), "Within-plane review ranks and compactness sign");
+    require(rows.front().neoProb == .41, "Review ranking must preserve classifier score");
+    rows.resize(1);
+    require(s2p::neoProbReviewScores(rows) == std::vector<double>({.5}), "Singleton review is neutral");
+    require(s2p::neoProbReviewScores({}).empty(), "Empty review catalog");
+}
+
 void testBinning() {
     uint64_t invalid = 0x12;
     const int16_t raw[] = {2, 6, 10, 14, 18, 22};
@@ -463,6 +484,13 @@ void testMeasures(const fs::path& dir) {
     require(neo2p::readNpyAs(dir / "iscell.npy", "<f8", shape, saved) && shape == std::vector<int64_t>{2, 2} &&
             neo2p::readNpyAs(dir / "iscell_classifier.npy", "<f8", shape, backup) && backup == iscell &&
             saved == std::vector<double>{1, .23, 0, .91}, "Applying the threshold writes only column zero and preserves the original backup");
+    p.stat[0].somaScore = .25;
+    if (!s2p::applySomaScore(p, .30, err)) throw std::runtime_error(err);
+    require(p.iscell == std::vector<double>({0, .23, 0, .91}) &&
+            neo2p::readNpyAs(dir / "iscell_classifier.npy", "<f8", shape, backup) && backup == iscell,
+            "neoSoma review leaves unscored ROIs, probabilities and the first backup alone");
+    require(!s2p::applySomaScore(p, 1.5, err), "Invalid neoSoma thresholds are rejected");
+    err.clear();
     fs::remove(dir / "Vcorr.npy");
     require(neo2p::writeNpy(dir / "max_proj.npy", "<f4", {4, 9}, proj), "Write a same-length wrong-shaped detection image");
     if (!s2p::loadPlane(dir, p, err)) throw std::runtime_error(err);
@@ -716,6 +744,15 @@ void testAdvancedMeasures() {
     require(added.baseComputed==1&&added.advancedComputed==1&&added.imageComputed==6&&added.stat[0].timeAsym==kept,"Adding one ROI calculates only its trace features and refreshes spatial context");
     std::atomic<bool> cancelled{true};auto stopped=s2p::calculateRoiMeasures(pending,true,nullptr,&cancelled);
     require(!stopped.stat.back().measured&&!pending.stat.back().measured,"Cancellation neither calculates pending ROIs nor changes the source");
+    const auto basic = cur::tableColumns(false, true), extra = cur::tableColumns(true, true);
+    require(basic == cur::tableColumns(false, false) && basic.back() == cur::MeanImg &&
+            cur::tableColumns(true, false).back() == cur::DiamRatio, "Unscored and basic tables keep the existing layout");
+    require(extra.size() == cur::ColumnCount && extra[0] == cur::Id && extra[1] == cur::Cell &&
+            extra[2] == cur::SomaScore && extra[3] == cur::SomaReview && extra[4] == cur::SomaMotionR2 &&
+            !(cur::advancedFeatures() & cur::featureBit(cur::SomaScore)), "Show model outputs early and never feed scores back into training");
+    for (int col : extra)
+        require(cur::columnFromTableId(cur::columnTableId(col)) == col && std::count(extra.begin(), extra.end(), col) == 1,
+                "Unique, stable column identifiers");
     const auto high=cur::featureBit(cur::DiamRatio),old=cur::FeatureMask(0xffffffu);
     require(sizeof(cur::FeatureMask)==8 && high>(cur::FeatureMask(1)<<32) && !(old&high) &&
             cur::columnFromTableId(cur::columnTableId(cur::DiamRatio))==cur::DiamRatio,
@@ -1199,6 +1236,7 @@ int main(int argc, char** argv) {
         } else {
             const TempFolder temp;
             testBinning();
+            testReviewRanking();
             testPackedNaNMask();
             testMaskedExtraction(temp.path / "cells");
             testExactNeuropil();

@@ -5,6 +5,7 @@
 #include "finite_bits.h"
 #include "viewer_app.h"
 #include "plane_specs.h"
+#include "run_artifacts.h"
 #include "scan_values.h"
 
 namespace viewer {
@@ -263,19 +264,24 @@ fs::path ViewerApp::motionFileToWrite() const {
     return motionCacheFile(*rec_,entries_[size_t(entry_)].name,scanId(),true);
 }
 
-void ViewerApp::loadMotion() {
+bool ViewerApp::loadMotion(bool requested) {
     const fs::path f = motionFile();
     std::error_code ec;
-    if (f.empty() || !fs::exists(f, ec)) return;
+    if (f.empty() || !fs::exists(neo2p::ioPath(f), ec)) {
+        if (requested) motionErr_ = "No saved motion for the current recording and scan correction";
+        return false;
+    }
     auto m = std::make_shared<MotionTable>();
     std::string err;
-    if (m->load(f, err) && m->T == rec_->T && m->Z == rec_->Z && m->scanFingerprint==scanId()) {
+    if (m->load(f, err) && neo2p::matchesMotionCache(*m,rec_->T,*rec_,neo2p::motionRecordingFingerprint(*rec_),scanId(),err)) {
         motion_ = m, motionNonrigid_ = m->opt.nonrigid, motionBlock_ = m->opt.side(), motionBlockUm_ = m->opt.blockUm, motionPasses_ = m->opt.passes, motionStamp_ = fileStamp(f);
         motionMaxRigid_ = std::clamp(m->opt.maxRigid, 1, MotionOptions::kMaxRigidLimit);
         motionMaxBlock_ = std::clamp(m->opt.maxBlock, 1, MotionOptions::kMaxBlockLimit);
         motionErr_=motionMeasureWarnings(*rec_,*m);
+        return true;
     } else {
         motionErr_ = err.empty()?"Motion table differs in dimensions or scan coordinates; recompute":err;
+        return false;
     }
 }
 
@@ -294,7 +300,6 @@ void ViewerApp::startMotion() {
     const bool alongZ = r->T == 1 && r->Z > 1;
     std::vector<int> planes;
     for (int s = 0; s < std::min(r->planes, kMaxPlanes); ++s) planes.push_back(s);
-    j->total = int(planes.size()) * r->T * r->Z * (alongZ ? 1 : motionPasses_);
     MotionOptions o;
     if (motion_) o.interpolation = motion_->opt.interpolation;
     o.nonrigid = motionNonrigid_;
@@ -307,6 +312,9 @@ void ViewerApp::startMotion() {
     const fs::path file = motionFileToWrite();
     // Time-multiplex: the direct and delayed images measured apart, each lane's shifts on its channels.
     const std::vector<std::vector<int>> lanes = motionLanes(*r);
+    const int perFrame = sc && r->Z==1 ? std::max(1,int(lanes.size())) : r->Z;
+    const int64_t total = int64_t(planes.size()) * r->T * perFrame * (alongZ ? 1 : motionPasses_);
+    j->total = total <= std::numeric_limits<int>::max() ? int(total) : 0;
     j->th = std::thread([jp, r, planes, alongZ, o, file, lanes,sc] {
         auto m = std::make_shared<MotionTable>();
         m->alongZ = alongZ, m->opt = o, m->T = r->T, m->Z = r->Z;
@@ -322,9 +330,8 @@ void ViewerApp::startMotion() {
                 // ~11 MB/s the first time); the readers held with r, gone with this getter.
                 const auto readers = std::make_shared<viewer::PlaneReaders>();
                 auto get = [r, s, readers,sc](int t, int z, Frame& f) { return sc?sc->frame(*r,t,z,s,f):readers->planeFrame(*r, t, z, s, f); };
-                const bool ok=sc && r->Z==1 ? sc->measure(*r,s,o,lanes,pool,pm,jp->cancel,err) :
+                const bool ok=sc && r->Z==1 ? sc->measure(*r,s,o,lanes,pool,pm,jp->cancel,err,&jp->progress) :
                     measureLanes(s, r->T, r->Z, alongZ, o, lanes, get, pool, pm, jp->cancel, jp->progress, err);
-                if (sc && r->Z==1) jp->progress+=r->T*o.passes;
                 if (ok)
                     for (PlaneMotion& p : pm) m->planes.push_back(std::move(p));
                 else if (jp->cancel) break;
@@ -337,7 +344,8 @@ void ViewerApp::startMotion() {
         }
         if (jp->cancel) jp->err = "Canceled";
         else if (m->planes.empty()) jp->err = "Motion correction: no frames to measure";
-        else if (jp->err.empty() && !file.empty() && (!neo2p::ensureCacheDirectory(file.parent_path(),jp->saveErr)||!m->save(file, jp->saveErr))) jp->saveErr = "Cannot save motion shifts: " + jp->saveErr;
+        else if (jp->err.empty() && !file.empty() && (!neo2p::ensureCacheDirectory(file.parent_path(),jp->saveErr)||
+                 !m->save(file,jp->saveErr,true,neo2p::motionRecordingFingerprint(*r)))) jp->saveErr = "Cannot save motion shifts: " + jp->saveErr;
         if (jp->err.empty()) jp->out = m;
         jp->done = true;
     });
@@ -646,12 +654,21 @@ void ViewerApp::processingControls() {
         tip(fmt("Measure smooth per-block shifts across %s px blocks (block phase correlation)", blockChosen().blockPx().c_str()),
             fmt("%s 画素のブロックごとのずれを滑らかにつないで合わせる (ブロックごとの位相相関)", blockChosen().blockPx().c_str()));
         motionNonrigid_ = nr == 1;
-        ImGui::SameLine();
-        ImGui::BeginDisabled(motionJob_ != nullptr || scanJob_ != nullptr);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", motionCompatible() ? (motionOn_ ? "Applied" : "Loaded") : "Shifts");
+        ImGui::SameLine(110 * scale_);
+        ImGui::BeginDisabled(motionJob_ != nullptr || scanJob_ != nullptr || alignJob_ != nullptr);
         if (ImGui::Button("Compute##mc")) startMotion();
-        ImGui::EndDisabled();
         tip("Compute and save shifts for the current scan coordinates; raw and scan-corrected tables are separate.",
             "現在の走査座標で揺れを計測・保存する。生の表と走査補正付きの表は別ファイル。");
+        gui::sameLineIfFits(ImGui::CalcTextSize("Load saved").x+2*ImGui::GetStyle().FramePadding.x);
+        if (ImGui::Button("Load saved##mc") && loadMotion(true)) {
+            motionOn_=true;
+            afterProcChange();
+        }
+        tip("Show the saved shifts from Signal extraction or Compute without measuring again. Select the same scan correction first.",
+            "Signal extraction または Compute で保存した揺れ補正を再計算せずに表示します。走査補正は同じものを選んでください。");
+        ImGui::EndDisabled();
         if (motionNonrigid_) {  // as the acquisition software's 
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted("Block [px]");

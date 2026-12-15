@@ -14,7 +14,7 @@
 
 #include "motion_correct.h"
 #include "finite_bits.h"
-#include "soma.h"
+#include "soma_search.h"
 
 namespace neo2p {
 namespace {
@@ -581,7 +581,11 @@ bool detectWithMethod(std::vector<float>& mov, int nb, int ch, int cw, int y0, i
         return true;
     }
     if (o.method == DetectMethod::Lccd) return detectLccd(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
-    if (o.method == DetectMethod::NeoSoma) return detectSoma(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
+    if (o.method == DetectMethod::NeoSoma) {
+        SomaSearch search;
+        return search.prepare(mov, nb, ch, cw, o, err, cancel) &&
+               search.detect(mov, y0, x0, h, w, o.somaThreshold, out, err, cancel);
+    }
     LccdBlocks blocks;
     DetectOptions hybrid = o;
     hybrid.lccdMeanImage = true;  // (the cell bodies seen in the mean image as well)

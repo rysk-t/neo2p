@@ -145,7 +145,7 @@ public:
     std::string takeReadTiming()const;
     bool measure(int path,const core::vproc::MotionOptions& o,const std::vector<std::vector<int>>& lanes,
                  core::motion::ThreadPool& pool,std::vector<core::vproc::PlaneMotion>& out,
-                 const std::atomic<bool>& cancel,std::string& err)const;
+                 const std::atomic<bool>& cancel,std::string& err,std::atomic<int>* done=nullptr)const;
 private:
     struct MemberCal {
         scan::ScanGeometry geometry;

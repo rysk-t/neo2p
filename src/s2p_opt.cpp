@@ -20,7 +20,7 @@
 #include "detect_prepared.h"
 #include "motion_correct.h"
 #include "s2p_shared.h"
-#include "soma.h"
+#include "soma_search.h"
 #include "text.h"
 
 namespace neo2p {
@@ -456,7 +456,7 @@ bool search(const std::vector<float>& binned, int nb, int h, int w, double umY, 
                 floats += images.meanImg.capacity() + images.maxProj.capacity() + images.Vcorr.capacity();
                 retained += floats * sizeof(float);
             }
-            constexpr size_t budget = 1024u << 20;
+            const size_t budget = neo2p::pcaWorkspaceBudget();
             if (!neo2p::pcaDenoise(denoised, nb, h, w, base.denoiseBlock, pool.size(), false, &pool,
                                    budget - std::min(retained, budget), base.failCachedPcaForTest && !states[0].movie.empty(), &cancel))
                 return err = cancel ? "Canceled" : "Auto-optimize: PCA denoise failed", false;
@@ -583,8 +583,8 @@ bool searchSoma(const std::vector<float>& binned, int nb, int h, int w, double u
     auto opts = base.detect;
     opts.threads = base.threads;
     opts.maxRois = std::min(opts.maxRois, 8000);
-    neo2p::SomaEvidence evidence;
-    if (!neo2p::makeSomaEvidence(binned, nb, h, w, opts, evidence, err, &cancel)) return false;
+    neo2p::SomaSearch search;
+    if (!search.prepare(binned, nb, h, w, opts, err, &cancel)) return false;
     // Unlike the Suite2p scale, the NeoSoma diameter describes the *outer* cell body (including a
     // possibly dark nucleus). Keep that user/mean-image estimate; tune sensitivity at this size.
     std::vector<double> candidates;
@@ -612,7 +612,9 @@ bool searchSoma(const std::vector<float>& binned, int nb, int h, int w, double u
         }
         opts.somaThreshold = candidates[size_t(index)];
         DetectOutput det;
-        if (!neo2p::detectSomaFromEvidence(binned, evidence, 0, 0, h, w, opts, det, err, &cancel)) return false;
+        using Output = neo2p::SomaSearch::Output;
+        const auto output = withClassifier && classifier.usesSoma ? Output::Scored : Output::Masks;
+        if (!search.detect(binned, 0, 0, h, w, opts.somaThreshold, det, err, &cancel, output)) return false;
         OptimizeTrial trial;
         trial.somaThreshold = opts.somaThreshold;
         trial.isBaseline = index == 0;

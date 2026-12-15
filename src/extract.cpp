@@ -341,7 +341,7 @@ inline void quarterSum(const float* f, const uint32_t* first, const uint8_t* bit
 }  // namespace
 
 void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, int threads, std::vector<float>& F, std::vector<float>& Fneu,
-                   bool exactSums) {
+                   bool exactSums, int frameGroup) {
     const size_t n = m.cell.size();
     F.assign(n * size_t(T), std::numeric_limits<float>::quiet_NaN());
     Fneu.assign(n * size_t(T), std::numeric_limits<float>::quiet_NaN());
@@ -387,10 +387,11 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
 #endif
     ThreadPool pool(threads);
     const int K = pool.size();
-    std::atomic<int> next{0};
+    std::atomic<int64_t> next{0};
     // frames in a row a thread (2026-11-22: its reads follow one another in the file); shorter for a short
     // recording, each worker some
-    const int kRun = std::clamp(T / std::max(1, 4 * K), 1, 16);
+    const int group = std::clamp(frameGroup, 1, T);
+    const int kRun = group * std::max(1, std::clamp(T / std::max(1, 4 * K), 1, 16) / group);
     // Four frames at once (the same sums per frame, in the same order, as one at a time) only while every worker's four
     // frame buffers fit the memory budget; else one buffer a worker and one frame at a time, as before.
     constexpr size_t kQuadBudget = size_t(128) << 20;
@@ -444,8 +445,8 @@ void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, i
         // A frame summed as integers is taken alone (2026-12-09: four at once were slower then, their four buffers not in
         // the cache together), and after one the frames are read one at a time until one is not.
         bool alone = false;
-        for (int t0; (t0 = next.fetch_add(kRun)) < T;) {
-            const int tEnd = std::min(T, t0 + kRun);
+        for (int64_t start; (start = next.fetch_add(kRun)) < T;) {
+            const int t0 = int(start), tEnd = t0 + std::min(T - t0, kRun);
             for (int t = t0; t < tEnd;) {
                 if (quad && !alone && t + 4 <= tEnd) {
                     const bool ok0 = frame(t, buf0.data()), exact0 = ok0 && exactFrame(buf0.data());
@@ -707,6 +708,12 @@ double statOf(const RoiStat& s, const std::string& k) {
 }  // namespace
 
 bool Classifier::load(const std::string& file, std::string& err, bool allowExtended) {
+    if (file == kSomaClassifier) {
+        *this = Classifier{};
+        usesSoma = true;
+        return true;
+    }
+    usesSoma = false;
     const bool builtin = file == kBuiltinClassifier;
     std::ifstream in;
     if (!builtin) {
@@ -758,6 +765,7 @@ bool Classifier::fit(const std::vector<RoiStat>& stat, const std::vector<double>
     for (const std::string& k : ks)
         if (!knownStat(k)) return err = "classifier: unknown statistic " + k, false;
     const int nodes = 100;
+    usesSoma = false;
     keys = ks, grid.assign(K, {}), p.assign(K, {}), coef.assign(K, 0.0), intercept = 0;
     std::vector<size_t> ix(nodes);  // np.linspace(0, n - 1, nodes).astype(int)
     for (int j = 0; j < nodes; ++j) ix[size_t(j)] = size_t(double(j) * double(n - 1) / double(nodes - 1));
@@ -854,6 +862,7 @@ bool Classifier::fit(const std::vector<RoiStat>& stat, const std::vector<double>
 }
 
 bool Classifier::save(const std::string& file, const std::string& source, int rois, std::string& err) const {
+    if (usesSoma) return err = "The built-in neoSoma model cannot be saved as a Suite2p classifier", false;
     nlohmann::json j;
     j["source"] = source, j["keys"] = keys, j["grid"] = grid, j["p"] = p, j["coef"] = coef, j["intercept"] = intercept, j["training_rois"] = rois;
     const auto dest=std::filesystem::u8path(file);
@@ -867,6 +876,14 @@ bool Classifier::save(const std::string& file, const std::string& source, int ro
 
 std::vector<double> Classifier::run(const std::vector<RoiStat>& stat) const {
     std::vector<double> out(stat.size() * 2);
+    if (usesSoma) {
+        for (size_t i = 0; i < stat.size(); ++i) {
+            const double score = stat[i].somaScore;
+            out[i * 2] = core::finiteBits(score) && score >= somaScoreThreshold() ? 1 : 0;
+            out[i * 2 + 1] = score;
+        }
+        return out;
+    }
     const bool extended = std::any_of(keys.begin(), keys.end(), [](const std::string& k) { return !legacyStat(k); });
     for (size_t r = 0; r < stat.size(); ++r) {
         double z = intercept;

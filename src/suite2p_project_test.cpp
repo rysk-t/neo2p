@@ -9,6 +9,7 @@
 #include "pickle_tree.h"
 #include "run_path.h"
 #include "s2p_run.h"
+#include "s2p_view.h"
 #include "stat_io.h"
 #include "suite2p_project.h"
 
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -290,7 +292,8 @@ void project(const std::string& module) {
 
     // A ROI added from suite2p's registered movie.
     s2p::Source src;
-    require(s2p::projectSource(p, 0, src, err), err);
+    const s2p::ProjectMovie movie(p);
+    require(s2p::projectSource(movie, 0, src, err) && src.W == kW && src.H == kH && src.T == kT && src.fs == p.fs, err);
     neo2p::RoiStat roi;
     block(roi, 26, 3, 3, 3);
     for (float& l : roi.lam) l = 1.f;
@@ -342,6 +345,46 @@ void project(const std::string& module) {
     require(sp::refresh(root, report, err) && report.empty() && !fs::exists(own / "stat.json"), "a plane of neo2p's own was read as suite2p's");
 }
 
+void playback() {
+    // 24 fps on a 60 Hz UI needs to alternate two and three display intervals.
+    double last = -1;
+    int frame = 19;
+    for (int i = 0; i <= 600; ++i) {
+        frame = s2pview::advanceMovieFrame(frame, 101, 24., 45. + i / 60., last);
+        require(frame == (19 + i * 24 / 60) % 101, "movie drift or incorrect wraparound");
+    }
+    last = 200.;
+    require(s2pview::advanceMovieFrame(95, 100, 30., 200.5, last) == 10, "skip missed display frames");
+    require(s2pview::advanceMovieFrame(7, 100, 24., 199., last) == 7 && last == 199., "reset the clock");
+    require(s2pview::advanceMovieFrame(0, 1, 120., 201., last) == 0, "single-frame playback");
+    require(s2pview::advanceMovieFrame(2, 100, 240., 201.25, last) == 62, "240 fps playback");
+
+    s2p::Source src;
+    src.W=3;src.H=1;src.T=9;src.framesPerFile={6,3};
+    int reads=0;
+    src.acquired=[](int t,int){return t!=5;};
+    src.frame=[&](int t,const std::vector<int>& which,const std::vector<float*>& out){
+        ++reads;
+        if(t==2||which.size()!=1||which.front()!=2)return false;
+        const float missing=std::numeric_limits<float>::quiet_NaN();
+        out[0][0]=float(t);out[0][1]=t%2?missing:float(10*t);out[0][2]=missing;
+        return true;
+    };
+    s2pview::MovieFrameReader reader(src,2);
+    std::atomic<bool> cancel{false};std::vector<float> img;
+    auto show=[&](int t,int n){return reader.read(t,n,img,cancel);};
+    require(show(1,3)&&img[0]==.5f&&img[1]==0&&std::isnan(img[2])&&reads==2,"short initial average and per-pixel masks");
+    require(show(2,3)&&img[0]==.5f&&reads==3,"missing movie frame and one new read per step");
+    require(show(3,3)&&img[0]==2&&std::isnan(img[1])&&reads==4,"expired observations leave the running mean");
+    require(show(4,3)&&img[0]==3.5f&&img[1]==40&&reads==5,"new observations after missing frames");
+    require(show(4,1)&&img[0]==4&&show(4,4)&&img[0]==8.f/3,"changing average on a paused frame");
+    require(show(5,4)&&img[0]==3.5f,"skip unacquired movie lanes");
+    require(show(6,4)&&img[0]==6,"average stops at recording boundaries");
+    require(show(8,4)&&img[0]==7&&show(7,4)&&img[0]==6.5f,"skipped frames and backward scrubbing");
+    require(show(0,4)&&img[0]==0,"average resets at wraparound");
+    cancel=true;require(!show(3,4),"cancel a movie average");
+}
+
 // A copy of a folder suite2p wrote: read, a label changed, a ROI taken out and another put back, one added.
 void real(const fs::path& root) {
     std::string report, err;
@@ -376,6 +419,7 @@ int main(int argc, char** argv) {
     try {
         if (argc > 2 && std::string(argv[1]) == "--real") return real(fs::u8path(argv[2])), 0;
         pickleRoundTrip();
+        playback();
         project("numpy.core.multiarray");
         project("numpy._core.multiarray");
         std::puts("suite2p_project_test: ok");

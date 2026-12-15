@@ -65,8 +65,8 @@ struct RunOptions {
     const neo2p::BinningTestHooks* binningTestHooks=nullptr;
     preprocess::Options preprocessing;
     preprocess::DeepCadProgress deepCadProgress; // runtime GUI status; not persisted
-    // Runtime progress (not persisted): the stage's name, its step count and the steps done. The stages before the
-    // frame pass have no count (0); the frame pass counts frames, the planes after it one step each.
+    // Runtime progress: name, total (0 if unknown), initial count. Motion counts frame visits
+    // across paths and passes. Binning counts time points, detection counts planes.
     std::function<void(const std::string&, int, int)> stage;
     std::vector<int> planes;  // the planes (indices of planeSpecs; --planes); empty: see paths
     std::vector<int> paths;   // every plane of these paths (--paths); empty: all
@@ -74,7 +74,8 @@ struct RunOptions {
     // The motion correction: measured (the default), taken from the recording's <name>_motion.json (file), or none.
     // kAuto: the table File would take (the current result's, with this run's scan fingerprint) when
     // it was measured with the same settings as Measure would use now; otherwise measured.
-    enum Motion { kNone, kMeasure, kFile, kAuto };
+    // kCache: explicitly use the matching viewer cache without falling back to measurement or previous ops.
+    enum Motion { kNone, kMeasure, kFile, kAuto, kCache };
     int motion = kMeasure;
     // its options (mc.channel >= 0: that channel registered, the lanes not apart; mc.blockUm, --mc-block-um: the nonrigid
     // blocks of mc.block px made about square on the sample from the recording's pixel size, MotionOptions::setBlock,
@@ -141,7 +142,7 @@ std::filesystem::path defaultClassifier(const std::filesystem::path& dir);
 std::vector<std::filesystem::path> classifierFolders(const std::filesystem::path& dir);
 // suite2p's pca_denoise on a binned movie (nb x Ly x Lx, in place; blocks of block px). BLAS / LAPACK from MKL or
 // Accelerate when built with them, else (or ownOnly: the tests) our own (linalg.h). The blocks on threads (0: all the
-// CPU's, fewer when their buffers would pass 1 GiB), the result the same whatever their number.
+// CPU's, bounded by the workspace budget), the result the same whatever their number.
 // cancel (may be null): looked at between the waves of blocks; set, it returns false (mov then not usable).
 bool pcaDenoise(std::vector<float>& mov, int nb, int Ly, int Lx, int block, int threads = 0, bool ownOnly = false,
                 const std::atomic<bool>* cancel = nullptr);

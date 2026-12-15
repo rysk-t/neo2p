@@ -1,16 +1,23 @@
 // neo2p: GPL-3.0-only. Read-only (until Run) background scan preflight.
 #pragma once
+#include <atomic>
 #include "run_artifacts.h"  // PreviousResults::scan: the current result's calibration
 #include "scan_prompt.h"
 #include "session.h"
 
 namespace neo2p::core::gui {
+// What build() is on, for the extraction window to say what Run waits for (after Select all, Run
+// stayed off for a while with nothing saying why).
+struct ScanPlanProgress {
+    enum Stage {Opening,Inspecting,Calibrating};
+    std::atomic<int> stage{Opening},inspected{0},members{0};
+};
 struct ExtractionScanPlan {
     std::shared_ptr<std::vector<neo2p::Member>> members;
     std::vector<ScanPrompt> prompts;
     neo2p::preprocess::Options options;
     nlohmann::json rows;
-    bool hasPreset=false,newCorrection=false;
+    bool hasPreset=false,newCorrection=false,motionCacheFound=false;
     std::string error;
 
     // `results` (the output folder) and `which` (the planes to run): the current result's scan calibration offered for
@@ -18,12 +25,13 @@ struct ExtractionScanPlan {
     // on changed. Empty `results`: estimated afresh ("Refresh scan values").
     bool build(const std::vector<std::filesystem::path>& paths,const std::string& preset,
                bool automatic,const std::atomic<bool>& cancel,int threads,
-               const std::filesystem::path& results={},const std::vector<int>& which={}){
+               const std::filesystem::path& results={},const std::vector<int>& which={},ScanPlanProgress* progress=nullptr){
         using namespace neo2p::preprocess;
         using Json=nlohmann::json;
         try{
             members=std::make_shared<std::vector<neo2p::Member>>();
             if(!neo2p::openSession(paths,0,*members,error)||cancel)return false;
+            if(progress)progress->members=int(members->size()),progress->stage=ScanPlanProgress::Inspecting;
             hasPreset=!preset.empty();
             if(hasPreset){
                 Json identity;
@@ -46,6 +54,7 @@ struct ExtractionScanPlan {
                 const auto& e=prompt.evidence();
                 if(!e.is_object()){error="Cannot inspect scan geometry";return false;}
                 options.scanEvidence.push_back(e);
+                if(progress)progress->inspected=int(i)+1;
                 if(explicitPreset){if(!options.sessionPreset)options.scanChoiceSource.push_back("user");continue;}
                 scan::GeometryOverride g;
                 bool enable=false;std::string source="off";
@@ -72,8 +81,16 @@ struct ExtractionScanPlan {
             // This uses exactly the same scan calibrator, frames, kernels,
             // per-member consent and estimates as the eventual pipeline.
             // No calibration, motion or choice file is written in preflight.
+            if(progress)progress->stage=ScanPlanProgress::Calibrating;
             Chain chain(*members,1);std::string report;
             if(!chain.calibrate(options,{},report,error,cancel,threads)||cancel)return false;
+            // A lightweight hint only. Run reopens and validates the table,
+            // including a new Compute made while this window was open.
+            const auto& first=members->front();
+            const auto base=members->size()>1?neo2p::sessionStem(*members)+"_session":first.e.name;
+            const auto cache=vproc::motionCacheFile(*first.r,base,chain.id());
+            std::error_code ec;
+            motionCacheFound=!cache.empty()&&std::filesystem::is_regular_file(neo2p::ioPath(cache),ec);
             rows=chain.scanDirections();
             for(size_t i=0;i<prompts.size();++i)
                 rows[i]["pending_choice"]=prompts[i].pending();

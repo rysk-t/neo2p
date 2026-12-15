@@ -34,7 +34,7 @@ TAU, NBINS, DIAMETER, THRESHOLD, SPATIAL_SCALE, HIGH_PASS, BLOCK, MAX_ROIS = 1.0
 
 
 def neo2p_settings(fs, classifier):
-    return ["--fs", str(fs), "--tau", str(TAU), "--nbins", str(NBINS), "--diameter", str(DIAMETER), "--threshold",
+    return ["--detector", "suite2p", "--fs", str(fs), "--tau", str(TAU), "--nbins", str(NBINS), "--diameter", str(DIAMETER), "--threshold",
             str(THRESHOLD), "--spatial-scale", str(SPATIAL_SCALE), "--high-pass", str(HIGH_PASS), "--mc-block", str(BLOCK),
             "--classifier", classifier]
 

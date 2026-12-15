@@ -5,7 +5,6 @@
 // channel a plane, the frames motion-corrected as the view corrects them.
 #include "finite_bits.h"
 #include "s2p_view.h"
-#include "detection_history.h"
 #include "per_thread.h"
 #include "recording_cache.h"
 #include "recording_process.h"
@@ -49,6 +48,58 @@ using namespace neo2p::core::vproc;
 namespace fs = std::filesystem;
 
 namespace s2pview {
+bool MovieFrameReader::read(int t, int average, std::vector<float>& out, const std::atomic<bool>& cancel) {
+    if (cancel || t < 0 || t >= source_.T || source_.W <= 0 || source_.H <= 0) return false;
+    const size_t px = size_t(source_.W) * source_.H;
+    out.resize(px);
+    average = std::clamp(average, 1, maxAverage);
+    if (average == 1) {
+        frames_.clear();
+        return source_.read(t, {plane_}, {out.data()}, {}, true);
+    }
+    // Do not blend the tail of a previous recording into the next one.
+    int begin = 0;
+    for (int n : source_.framesPerFile) {
+        if (n <= 0 || n > t - begin) break;
+        begin += n;
+    }
+    begin = std::max(begin, t - average + 1);
+    if (frames_.size() != size_t(average)) {
+        frames_.clear();
+        sum_.assign(px, 0);
+        count_.assign(px, 0);
+        frames_.resize(size_t(average));
+    }
+    for (auto& slot : frames_) {
+        if (slot.t < 0 || (slot.t >= begin && slot.t <= t)) continue;
+        for (size_t i = 0; i < slot.pixels.size(); ++i) if (finiteBits(slot.pixels[i])) {
+            sum_[i] -= slot.pixels[i];
+            if (!--count_[i]) sum_[i] = 0;
+        }
+        slot.t = -1;
+    }
+    bool present = false;
+    for (int k = begin; k <= t; ++k) {
+        if (cancel) return false;
+        auto& slot = frames_[size_t(k % average)];
+        if (slot.t != k) {
+            slot.pixels.resize(px);
+            if ((source_.acquired && !source_.acquired(k,plane_)) ||
+                !source_.read(k, {plane_}, {slot.pixels.data()}, {}, true)) slot.pixels.clear();
+            for (size_t i = 0; i < slot.pixels.size(); ++i) if (finiteBits(slot.pixels[i])) {
+                sum_[i] += slot.pixels[i];
+                ++count_[i];
+            }
+            slot.t = k;
+        }
+        present |= !slot.pixels.empty();
+    }
+    if (!present) return false;
+    for (size_t i = 0; i < px; ++i)
+        out[i] = count_[i] ? float(sum_[i] / count_[i]) : std::numeric_limits<float>::quiet_NaN();
+    return true;
+}
+
 bool resultInterpolation(const nlohmann::json& ops, motion::Interpolation& mode, std::string& err) {
     return neo2p::resultMotionInterpolation(ops,mode,err);
 }
@@ -182,7 +233,7 @@ static void infoOf(const Recording& r, const Entry& e, Info& info) {
     vproc::MotionTable m;
     std::string e2;
     const fs::path mf = motionCacheFile(r,e.name);
-    info.motionFile = !mf.empty() && m.load(mf, e2) && m.T == r.T && m.Z == r.Z && m.scanFingerprint.empty();
+    info.motionFile = !mf.empty() && m.load(mf, e2) && neo2p::matchesMotionCache(m,r.T,r,neo2p::motionRecordingFingerprint(r),{},e2);
 }
 
 bool setPlanesByFrame(const std::vector<fs::path>& paths, int n, std::string& err) {
@@ -242,6 +293,7 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
     const std::shared_ptr<Recording> r = members[0].r;
     const Entry& e = members[0].e;
     const int T = members.back().t0 + members.back().r->T;
+    const auto recordingId=neo2p::motionRecordingFingerprint(members);
     // The frames read with ReadFile, a reader lent each frame (2026-11-22: the motion, the bins and the traces
     // read every frame, from several threads: a 4.8 GB ND2 on a NAS, 120 -> 99 s in all with the bins in TEMP), the readers
     // kept with the recordings by whoever reads (the measuring below, then the Source).
@@ -258,7 +310,7 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
     std::shared_ptr<const vproc::MotionTable> have;  // the file, when it is this recording's (this session's)
     std::string why;                           // why not (the file named)
     bool wrongScan=false;
-    {
+    if (mc.mode != Motion::kNone) {
         std::shared_ptr<const vproc::MotionTable> m=mc.mode==Motion::kFile?mc.resolvedTable:nullptr;
         if(!m&&!mf.empty()){
             auto loaded=std::make_shared<vproc::MotionTable>();
@@ -272,20 +324,34 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
             why = "scan-coordinate motion table cannot be used on raw frames: " + u8(mf);
             if (mc.mode == Motion::kMeasure || mc.mode == Motion::kAuto)
                 report += why + "; measuring in raw coordinates instead\n";
-        } else have = m;
+        } else if ((mc.mode==Motion::kFile && !mc.file.empty()) || neo2p::matchesMotionCache(*m,T,*r,recordingId,{},why)) have = m;
+        else report+="Motion cache ignored: "+why+"\n";
     }
-    if (mc.mode == Motion::kFile && !have) {
+    const bool requireSaved = mc.mode == Motion::kFile || mc.mode == Motion::kCache;
+    if (requireSaved && !have) {
         if (motionFileError) *motionFileError = true;
         return err = "Motion file unusable: " + why, false;
     }
     std::vector<int> measure;  // the paths measured now
     if (mc.mode == Motion::kMeasure) {
         measure = need;
-    } else if (mc.mode == Motion::kAuto || mc.mode == Motion::kFile) {
-        for (int s : need)
-            if (!have || !have->plane(s)) measure.push_back(s);
-        if (mc.mode == Motion::kFile && !measure.empty()) {
+    } else if (mc.mode == Motion::kAuto || requireSaved) {
+        const auto specs=neo2p::planeSpecs(*r);
+        for (int s : need) {
+            bool covered=have && have->plane(s);
+            if (covered && mc.mode!=Motion::kFile) {
+                for (int k=0;k<int(specs.size());++k) {
+                    const auto& p=specs[size_t(k)];
+                    if (p.path!=s || (!mc.selectedPlanes.empty() &&
+                        std::find(mc.selectedPlanes.begin(),mc.selectedPlanes.end(),k)==mc.selectedPlanes.end())) continue;
+                    if (!have->validateChannel(s,p.channel,r->W,r->H,why)) {covered=false;break;}
+                }
+            }
+            if (!covered) measure.push_back(s);
+        }
+        if (requireSaved && !measure.empty()) {
             if (motionFileError) *motionFileError = true;
+            if(mc.mode==Motion::kCache&&!why.empty())return err="Viewer cache unusable: "+why,false;
             return err = fmt("Path %d missing from motion file: ", measure[0]) + u8(mf), false;
         }
     }
@@ -306,7 +372,8 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
         mt->opt = o;
         const std::vector<std::vector<int>> lanes = motionLanes(*r);
         motion::ThreadPool pool(0);
-        if (progress) progress->set("Motion", int(measure.size()) * T);
+        const int64_t total = int64_t(measure.size()) * T * r->Z;
+        if (progress) progress->set("Motion correction", total <= std::numeric_limits<int>::max() ? int(total) : 0, 0, report.size());
         std::atomic<int> done{0};
         std::vector<int> measured;  // (those not measured said above, not in the line below)
         for (int s : measure) {
@@ -336,7 +403,7 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
             }
         }
         std::string e2;
-        const bool saved = neo2p::ensureCacheDirectory(saveTo.parent_path(),e2)&&mt->save(saveTo, e2);
+        const bool saved = neo2p::ensureCacheDirectory(saveTo.parent_path(),e2)&&mt->save(saveTo,e2,true,recordingId);
         std::string which;
         for (int s : measured) which += fmt("%s%d", which.empty() ? "" : ",", s);
         if (which.empty()) which = "none";
@@ -348,7 +415,7 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
     const std::string used = !mt ? "" : !measure.empty() ? u8(saveTo) : u8(mf);  // the file the frames are corrected by
     src = s2p::Source{};
     src.recording = u8(r->firstFile());
-    src.recordingFingerprint=neo2p::motionRecordingFingerprint(members);
+    src.recordingFingerprint=recordingId;
     src.recordingIndex=nlohmann::json::array();
     for(const auto& m:members){
         nlohmann::json paths=nlohmann::json::array();for(const auto& f:m.r->dataFiles())paths.push_back(fs::absolute(f).u8string());
@@ -651,7 +718,7 @@ static bool replayResultSource(const std::vector<fs::path>& paths,const fs::path
     const std::atomic<bool>& cancel,s2p::Progress* progress,bool& unavailable);
 bool prepareCorrelationSource(const std::vector<fs::path>& paths,const fs::path& results,
     const nlohmann::json& ops,int seedPlane,s2p::Source& src,std::string& report,std::string& err,
-    const std::atomic<bool>& cancel,s2p::Progress* progress,bool preferBinary) {
+    const std::atomic<bool>& cancel,s2p::Progress* progress,bool preferBinary,ResultView view) {
     namespace prep=neo2p::preprocess;
     using json=nlohmann::json;
     try {
@@ -666,41 +733,50 @@ bool prepareCorrelationSource(const std::vector<fs::path>& paths,const fs::path&
             const bool active=set("xy")||set("time")||set("llr")||f.value("deepcad",json::object()).value("enabled",false);
             return !active||(scope!="signal"&&scope!="both"&&scope!="extract");
         };
-        // The result's data.bin: only when the recording cannot be replayed (moved, offline), as its pixels not
-        // observed are 0 there (NaN when replayed), and only when it is the movie of the run the ops are of: the
-        // newest Run in detection_history (a Restore puts an older run's ops over the newest run's data.bin).
+        // A restore replaces ops but leaves data.bin behind. History entries can subsequently be deleted.
+        // Verify the identity published with each binary, independently of the history list.
         const auto binary=[&](std::string& why)->bool{
             if(!preferBinary||!unfiltered(ops))return why="no unfiltered data.bin",false;
             const auto id=ops.value("run_id",std::string());
-            {std::string herr;const auto hist=neo2p::detectionHistory(results,herr);
-                for(const auto& h:hist){
-                    // Run and Auto-optimize both write data.bin; a before-restore copy does not.
-                    if(h.entry.value("mode",std::string("run"))=="before-restore")continue;
-                    bool mine=false;std::string newest;
-                    for(const auto& q:h.entry.at("planes"))if(q.value("plane",-1)==seedPlane){mine=true;newest=q.value("ops",json::object()).value("run_id",std::string());}
-                    if(!mine)continue;
-                    if(newest!=id)return why="data.bin is from a newer Run than the restored result",false;
-                    break;
-                }}
-            std::vector<fs::path> bins;
-            for(int k=0;k<kMaxPlanes*kMaxChannels;++k){
+            const bool selected = view == ResultView::Movie;
+            if (seedPlane >= kMaxPlanes*kMaxChannels) return why="invalid movie plane",false;
+            // A paused Movie must not hold a Windows file handle that blocks a re-run.
+            std::vector<fs::path> bins(selected ? size_t(seedPlane) : 0);
+            for(int k=selected?seedPlane:0;k<(selected?seedPlane+1:kMaxPlanes*kMaxChannels);++k){
                 const auto dir=results/("plane"+std::to_string(k)),b=dir/"data.bin";
                 std::error_code ec;if(!fs::exists(neo2p::ioPath(b),ec))break;
                 std::ifstream in(neo2p::ioPath(dir/"ops.json"));json other;
                 if(!in||!(in>>other)||other.value("Lx",0)!=W||other.value("Ly",0)!=H||other.value("nframes",0)!=T||!unfiltered(other)||
-                    other.value("run_id",std::string())!=id||fs::file_size(neo2p::ioPath(b),ec)!=uintmax_t(W)*H*T*2||ec){bins.clear();break;}
+                    other.value("run_id",std::string())!=id||fs::file_size(neo2p::ioPath(b),ec)!=uintmax_t(W)*H*T*2||ec||
+                    !neo2p::matchesRunMovie(b,id,k))return why="cannot verify data.bin for this Run and plane",false;
+                std::ifstream movie(neo2p::ioPath(b),std::ios::binary);
+                if(!movie)return why="data.bin could not be opened",false;
                 bins.push_back(b);
             }
-            if(seedPlane>=int(bins.size()))return why="no data.bin of this Run for every plane from plane0",false;
+            if(seedPlane>=int(bins.size()))return why=selected?"no data.bin for the selected plane":"no data.bin of this Run for every plane from plane0",false;
             src={};
             src.W=W;src.H=H;src.T=T;src.fs=ops.value("fs",0.);src.planes.resize(bins.size());
+            if(ops.contains("frames_per_file")&&ops.at("frames_per_file").is_array()){
+                int remaining=T;
+                for(const auto& n:ops.at("frames_per_file")){
+                    if(!n.is_number_integer()||n<=0||n>remaining){remaining=-1;break;}
+                    src.framesPerFile.push_back(n.get<int>());remaining-=n.get<int>();
+                }
+                if(remaining!=0)src.framesPerFile.clear();
+            }
             for(size_t k=0;k<bins.size();++k)src.planes[k].name="plane"+std::to_string(k);
-            src.frame=[bins,W,H,T](int t,const std::vector<int>& which,const std::vector<float*>& out){
+            src.frame=[bins=std::move(bins),id,W,H,T](int t,const std::vector<int>& which,const std::vector<float*>& out){
                 if(t<0||t>=T||which.size()!=out.size())return false;
                 const size_t px=size_t(W)*H;std::vector<int16_t> raw(px);
                 for(size_t i=0;i<which.size();++i){
-                    if(which[i]<0||size_t(which[i])>=bins.size())return false;
-                    std::ifstream f(neo2p::ioPath(bins[size_t(which[i])]),std::ios::binary);
+                    const int k=which[i];
+                    if(k<0||size_t(k)>=bins.size()||bins[size_t(k)].empty())return false;
+                    const auto& b=bins[size_t(k)];
+                    // Check around the open, then read from this handle only. Even an identically sized
+                    // replacement with a different Run ID must never supply pixels for the old result.
+                    if(!neo2p::matchesRunMovie(b,id,k))return false;
+                    std::ifstream f(neo2p::ioPath(b),std::ios::binary);
+                    if(!f||!neo2p::matchesRunMovie(b,id,k))return false;
                     f.seekg(std::streamoff(t)*std::streamoff(px)*2);
                     if(!f.read(reinterpret_cast<char*>(raw.data()),std::streamsize(px)*2))return false;
                     for(size_t j=0;j<px;++j)out[i][j]=float(raw[j]);
@@ -711,7 +787,11 @@ bool prepareCorrelationSource(const std::vector<fs::path>& paths,const fs::path&
         // data.bin only when the recording cannot be opened at all; any mismatch (another recording, fingerprint,
         // geometry, artifacts) stops here.
         std::string replayErr;bool unavailable=false;
-        if(replayResultSource(paths,results,ops,seedPlane,src,report,replayErr,cancel,progress,unavailable))return true;
+        if(replayResultSource(paths,results,ops,seedPlane,src,report,replayErr,cancel,progress,unavailable)){
+            const double savedRate=ops.value("fs",0.);
+            if(savedRate>0)src.fs=savedRate;
+            return true;
+        }
         if(cancel||!unavailable)return err=replayErr,false;
         std::string why;
         if(binary(why)){report+="(recording not replayed: "+replayErr+")\n";return true;}
@@ -763,11 +843,10 @@ static bool replayResultSource(const std::vector<fs::path>& paths,const fs::path
             return err="Result has alignment settings but no saved alignment artifact",false;
         motion::Interpolation interpolation;if(!resultInterpolation(ops,interpolation,err))return false;
         if(expected.empty()&&p.value("scan",std::string("none"))=="none"&&alignFile.empty()){
-            // A result that does not say how it was corrected (before run_id / motion_file were written): as before,
-            // the recording's motion file if there is one, else measured.
-            const bool known=ops.contains("run_id")||ops.contains("motion_file");
-            Motion mc=known?Motion{motionFile.empty()?Motion::kNone:Motion::kFile,true,128,{seed.path},motionFile,false,interpolation}
-                           :Motion{Motion::kAuto,true,128,{},{},false,interpolation};
+            // Opening a result must not measure motion or update the recording's cache.
+            if(!ops.contains("motion_file") && motionFile.empty())
+                return err="This older result has no saved motion information. Run extraction again to replay it.",false;
+            Motion mc{motionFile.empty()?Motion::kNone:Motion::kFile,true,128,{seed.path},motionFile,false,interpolation};
             if(!prepareSession(paths,mc,src,report,err,cancel,progress,xb))return false;
             report+="Correlation source: legacy corrected movie (no filters)\n";return true;
         }
@@ -892,7 +971,7 @@ bool inspectSession(const std::vector<fs::path>& paths, Info& info, std::string&
     vproc::MotionTable motion;
     std::string why;
     const auto file=motionCacheFile(*members[0].r,sessionStem(members)+"_session");
-    info.motionFile = motion.load(file,why)&&motion.scanFingerprint.empty()&&motion.T==info.T&&motion.Z==info.Z;
+    info.motionFile = motion.load(file,why)&&neo2p::matchesMotionCache(motion,info.T,*members[0].r,neo2p::motionRecordingFingerprint(members),{},why);
     return true;
 }
 

@@ -9,6 +9,8 @@
 #include <optional>
 
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -19,8 +21,36 @@
 
 namespace s2pview {
 
+// Consume only complete playback intervals. The remainder carries over to the next UI redraw.
+inline int advanceMovieFrame(int frame, int count, double fps, double now, double& last) {
+    if (last < 0 || now < last || count <= 0 || !(fps > 0)) {
+        last = now;
+        return frame;
+    }
+    const double steps = std::floor((now - last) * fps + 1e-9);
+    if (steps < 1) return frame;
+    last += steps / fps;
+    return int((int64_t(frame) + int64_t(std::fmod(steps, double(count)))) % count);
+}
+
+// One reader per Movie worker. Keep overlapping frames so advancing by one
+// frame costs only one source read, even with the longest display average.
+class MovieFrameReader {
+public:
+    static constexpr int maxAverage = 16;
+    MovieFrameReader(const s2p::Source& source, int plane) : source_(source), plane_(plane) {}
+    bool read(int t, int average, std::vector<float>& out, const std::atomic<bool>& cancel);
+private:
+    const s2p::Source& source_;
+    int plane_;
+    struct Slot { int t = -1; std::vector<float> pixels; };
+    std::vector<Slot> frames_;
+    std::vector<double> sum_;
+    std::vector<uint8_t> count_;
+};
+
 struct Motion {
-    enum Mode { kAuto, kMeasure, kFile, kNone };  // auto: the file if there, else measured
+    enum Mode { kAuto, kMeasure, kFile, kNone, kCache };  // persisted in detection history
     int mode = kAuto;
     bool nonrigid = true;
     int block = 128;
@@ -33,6 +63,9 @@ struct Motion {
     // File selected and validated by the shared resolver. Use the exact
     // loaded values, rather than opening a mutable recording cache twice.
     std::shared_ptr<const neo2p::core::vproc::MotionTable> resolvedTable;
+    // A selected path can contain both direct and delayed channels. Only
+    // require shifts for the planes actually requested by Signal Extraction.
+    std::vector<int> selectedPlanes;
 };
 
 // Final resampling recorded by the run that produced these ROI results.
@@ -113,11 +146,12 @@ bool prepare(const std::filesystem::path& path, const Motion& m, s2p::Source& sr
 // reference and kept as _cached\<first>-<last>_<n>_<digest>_session_motion.json beside the first (their own files untouched).
 bool prepareSession(const std::vector<std::filesystem::path>& paths, const Motion& m, s2p::Source& src, std::string& report, std::string& err,
                     const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr);
-// Read-only replay of a result's corrected, unfiltered movie. Uses its own
-// data.bin when available and unfiltered, otherwise the shared Run chain.
+// Read-only replay of a result's corrected, unfiltered movie. When the recording is offline,
+// correlation requires contiguous planes while playback needs only the selected plane.
+enum class ResultView { Correlation, Movie };
 bool prepareCorrelationSource(const std::vector<std::filesystem::path>& paths,const std::filesystem::path& results,
     const nlohmann::json& ops,int seedPlane,s2p::Source& src,std::string& report,std::string& err,
-    const std::atomic<bool>& cancel,s2p::Progress* progress=nullptr,bool preferBinary=true);
+    const std::atomic<bool>& cancel,s2p::Progress* progress=nullptr,bool preferBinary=true,ResultView view=ResultView::Correlation);
 // The result's recording replayed with its Run's scan -> motion -> xbin -> alignment (no filters; never data.bin), for a
 // ROI added to a scan-corrected or aligned result (Magic wand / Ellipse could not add there).
 // src.replayedRun is the result's run_id.

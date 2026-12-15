@@ -2,8 +2,14 @@
 // Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE; third parties: NOTICE.md).
 
 #include "finite_bits.h"
+#include "simd_backend.h"
 #include "lccd.h"
 #include "soma.h"
+#include "soma_internal.h"
+#include "soma_search.h"
+#include "soma_features.h"
+#include "soma_motion.h"
+#include "soma_projection.h"
 #include "s2p_opt.h"
 
 #include <algorithm>
@@ -41,6 +47,45 @@ float normal(std::mt19937& gen) {
     double sum = 0;
     for (int i = 0; i < 6; ++i) sum += double(gen() % 65536) / 65536;
     return float((sum - 3) * std::sqrt(2.0));
+}
+
+void noiseMads() {
+#ifdef NEO2P_X86_64_SIMD
+    if (!core::cpuHasAvx2Fma()) return;
+    // Odd/even lengths, non-power-of-two padding, ties, constant columns and a non-unit row pitch.
+    constexpr int stride = 11;
+    std::mt19937 rng(501);
+    std::vector<float> data(256 * stride);
+    for (int i = 0; i < 256; ++i) {
+        float* row = data.data() + i * stride;
+        row[0] = 1.f;
+        row[1] = float(i);
+        for (int j = 2; j < 7; ++j) row[j] = float(int(rng() % (j * j)) - 9);
+        row[7] = normal(rng);
+    }
+    const auto median = [](std::vector<float>& v) {
+        std::sort(v.begin(), v.end());
+        return float(.5 * (double(v[(v.size() - 1) / 2]) + v[v.size() / 2]));
+    };
+    float out[8]{};
+    for (int n = 2; n <= 256; ++n) {
+        core::mad8(data.data(), stride, n, out);
+        for (int j = 0; j < 8; ++j) {
+            std::vector<float> col;
+            for (int i = 0; i < n; ++i) col.push_back(data[i * stride + j]);
+            const float center = median(col);
+            for (auto& v : col) v = std::abs(v - center);
+            require(out[j] == median(col), "Batched MAD agrees with a full scalar sort");
+        }
+    }
+    for (float missing : {nan, std::numeric_limits<float>::infinity()}) {
+        data[255 * stride + 7] = missing;
+        std::fill_n(out, 8, -1.f);
+        core::mad8(data.data(), stride, 256, out);
+        for (float v : out) require(v == -1.f, "Missing differences use the scalar noise estimate");
+    }
+    std::puts("  PASS  batched noise MAD for all supported sample counts");
+#endif
 }
 
 std::vector<float> fixture(bool cells = true) {
@@ -119,13 +164,102 @@ void checkRing(const RoiStat& r, int y0, int x0) {
             "Extract from the bright shell, not just the DoG centre");
 }
 
+void blockMaxDetection() {
+    constexpr int side = 96, frames = 8;
+    auto o = options();
+    o.diameter[0] = o.diameter[1] = 12;
+    const int coords[][2] = {{22, 22}, {22, 68}, {68, 22}, {68, 68}};
+    std::vector<float> movie(size_t(frames) * side * side), projection(side * side);
+    std::mt19937 rng(87);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            float value = 100.f + .2f * normal(rng);
+            for (const auto& center : coords) {
+                const int dy = y - center[0], dx = x - center[1];
+                if (dy * dy + dx * dx <= 25) value -= 25;
+            }
+            const size_t p = size_t(y) * side + x;
+            projection[p] = value;
+            for (int t = 0; t < frames; ++t) movie[size_t(t) * side * side + p] = value;
+        }
+    SomaEvidence e;
+    std::string err;
+    if (!makeSomaEvidence(movie, frames, side, side, o, e, err)) throw std::runtime_error(err);
+    std::vector<SomaProjectionCandidate> dark;
+    if (!findBlockMaxDarkSomas(movie, projection, e, o, {}, {}, dark, err)) throw std::runtime_error(err);
+    require(std::all_of(std::begin(coords), std::end(coords),
+                        [&](const auto& center) {
+                            return std::any_of(dark.begin(), dark.end(), [&](const auto& f) {
+                                return std::abs(f.y - center[0]) <= 2 && std::abs(f.x - center[1]) <= 2;
+                            });
+                        }),
+            "Recover enclosed dark cells with aligned block maximum");
+    auto first = dark.front();
+    if (!findBlockMaxDarkSomas(movie, projection, e, o, {first.roi}, {{first.y, first.x, first.score, SomaSource::Activity}},
+                               dark, err))
+        throw std::runtime_error(err);
+    require(std::none_of(dark.begin(), dark.end(), [&](const auto& f) { return f.y == first.y && f.x == first.x; }),
+            "An existing activity mask reserves its dark center");
+    require(!findBlockMaxDarkSomas(movie, {}, e, o, {}, {}, dark, err) && dark.empty(), "Reject misaligned projection");
+}
+
+void covarianceAndReview(const std::vector<float>& movie, const SomaEvidence& baseline) {
+    auto o = options();
+    o.somaCovarianceSeeds = true;
+    SomaEvidence alternative;
+    std::string err;
+    if (!makeSomaEvidence(movie, nb, h, w, o, alternative, err)) throw std::runtime_error(err);
+    require(alternative.meanSeeds == baseline.meanSeeds && alternative.activity == baseline.activity,
+            "Covariance changes only activity center selection");
+    require(alternative.activitySeeds != baseline.activitySeeds &&
+                std::all_of(alternative.activitySeeds.begin(), alternative.activitySeeds.end(),
+                            [](float v) { return core::finiteBits(v); }),
+            "Finite covariance seeds despite a missing bin");
+
+    constexpr int tCount = 64, side = 96;
+    const size_t px = size_t(side) * side;
+    std::vector<float> image(px), shifted(tCount * px);
+    std::mt19937 rng(47);
+    for (float& v : image) v = 100.f + normal(rng);
+    for (int t = 0; t < tCount; ++t)
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {
+                const size_t p = size_t(y) * side + x;
+                const int a = std::max(0, x - 1), b = std::min(side - 1, x + 1);
+                const float gradient = (image[size_t(y) * side + b] - image[size_t(y) * side + a]) / (b - a);
+                shifted[size_t(t) * px + p] = float(image[p] - .25 * std::sin(2 * 3.141592653589793 * t / 16) * gradient);
+            }
+    constexpr int originY = 5, originX = 9;
+    RoiStat roi;
+    roi.ypix = {originY + 42};
+    roi.xpix = {originX + 39};
+    roi.lam = {1};
+    const std::vector<SomaDetectionSeed> seeds = {{originY + 42, originX + 39, 0, SomaSource::Activity},
+                                                  {originY + 42, originX + 39, 0, SomaSource::Bright}};
+    std::vector<SomaMotionReview> out;
+    if (!scoreSomaMotion(shifted, tCount, side, side, originY, originX, 12, {roi, roi}, seeds, out, err))
+        throw std::runtime_error(err);
+    require(out.size() == 2 && out[0].r2 > .99 && out[0].flagged() && !core::finiteBits(out[1].r2) && !out[1].flagged(),
+            "Identify signed motion on activity ROI only");
+    std::fill_n(shifted.begin() + 8 * px, px, nan);
+    if (!scoreSomaMotion(shifted, tCount, side, side, originY, originX, 12, {roi, roi}, seeds, out, err))
+        throw std::runtime_error(err);
+    require(out[0].r2 > .99, "Estimate motion from the remaining finite frames");
+    std::atomic<bool> cancel{true};
+    require(!scoreSomaMotion(shifted, tCount, side, side, 0, 0, 12, {roi, roi}, seeds, out, err, &cancel) && out.empty(),
+            "Cancellation publishes no partial review");
+    std::puts("  PASS  optional covariance seeds, motion evidence and unchanged geometry");
+}
+
 void detection(const std::vector<float>& bins, SomaEvidence& evidence) {
     auto o = options();
     std::string err;
     if (!makeSomaEvidence(bins, nb, h, w, o, evidence, err)) throw std::runtime_error(err);
     constexpr int y0 = 5, x0 = 7;
     DetectOutput out;
-    if (!detectSomaFromEvidence(bins, evidence, y0, x0, h + 13, w + 15, o, out, err)) throw std::runtime_error(err);
+    std::vector<SomaDetectionSeed> seeds;
+    if (!detectSomaFromEvidence(bins, evidence, y0, x0, h + 13, w + 15, o, SomaPolarity::Bright, out, err, nullptr, &seeds))
+        throw std::runtime_error(err);
     std::printf("  mixed shot-noise / drift / streak: %zu somatic masks\n", out.stat.size());
     printMasks(out);
     for (const auto& center : centers) {
@@ -140,6 +274,7 @@ void detection(const std::vector<float>& bins, SomaEvidence& evidence) {
     const auto* ring = near(out, centers[0][0] + y0, centers[0][1] + x0);
     checkRing(*ring, centers[0][0] + y0, centers[0][1] + x0);
     require(out.stat.size() == 3, "Suppress the streak, bright background and isolated hot samples");
+    require(seeds.size() == out.stat.size() && seeds.front().source == SomaSource::Bright, "Report the anatomical seed first");
     require(out.spatscalePix == 14, "Detected scale reflects the expected soma diameter");
     for (const auto* map : {&out.meanImg, &out.Vcorr, &out.maxProj})
         require(map->size() == size_t(h) * w && std::all_of(map->begin(), map->end(), [](float v) { return core::finiteBits(v); }),
@@ -151,12 +286,26 @@ void detection(const std::vector<float>& bins, SomaEvidence& evidence) {
         for (size_t j = 0; j < r.lam.size(); ++j)
             require(r.ypix[j] >= y0 && r.ypix[j] < y0 + h && r.xpix[j] >= x0 && r.xpix[j] < x0 + w, "Full-image crop offset");
     }
+    // Keep only masks the size of the last ROI, so the seed report must also skip a rejected mask.
+    auto limited = o;
+    limited.npixNormMin = limited.npixNormMax = out.stat.back().npixNorm;
+    DetectOutput filtered;
+    std::vector<SomaDetectionSeed> filteredSeeds;
+    if (!detectSomaFromEvidence(bins, evidence, y0, x0, h + 13, w + 15, limited, SomaPolarity::Bright, filtered, err,
+                                nullptr, &filteredSeeds)) throw std::runtime_error(err);
+    require(!filtered.stat.empty() && filtered.stat.size() < out.stat.size() && filteredSeeds.size() == filtered.stat.size() &&
+            filteredSeeds.back().y == seeds.back().y && filteredSeeds.back().x == seeds.back().x &&
+            filteredSeeds.back().source == seeds.back().source && filteredSeeds.back().score == seeds.back().score,
+            "Seed coordinates, source and score follow the ROI through the statistics size filter");
     // The active cells must be detected independently of any anatomy (turn off just the mean-image proposals).
     SomaEvidence activity = evidence;
     std::fill(activity.meanSeeds.begin(), activity.meanSeeds.end(), 0.f);
-    if (!detectSomaFromEvidence(bins, activity, 0, 0, h, w, o, out, err)) throw std::runtime_error(err);
+    if (!detectSomaFromEvidence(bins, activity, 0, 0, h, w, o, SomaPolarity::Bright, out, err, nullptr, &seeds))
+        throw std::runtime_error(err);
     require(out.stat.size() == 2 && near(out, centers[1][0], centers[1][1]) && near(out, centers[2][0], centers[2][1]),
             "Recover both activity-only cells, including the dimmer and brighter noise backgrounds");
+    require(seeds.size() == 2 && seeds[0].source == SomaSource::Activity && seeds[1].source == SomaSource::Activity,
+            "Identify independently validated activity seeds");
     o.maxRois = 1;
     if (!detectSomaFromEvidence(bins, evidence, 0, 0, h, w, o, out, err)) throw std::runtime_error(err);
     require(out.stat.size() == 1 && near(out, centers[0][0], centers[0][1]), "Quiet anatomical soma has priority at the ROI cap");
@@ -232,6 +381,7 @@ void anisotropicRings() {
 
 void quietDarkCore() {
     constexpr int H = 80, W = 96, N = 32, cy = 22, cx = 26;
+    constexpr int brightY = 36, brightX = 68, rowOffset = 2, colOffset = 4;
     std::vector<float> bins(size_t(N) * H * W);
     std::mt19937 gen(12);
     int area = 0;
@@ -242,31 +392,76 @@ void quietDarkCore() {
                 const bool core = dy * dy + dx * dx <= 1;
                 if (!t && core) ++area;
                 const bool band = std::abs(y - 56) <= 3;
-                const float value = 110.f + 0.3f * y + 0.5f * x + 2.f * normal(gen) - (core || band ? 32.f : 0.f);
+                const int by = y - brightY, bx = x - brightX;
+                const bool bright = 64 * by * by + 25 * bx * bx <= 1600;
+                const float value = 110.f + 0.3f * y + 0.5f * x + 2.f * normal(gen) +
+                                    (bright ? 32.f : 0.f) - (core || band ? 32.f : 0.f);
                 bins[(size_t(t) * H + y) * W + x] = y >= 15 && y < 26 && x >= 60 && x < 74 ? nan : value;
             }
     auto o = options();
     o.diameter[0] = 10, o.diameter[1] = 16;
     DetectOutput original, out;
     std::string err;
-    if (!detectSoma(bins, N, H, W, 0, 0, H, W, o, original, err)) throw std::runtime_error(err);
-    require(!near(original, cy, cx), "Quiet dark core absent with the default polarity");
-    constexpr int rowOffset = 2, colOffset = 4;
-    o.somaDarkCores = true;
+    require(DetectOptions{}.somaPolarity == SomaPolarity::Both, "Default adds dark contours after bright and active cells");
+    o.somaPolarity = SomaPolarity::Auto;
+    if (!detectSoma(bins, N, H, W, rowOffset, colOffset, H + rowOffset, W + colOffset, o, original, err))
+        throw std::runtime_error(err);
+    require(near(original, brightY + rowOffset, brightX + colOffset) && !near(original, cy + rowOffset, cx + colOffset),
+            "Bright mode accepts the bright cell and skips the quiet dark core");
+    SomaPolarity polarity = SomaPolarity::Both;
     SomaEvidence evidence;
-    if (!makeSomaEvidence(bins, N, H, W, o, evidence, err)) throw std::runtime_error(err);
+    if (!makeSomaEvidence(bins, N, H, W, o, polarity, evidence, err)) throw std::runtime_error(err);
+    std::vector<SomaDetectionSeed> seeds;
     const auto detectInArea = [&] {
-        return detectSomaFromEvidence(bins, evidence, rowOffset, colOffset, H + rowOffset, W + colOffset, o, out, err);
+        return detectSomaFromEvidence(bins, evidence, rowOffset, colOffset, H + rowOffset, W + colOffset, o, polarity, out, err,
+                                      nullptr, &seeds);
     };
     if (!detectInArea()) throw std::runtime_error(err);
     const auto* cell = near(out, cy + rowOffset, cx + colOffset);
     require(cell && out.stat.size() == original.stat.size() + 1, "Add one quiet dark core despite an extended band and missing data");
+    const auto sameMask = [](const RoiStat& a, const RoiStat& b) {
+        return a.ypix == b.ypix && a.xpix == b.xpix && a.lam == b.lam;
+    };
+    require(std::equal(original.stat.begin(), original.stat.end(), out.stat.begin(), sameMask),
+            "Both preserves the ordered bright masks and their weights");
+    DetectOutput legacyBoth;
+    o.somaPolarity = SomaPolarity::Both;
+    if (!detectSoma(bins, N, H, W, rowOffset, colOffset, H + rowOffset, W + colOffset, o, legacyBoth, err))
+        throw std::runtime_error(err);
+    require(std::equal(legacyBoth.stat.begin(), legacyBoth.stat.end(), out.stat.begin(), out.stat.end(), sameMask),
+            "The existing dark-core flag returns the same ordered masks and weights as Both");
     int intersection = 0;
     for (size_t i = 0; i < cell->xpix.size(); ++i) {
         const double dy = (cell->ypix[i] - rowOffset - cy) / 5., dx = (cell->xpix[i] - colOffset - cx) / 8.;
         intersection += dy * dy + dx * dx <= 1;
     }
     require(intersection >= 0.8 * (area + cell->npix - intersection), "Recover the elliptical dark core contour");
+    polarity = SomaPolarity::Bright;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(std::equal(original.stat.begin(), original.stat.end(), out.stat.begin(), out.stat.end(), sameMask),
+            "Explicit Bright agrees with the default even when the legacy dark-core flag is set");
+    polarity = SomaPolarity::Both;
+    o.maxRois = 1;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(out.stat.size() == 1 && out.limitReached && sameMask(out.stat.front(), original.stat.front()),
+            "Both spends the shared ROI budget on bright candidates first");
+    polarity = SomaPolarity::Dark;
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(out.stat.size() == 1 && out.limitReached && near(out, cy + rowOffset, cx + colOffset),
+            "Dark alone spends the same budget on the dark soma");
+    o.maxRois = 20000;
+    SomaEvidence darkEvidence;
+    DetectOutput darkOnly;
+    if (!makeSomaEvidence(bins, N, H, W, o, polarity, darkEvidence, err) ||
+        !detectSomaFromEvidence(bins, darkEvidence, rowOffset, colOffset, H + rowOffset, W + colOffset, o, polarity, darkOnly, err))
+        throw std::runtime_error(err);
+    if (!detectInArea()) throw std::runtime_error(err);
+    require(darkOnly.stat.size() == 1 && out.stat.size() == 1 && sameMask(darkOnly.stat.front(), out.stat.front()) &&
+            darkOnly.Vcorr == original.Vcorr && darkOnly.maxProj == original.maxProj,
+            "Dark-only evidence reproduces the cached dark pass and retains the activity diagnostics");
+    polarity = SomaPolarity::Both;
+    require(!detectSomaFromEvidence(bins, darkEvidence, 0, 0, H, W, o, polarity, out, err),
+            "Reject a cache missing the requested bright maps");
     auto allowed = std::make_shared<std::vector<uint8_t>>(H * W, 0);
     o.area = allowed;
     for (int y = cy - 2; y <= cy + 2; ++y)
@@ -286,19 +481,20 @@ void quietDarkCore() {
     constexpr int seedX = cx + 1;
     evidence.darkSeeds[cy * W + seedX] = 10;
     if (!detectInArea()) throw std::runtime_error(err);
-    require(out.stat.size() == 1 && out.stat[0].med[1] == cx + colOffset, "The dark mask recenters away from the seed");
+    require(out.stat.size() == 1 && out.stat[0].med[1] == cx + colOffset && seeds.size() == 1 &&
+            seeds[0].x == seedX + colOffset && seeds[0].y == cy + rowOffset && seeds[0].score == 10 &&
+            seeds[0].source == SomaSource::Dark, "Report the dark seed in full-image coordinates after the mask recenters");
     allowed->assign(H * W, 0);
     (*allowed)[cy * W + seedX] = 1;
     o.area = allowed;
     if (!detectInArea()) throw std::runtime_error(err);
-    require(out.stat.empty(), "The final ROI center must also lie inside the detection area");
+    require(out.stat.empty() && seeds.empty(), "The final ROI center must also lie inside the detection area");
     std::puts("  PASS  quiet dark soma, extended dark band and missing patch");
 }
 
 void darkSeedScale() {
     constexpr int side = 48, center = side / 2;
     auto o = options();
-    o.somaDarkCores = true;
     o.diameter[0] = o.diameter[1] = 10;
     const auto score = [&](int frames) {
         std::vector<float> bins(size_t(frames) * side * side);
@@ -313,7 +509,7 @@ void darkSeedScale() {
             }
         SomaEvidence e;
         std::string err;
-        if (!makeSomaEvidence(bins, frames, side, side, o, e, err)) throw std::runtime_error(err);
+        if (!makeSomaEvidence(bins, frames, side, side, o, SomaPolarity::Dark, e, err)) throw std::runtime_error(err);
         float peak = 0;
         for (int y = center - 2; y <= center + 2; ++y)
             for (int x = center - 2; x <= center + 2; ++x) peak = std::max(peak, e.darkSeeds[y * side + x]);
@@ -329,7 +525,7 @@ void darkBackgroundExclusion() {
     constexpr int side = 64, center = side / 2, frames = 16;
     constexpr int offsets[][2] = {{0, 14}, {12, 7}, {12, -7}, {0, -14}, {-12, -7}, {-12, 7}};
     auto o = options();
-    o.somaDarkCores = true;
+    auto polarity = SomaPolarity::Both;
     o.diameter[0] = o.diameter[1] = 16;
     std::vector<float> bins(size_t(frames) * side * side);
     for (int y = 0; y < side; ++y)
@@ -345,11 +541,11 @@ void darkBackgroundExclusion() {
     SomaEvidence e;
     DetectOutput out;
     std::string err;
-    if (!makeSomaEvidence(bins, frames, side, side, o, e, err)) throw std::runtime_error(err);
+    if (!makeSomaEvidence(bins, frames, side, side, o, polarity, e, err)) throw std::runtime_error(err);
     for (auto* map : {&e.meanSeeds, &e.activitySeeds, &e.darkSeeds}) std::fill(map->begin(), map->end(), 0.f);
     e.darkSeeds[center * side + center] = 10;
     const auto detect = [&] {
-        if (!detectSomaFromEvidence(bins, e, 0, 0, side, side, o, out, err)) throw std::runtime_error(err);
+        if (!detectSomaFromEvidence(bins, e, 0, 0, side, side, o, polarity, out, err)) throw std::runtime_error(err);
     };
     detect();
     require(near(out, center, center), "Bright neighbors alone provide an apparent dark enclosure");
@@ -358,6 +554,9 @@ void darkBackgroundExclusion() {
     for (const auto& offset : offsets)
         require(near(out, center + offset[0], center + offset[1]), "Recover each bright cell surrounding the gap");
     require(!near(out, center, center), "Accepted bright neighbors cannot supply the dark candidate's background");
+    polarity = SomaPolarity::Dark;
+    detect();
+    require(out.stat.size() == 1 && near(out, center, center), "Dark alone does not reserve space for bright neighbors");
 }
 
 void slopingBackground() {
@@ -463,6 +662,24 @@ void singleBurst() {
     e.meanSeeds[p] = 2;
     if (!detectSomaFromEvidence(bins, e, 0, 0, H, W, o, out, err)) throw std::runtime_error(err);
     require(out.stat.size() == 1 && near(out, cy, cx), "Two weak, co-located proposals recover the active soma");
+    // An external plan supplies ordered candidates, not prevalidated masks.
+    SomaActivityPlan plan;
+    std::vector<SomaDetectionSeed> accepted;
+    const auto apply = [&] {
+        return detectSomaFromEvidence(bins, e, 2, 3, H + 4, W + 6, o, SomaPolarity::Bright, out, err,
+                                      nullptr, &accepted, &plan);
+    };
+    require(apply() && out.stat.empty(), "Empty plans suppress the default activity peaks");
+    plan.points = {{cy, cx, 1.25f}};
+    require(apply() && out.stat.empty(), "Zero budget suppresses even a valid activity mask");
+    plan.limit = 1;
+    require(apply() && out.stat.size() == 1 && accepted.size() == 1 && accepted[0].source == SomaSource::Activity &&
+                accepted[0].y == cy + 2 && accepted[0].x == cx + 3 && accepted[0].score == 1.25f,
+            "Activity proposals preserve their score and use crop coordinates");
+    plan.points[0].y = H;
+    require(!apply() && accepted.empty() && out.stat.empty(), "Reject an activity seed outside the crop");
+    plan.points[0] = {cy, cx, std::numeric_limits<float>::quiet_NaN()};
+    require(!apply(), "Reject non-finite activity scores");
     std::puts("  PASS  single-burst activity without anatomy");
 }
 
@@ -544,7 +761,132 @@ void localizeTransient() {
     std::puts("  PASS  transient localization within a broad activity proposal");
 }
 
-void optimization(const std::vector<float>& bins, const SomaEvidence& evidence) {
+void combinedSearch(const std::vector<float>& bins) {
+    std::string err;
+    auto o = options();
+    o.somaPolarity = SomaPolarity::Auto;
+    auto input = bins;
+    DetectOutput base, shifted;
+    if (!detectWithMethod(input, nb, h, w, 0, 0, h, w, o, base, err)) throw std::runtime_error(err);
+    require(base.somaPolarityUsed == SomaPolarity::Bright && base.stat.size() == 3, "Auto uses the bright branch in a mixed field");
+    SomaSearch cached;
+    require(cached.prepare(bins, nb, h, w, o, err), "Cache evidence for threshold trials");
+    for (auto kind : {SomaSearch::Output::Masks, SomaSearch::Output::Scored}) {
+        DetectOutput trial;
+        if (!cached.detect(bins, 0, 0, h, w, o.somaThreshold, trial, err, nullptr, kind)) throw std::runtime_error(err);
+        require(trial.stat.size() == base.stat.size(), "Cached threshold trials preserve the ROI count");
+        for (size_t j = 0; j < trial.stat.size(); ++j) {
+            const auto& r = trial.stat[j];
+            const auto& ref = base.stat[j];
+            require(r.ypix == ref.ypix && r.xpix == ref.xpix && r.lam == ref.lam && r.somaOutlineExtra == ref.somaOutlineExtra,
+                    "Cached threshold trials preserve both contours");
+            require(!core::finiteBits(r.somaMotionR2) &&
+                    (kind == SomaSearch::Output::Masks ? !core::finiteBits(r.somaScore) : r.somaScore == ref.somaScore),
+                    "Only compute the classifier features needed for the optimization objective");
+        }
+    }
+    o.threads = 1;
+    o.somaPolarity = SomaPolarity::Bright;
+    if (!detectWithMethod(input, nb, h, w, 5, 7, h + 10, w + 12, o, shifted, err)) throw std::runtime_error(err);
+    require(shifted.stat.size() == base.stat.size(), "Bright mode and full-image crop preserve candidates");
+    for (size_t j = 0; j < base.stat.size(); ++j) {
+        const auto& a = base.stat[j];
+        const auto& b = shifted.stat[j];
+        require(a.ypix.size() == b.ypix.size() && a.lam == b.lam && a.somaOutlineExtra.size() == b.somaOutlineExtra.size() &&
+                a.somaScore == b.somaScore && a.somaScore > 0 && a.somaScore < 1, "Scores invariant to crop and thread count");
+        for (size_t k = 0; k < a.ypix.size(); ++k)
+            require(a.ypix[k] + 5 == b.ypix[k] && a.xpix[k] + 7 == b.xpix[k], "Extraction coordinates in full frame");
+        for (size_t k = 0; k < a.somaOutlineExtra.size(); ++k)
+            require(a.somaOutlineExtra[k][0] + 5 == b.somaOutlineExtra[k][0] &&
+                    a.somaOutlineExtra[k][1] + 7 == b.somaOutlineExtra[k][1], "Outline coordinates in full frame");
+    }
+    o.maxRois = 1;
+    require(detectWithMethod(input, nb, h, w, 0, 0, h, w, o, shifted, err) &&
+            shifted.stat.size() == 1 && shifted.limitReached, "Supplemental passes respect the ROI limit");
+    o.maxRois = 20000;
+    o.area = std::make_shared<std::vector<uint8_t>>(size_t(h)*w);
+    require(detectWithMethod(input, nb, h, w, 0, 0, h, w, o, shifted, err) && shifted.stat.empty(),
+            "No pooled or annular candidates outside the detection area");
+    o.area.reset();
+    const std::atomic<bool> stop{true};
+    require(!detectWithMethod(input, nb, h, w, 0, 0, h, w, o, shifted, err, &stop) &&
+            shifted.stat.empty() && err == "Canceled", "Canceled search publishes no partial results");
+    o.somaPolarity = SomaPolarity::Both;
+    o.diameter[0] = o.diameter[1] = 4;
+    std::vector<float> tiny(3 * 12 * 12, 42.f);
+    require(detectWithMethod(tiny, 3, 12, 12, 0, 0, 12, 12, o, shifted, err) && shifted.stat.empty(),
+            "Short constant input takes the base path without false detections");
+    std::puts("  PASS  combined detector, crop, area, limit, cancellation and short-input fallback");
+}
+
+void darkScreen() {
+    constexpr int side = 112, frames = 8;
+    std::vector<float> movie(frames * side * side);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const double d = std::hypot(y % 28 - 14, x % 28 - 14) / 12.;
+            const float mean = float(80 - 52 * std::exp(-.5 * std::pow((d - .35)/.10, 2)) - (d < .4 ? 16 : 0));
+            for (int t = 0; t < frames; ++t) movie[(t * side + y) * side + x] = mean;
+        }
+    std::string err;
+    auto o = options();
+    o.diameter[0] = o.diameter[1] = 12;
+    DetectOutput out;
+    for (auto polarity : {SomaPolarity::Auto, SomaPolarity::Dark, SomaPolarity::Both}) {
+        o.somaPolarity = polarity;
+        if (!detectWithMethod(movie, frames, side, side, 3, 5, side+3, side+5, o, out, err)) throw std::runtime_error(err);
+        require(out.somaPolarityUsed == (polarity == SomaPolarity::Auto ? SomaPolarity::Dark : polarity),
+                "The negative ring gate selects the dark branch for a field of dark somata");
+        require(!out.stat.empty(), "Dark and both modes recover masks");
+        if (polarity == SomaPolarity::Both) continue;
+        for (int y = 14; y < side; y += 28)
+            for (int x = 14; x < side; x += 28) {
+                const auto* r = near(out, y+3, x+5);
+                require(r && r->somaOutlineExtra.empty() && r->lam.size() == r->xpix.size() && core::finiteBits(r->somaScore),
+                        "Independent radial detection with uniform extraction and a score");
+            }
+    }
+    o.somaPolarity = SomaPolarity::Dark;
+    o.maxRois = 2;
+    require(detectWithMethod(movie, frames, side, side, 0, 0, side, side, o, out, err) && out.stat.size() == 2 &&
+            out.limitReached, "Dark branch honors maxRois");
+    o.maxRois = 500;
+    const float missing = std::numeric_limits<float>::quiet_NaN();
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            for (int t = 0; t < frames; ++t)
+                movie[(t * side + y) * side + x] = std::hypot(y % 28 - 14, x % 28 - 14) <= 5 ? missing : 80.f;
+    require(detectWithMethod(movie, frames, side, side, 0, 0, side, side, o, out, err) && out.stat.empty(),
+            "Entirely missing disks cannot create dark cells");
+    std::puts("  PASS  automatic dark branch, explicit polarity overrides and missing coverage");
+}
+
+void geometricGrowth() {
+    const soma::Field field{20, 20, 10, 10};
+    std::vector<RoiStat> rows;
+    rows.push_back(soma::uniform(field,{field.id(9,9)}));
+    std::vector<size_t> fence;
+    for (int y = 0; y < 20; ++y) fence.push_back(field.id(y,10));
+    rows.push_back(soma::uniform(field,fence));
+    auto o = options();
+    for (auto& row : rows) row.overlap.assign(row.xpix.size(), 0);
+    soma::expand(field,o,1,rows,nullptr);
+    require(rows[0].somaOutlineExtra.size() > 15 && rows[1].somaOutlineExtra.empty(), "Only native small ROIs grow");
+    for (auto q : rows[0].somaOutlineExtra) {
+        require(q[1] < 10, "Geometric growth cannot cross a reserved footprint");
+        const int dy = q[0] - 9, dx = q[1] - 9;
+        require(dy * dy + dx * dx <= 25, "Geometric growth is limited to one radius");
+    }
+    Masks a, b;
+    ExtractOptions ext;
+    createMasks(rows,20,20,ext,a);
+    rows[0].somaOutlineExtra.clear();
+    createMasks(rows,20,20,ext,b);
+    require(a.lam == b.lam && a.cell == b.cell && a.neuropil == b.neuropil, "Extra display pixels never enter extraction");
+    std::puts("  PASS  geometric growth cannot affect weighted signals or neuropil");
+}
+
+void optimization(const std::vector<float>& bins) {
     ::s2p::OptimizeOptions base;
     base.detect = options();
     base.threads = 2;
@@ -563,7 +905,8 @@ void optimization(const std::vector<float>& bins, const SomaEvidence& evidence) 
         auto opts = base.detect;
         opts.somaThreshold = trial.somaThreshold;
         DetectOutput det;
-        if (!detectSomaFromEvidence(bins, evidence, 0, 0, h, w, opts, det, err)) throw std::runtime_error(err);
+        auto input = bins;
+        if (!detectWithMethod(input, nb, h, w, 0, 0, h, w, opts, det, err)) throw std::runtime_error(err);
         ::s2p::OptimizeTrial scored;
         ::s2p::scoreBinnedDetection(bins, nb, h, w, det, 1, 1, base, nullptr, scored, cancel);
         require(!trial.denoise && trial.rois == scored.rois && std::abs(trial.tpHat - scored.tpHat) < 1e-8,
@@ -588,17 +931,132 @@ void optimization(const std::vector<float>& bins, const SomaEvidence& evidence) 
     std::puts("  PASS  NeoSoma Auto-optimize and cancellation");
 }
 
+// The fixture has a gap at 118. On the second plane that frame is present and has a bright transient.
+void secondFrame(const std::vector<float>& frames, int t, float* out) {
+    std::copy_n(frames.data() + size_t(t == 118 ? 117 : t) * h * w, h * w, out);
+    if (t == 118) out[11 * w + 11] = 100000.f;
+}
+
+// Compare the manual ROI's local, threaded accumulation with a serial reference over the entire detection crop.
+void manualScore(::s2p::PlaneData& plane, const std::vector<float>& frames) {
+    constexpr int bin = 7, count = nb / bin - 1, y0 = 5, x0 = 8, ch = h - 2 * y0, cw = w - 2 * x0;
+    constexpr int px = ch * cw;
+    plane.ops["bin"] = bin;
+    plane.ops["nbinned"] = count;
+    plane.ops["crop"] = {y0, y0 + ch, x0, x0 + cw};
+    plane.ops["detect"]["diameter"] = {12., 10.};
+    // Frame 118 is present in this plane but was excluded by a joint read. Also simulate a missing bin.
+    require(plane.ops.at("soma_excluded_frames") == nlohmann::json::array({118}), "Save joint frame selection");
+    for (int t = 2 * bin; t < 3 * bin; ++t) plane.ops["soma_excluded_frames"].push_back(t);
+    RoiStat r;
+    r.ypix = {9, 9, 10, 11, 11}, r.xpix = {10, 11, 10, 10, 11};
+    r.lam.assign(r.ypix.size(), 1);
+    ::s2p::Source src;
+    src.W = w, src.H = h, src.T = nb, src.fs = plane.fs, src.planes.resize(1);
+    std::atomic<int> reads{0};
+    src.frame = [&](int t, const auto&, const auto& out) {
+        ++reads;
+        if (t / bin == 2) return false;
+        secondFrame(frames, t, out[0]);
+        out[0][13 * w + 17] = nan;  // missing background pixel
+        if (t != 118 && t % 3 == 1) out[0][9 * w + 10] = nan;
+        return true;
+    };
+    std::vector<float> movie(count * px, nan), frame(h * w), mean(px), amplitude(px);
+    std::vector<uint8_t> missing(px);
+    for (int b = 0; b < count; ++b) {
+        std::vector<float> sums(px);
+        std::vector<int> n(px);
+        for (int t = b * bin; t < (b + 1) * bin; ++t) {
+            if (t == 118 || !src.frame(t, {0}, {frame.data()})) continue;
+            for (int i = 0; i < px; ++i) {
+                const float v = frame[(y0 + i / cw) * w + x0 + i % cw];
+                if (core::finiteBits(v)) sums[i] += v, ++n[i];
+            }
+        }
+        for (int i = 0; i < px; ++i) if (n[i]) movie[b * px + i] = sums[i] / float(n[i]);
+    }
+    for (int i = 0; i < px; ++i) {
+        double sum = 0;
+        int n = 0;
+        float peak = std::numeric_limits<float>::lowest();
+        for (int b = 0; b < count; ++b) {
+            const float v = movie[b * px + i];
+            if (core::finiteBits(v)) sum += v, ++n, peak = std::max(peak, v);
+        }
+        if (n) mean[i] = float(sum / n), amplitude[i] = peak - mean[i];
+        else missing[i] = 1;
+    }
+    const double reference = somaPrediction(somaFeatures(r, movie, mean, amplitude, ch, cw, y0, x0, 12, 10, missing));
+    const auto previous = plane.iscell;
+    const auto dir = plane.dir;
+    std::string err;
+    std::atomic<bool> cancel{false};
+    reads = 0;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(reads == nb, "Manual scoring shares the trace pass");
+    ::s2p::PlaneData saved;
+    if (!::s2p::loadPlane(dir, saved, err)) throw std::runtime_error(err);
+    const auto& added = saved.stat.back();
+    require(saved.F[saved.F.size() - nb + 118] > 10000, "A frame excluded from scoring still contributes to this plane's trace");
+    require(added.manual && added.med[0] == 10 && added.med[1] == 10 && added.ypix == r.ypix && added.xpix == r.xpix &&
+            added.lam == r.lam && added.npix == int(r.xpix.size()), "Preserve manual mask, set the center and save statistics");
+    require(reference < somaScoreThreshold() && added.somaScore == reference && saved.iscell.back() == reference &&
+            saved.iscell[previous.size()] == 1 && std::equal(previous.begin(), previous.end(), saved.iscell.begin()),
+            "Manual score matches full bins without relabeling a low-score ROI or the existing cells");
+    plane.ops["classifier"] = kBuiltinClassifier;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    Classifier cls;
+    require(cls.load(kBuiltinClassifier, err, false) && cls.run({plane.stat.back()})[1] == plane.iscell.back() &&
+            plane.stat.back().somaScore == reference, "Prob follows the selected Suite2p classifier, SomaScore remains separate");
+    plane.ops["classifier"] = kSomaClassifier;
+    plane.ops["preprocessing"]["filters"]["use_for_detection"] = true;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(!core::finiteBits(plane.iscell.back()) && !core::finiteBits(plane.stat.back().somaScore) &&
+            plane.iscell[plane.iscell.size() - 2] == 1, "Never substitute unfiltered pixels for filtered detection bins");
+    plane.ops["preprocessing"]["filters"]["use_for_detection"] = false;
+    plane.ops["classifier"] = "";
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(!core::finiteBits(plane.iscell.back()) && plane.stat.back().somaScore == reference,
+            "No classifier keeps Prob unavailable even on a scored neoSoma run");
+    plane.ops["classifier"] = kSomaClassifier;
+    const auto skipped = plane.ops["soma_excluded_frames"];
+    plane.ops["soma_excluded_frames"] = {118};
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(!core::finiteBits(plane.iscell.back()), "A newly unreadable frame invalidates the score");
+    plane.ops.erase("soma_excluded_frames");
+    plane.ops["frames_read"] = nb - 1;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(!core::finiteBits(plane.iscell.back()), "A frame count alone cannot identify missing frames in an older run");
+    plane.ops["soma_excluded_frames"] = skipped;
+    r.xpix[0] = x0 - 1;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(!core::finiteBits(plane.iscell.back()) && !core::finiteBits(plane.stat.back().somaScore),
+            "A drawing crossing the detection crop is still saved without an invalid score");
+    r.xpix[0] = 10;
+    plane.ops["detect"]["diameter"] = {220., 220.};
+    plane.ops["detect"]["detector"] = "suite2p";
+    plane.ops.erase("soma_score_model");
+    plane.ops["classifier"] = kBuiltinClassifier;
+    if (!::s2p::addRoi(plane, r, src, 0, err, cancel)) throw std::runtime_error(err);
+    require(core::finiteBits(plane.iscell.back()) && !core::finiteBits(plane.stat.back().somaScore),
+            "Suite2p manual additions allow diameters larger than neoSoma's limit");
+    std::puts("  PASS  manual ROI center, scores, missing frames, one pass, label preservation and reload");
+}
+
 void extraction(const std::vector<float>& bins) {
     ::s2p::Source source;
     source.W = w, source.H = h, source.T = nb, source.fs = 4;
-    source.planes.resize(1);
+    source.planes.resize(2);
     source.frame = [&](int t, const std::vector<int>& which, const std::vector<float*>& frames) {
-        if (t < 0 || t >= nb || t == 118 || which != std::vector<int>{0} || frames.size() != 1) return false;
-        std::copy_n(bins.data() + size_t(t) * h * w, h * w, frames[0]);
+        if (t < 0 || t >= nb || which.size() != frames.size()) return false;
+        if (t == 118 && std::find(which.begin(), which.end(), 0) != which.end()) return false;
+        for (float* f : frames) secondFrame(bins, t, f);
         return true;
     };
     ::s2p::RunOptions o;
     o.detect = options();
+    o.classifier = kSomaClassifier;
     o.detect.somaTauBins = 1;  // the run must derive the actual 3 bins from tau and fs
     o.threads = 2, o.denoise = true, o.tau = .75, o.binSize = 1, o.optimizePlane = 0, o.optimizeTrials = 1;
     ::s2p::OptimizeResult optimized;
@@ -617,7 +1075,7 @@ void extraction(const std::vector<float>& bins) {
     ::s2p::PlaneData plane;
     if (!::s2p::loadPlane(root / "plane0", plane, err)) throw std::runtime_error(err);
     const auto& ops = plane.ops.at("detect");
-    require(optimized.applied && results.size() == 1 && plane.stat.size() == 3 && ops.at("detector") == "neosoma" &&
+    require(optimized.applied && results.size() == 2 && plane.stat.size() == 3 && ops.at("detector") == "neosoma" &&
             ops.at("soma_tau_bins") == 3 && ops.at("soma_threshold") == optimized.somaThreshold &&
             !ops.contains("lccd_threshold") && ops.at("soma_crop") == false && plane.ops.at("denoise") == false,
             "Window runner uses and records the actual NeoSoma options");
@@ -631,6 +1089,20 @@ void extraction(const std::vector<float>& bins) {
         ++historyRuns;
     }
     require(historyRuns == 1, "An optimized run adds one history entry");
+    require(plane.ops.at("classifier") == kSomaClassifier && ops.at("soma_polarity") == "both" &&
+            plane.ops.at("soma_polarity_used") == "both" && plane.ops.at("soma_score_default_cut") == somaScoreThreshold() &&
+            plane.ops.at("soma_score_model").get<std::string>().find("neurofinder-") == 0,
+            "Classifier, score model, cutoff and the default polarity are recorded");
+    Classifier cls;
+    require(cls.load(kSomaClassifier, err, false) && cls.usesSoma && cls.run(plane.stat) == plane.iscell,
+            "Initial labels and detection scores survive saving and loading");
+    require(cls.load(kBuiltinClassifier, err, false) && !cls.usesSoma && !cls.keys.empty(),
+            "The same classifier object switches back to Suite2p");
+    for (size_t i = 0; i < plane.stat.size(); ++i) {
+        const double score = plane.stat[i].somaScore;
+        require(core::finiteBits(score) && score == plane.iscell[2*i+1] &&
+                plane.iscell[2*i] == (score >= somaScoreThreshold()), "Classifier uses the detected score");
+    }
     Masks masks;
     createMasks(plane.stat, h, w, o.extract, masks);
     for (size_t r = 0; r < plane.stat.size(); ++r)
@@ -645,6 +1117,10 @@ void extraction(const std::vector<float>& bins) {
             require(std::abs(plane.F[r * nb + t] - expected) < 2e-4, "F is extracted from raw data, not the detector's matched responses");
         }
     std::puts("  PASS  full signal extraction, effective options and raw fluorescence");
+    ::s2p::PlaneData second;
+    if (!::s2p::loadPlane(root / "plane1", second, err)) throw std::runtime_error(err);
+    require(second.stat.size() == plane.stat.size() && core::finiteBits(second.F[118]), "Only plane 0 lacks frame 118");
+    manualScore(second, bins);
 }
 
 void largeTile() {
@@ -689,9 +1165,12 @@ void largeTile() {
 
 int main() {
     try {
+        noiseMads();
         const auto bins = fixture();
         SomaEvidence evidence;
         detection(bins, evidence);
+        covarianceAndReview(bins,evidence);
+        blockMaxDetection();
         noCells();
         anisotropicRings();
         quietDarkCore();
@@ -702,7 +1181,10 @@ int main() {
         singleBurst();
         changingPixelCoverage();
         localizeTransient();
-        optimization(bins, evidence);
+        combinedSearch(bins);
+        darkScreen();
+        geometricGrowth();
+        optimization(bins);
         extraction(bins);
         largeTile();
         return 0;

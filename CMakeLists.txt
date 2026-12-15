@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS the programs run on")
 # The release's version: in the windows' title, neo2p --version and the app's Info.plist as
 # v<VERSION> (<commit>). Raise it for each release, before its tag vX.Y.Z (the release workflow checks the two agree).
-project(neo2p VERSION 0.9.4 LANGUAGES CXX)
+project(neo2p VERSION 0.9.5 LANGUAGES CXX)
 
 option(NEO2P_ENABLE_DEEPCAD "Build the experimental standalone DeepCAD-RT training/inference tool" OFF)
 option(NEO2P_PUBLIC_BUILD "Disable laboratory-only DeepCAD execution in the public build" OFF)
@@ -102,6 +102,14 @@ add_library(neo2p STATIC
   src/s2p_opt.cpp             # shared detection parameter search
   src/lccd.cpp                # block-wise soma detection and Suite2p supplementation
   src/soma.cpp                # soma-first detector (anatomy + coherent low-SNR activity)
+  src/soma_features.cpp       # features on time bins for the built-in neoSoma classifier
+  src/soma_search.cpp         # pooled activity, ring recovery and radial dark somata
+  src/soma_rings.cpp
+  src/soma_radial.cpp
+  src/soma_contours.cpp
+  src/soma_block_max.cpp
+  src/soma_covariance.cpp
+  src/soma_motion.cpp
   src/s2p_post.cpp            # the post-process table (signal, baseline, smoothing, scale)
   src/roi_cluster.cpp         # Post-process's Cluster map: k-means and Rastermap-style order of the ROIs' traces
   src/roi_wand.cpp            # polar-coordinate dynamic-programming Cell Magic Wand contour finder

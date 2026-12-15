@@ -21,9 +21,20 @@ namespace s2p::curation {
 enum Column { Id, Cell, Prob, NeoProb, Skew, Snr, Compact, Npix, Std, Aspect, Radius, Roughness, Solidity, PeakZ, FRatio,
               MaxF, NeuCorr, Asym, ImgCorr, Overlap, SpksZ, MaxFExZ, VcorrRing, MaxPRing, MeanImg,
               MeanRingZ, CoreShell, AngularSupport, TimeAsym, TauMatchZ, SecondPeakZ, NeuRegPeakZ, NeuSlope,
-              ImgCorrMean, ImgCorrAct, LamEffFrac, DiamRatio, ColumnCount };
+              ImgCorrMean, ImgCorrAct, LamEffFrac, DiamRatio, SomaScore, SomaReview, SomaMotionR2, ColumnCount };
 constexpr int FirstAdvanced = MaxF;
-constexpr bool columnVisible(int c, bool advanced) { return advanced || c < FirstAdvanced || c == MeanImg; }
+constexpr bool columnVisible(int c, bool advanced, bool soma = true) {
+    return (advanced && (soma || c < SomaScore)) || c < FirstAdvanced || c == MeanImg;
+}
+// Keep the stored column IDs stable while bringing the model scores into view beside Cell and Type.
+inline std::vector<int> tableColumns(bool advanced, bool soma) {
+    std::vector<int> columns;
+    columns.reserve(ColumnCount);
+    for (int c = 0; c < ColumnCount; ++c)
+        if (columnVisible(c, advanced, soma)) columns.push_back(c);
+    if (advanced && soma) std::rotate(columns.begin() + Prob, columns.begin() + SomaScore, columns.end());
+    return columns;
+}
 // Persisted ImGui user IDs: 24 already belongs to Type. Keep old settings valid when appending measures.
 constexpr int TypeTableId = 24;
 constexpr int columnTableId(int c) { return c >= TypeTableId ? c + 1 : c; }
@@ -33,7 +44,8 @@ inline const char* columnName(int c) {
     static const char* names[] = {"#", "Cell", "Prob", "NeoProb", "Skew", "SNR", "Compact", "Npix", "Std", "Aspect", "Radius", "Roughness",
                                   "Solidity", "PeakZ", "F/Fneu", "MaxF", "NeuCorr", "Asym", "ImgCorr", "Overlap", "SpksZ", "MaxFExZ",
                                   "VcorrRing", "MaxPRing", "MeanImg", "MeanRingZ", "CoreShell", "AngularSupport", "TimeAsym",
-                                  "TauMatchZ", "SecondPeakZ", "NeuRegPeakZ", "NeuSlope", "ImgCorrMean", "ImgCorrAct", "LamEffFrac", "DiamRatio"};
+                                  "TauMatchZ", "SecondPeakZ", "NeuRegPeakZ", "NeuSlope", "ImgCorrMean", "ImgCorrAct", "LamEffFrac", "DiamRatio",
+                                  "SomaScore", "SomaReview", "MotionR2"};
     return c >= 0 && c < ColumnCount ? names[c] : "";
 }
 
@@ -66,6 +78,12 @@ inline const char* columnTip(int c, bool japanese) {
          "(Σlam)² / (ROI 画素数 × Σlam²)。均等な重みは 1、少数画素に集中すると小さくなる。"},
         {"2 * sqrt(ROI pixels/pi) / sqrt(diameter_y * diameter_x), using configured pixel diameters; no physical calibration needed; unknown diameter: unavailable.",
          "2 × sqrt(ROI 画素数/π) / sqrt(diameter_y × diameter_x)。直径は px、物理校正は不要。設定直径が不明なら NaN。"},
+        {"Built-in neoSoma score at detection or manual addition. Changing the Cell label preserves the score.",
+         "検出時または手動追加時の neoSoma 組み込み分類器のスコア。Cell 判定を変えても値は固定です。"},
+        {"Review priority within this plane, combining structure (75%) and activity (25%) ranks.",
+         "この面の中での確認用スコア。構造の順位を 75%、活動の順位を 25% として合わせます。"},
+        {"Fraction of activity explained by residual motion on held-out bins. Review at 0.25 or above.",
+         "別の時間区間で残留運動から説明できた活動の割合。0.25 以上は確認を推奨します。"},
     };
     return c>=MeanImg && c<ColumnCount ? text[c-MeanImg][japanese?1:0] : "";
 }
@@ -109,6 +127,9 @@ inline double value(const std::vector<RoiStat>& stat, const std::vector<double>&
         case ImgCorrAct: return s.imgCorrAct;
         case LamEffFrac: return s.lamEffFrac;
         case DiamRatio: return s.diamRatio;
+        case SomaScore: return s.somaScore;
+        case SomaReview: return s.somaReview;
+        case SomaMotionR2: return s.somaMotionR2;
         default: return i;
     }
 }
@@ -202,7 +223,8 @@ constexpr FeatureMask groupFeatures(FeatureGroup group, bool includeOptional = f
 }
 constexpr FeatureMask advancedFeatures() {
     FeatureMask mask = 0;
-    for (int c = MeanRingZ; c < ColumnCount; ++c) mask |= featureBit(Column(c));
+    // Classifier and review scores are outputs, never inputs to the feature model.
+    for (int c = MeanRingZ; c <= DiamRatio; ++c) mask |= featureBit(Column(c));
     return mask;
 }
 constexpr FeatureMask coreFeatures() {

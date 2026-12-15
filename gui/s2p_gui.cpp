@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
@@ -29,6 +30,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -326,6 +328,16 @@ public:
         if (step == "reload") loadPlanes(false);
         else if (step == "label" && !pd_.iscell.empty()) setCell(0, pd_.iscell[0] < 0.5);
     }
+    std::string progressLabel(const s2p::Progress::Snapshot& p) const {
+        if (p.stage != "Motion correction" || p.total <= 0) return p.stage;
+        if (!p.done) return p.stage + " (reference image)";
+        return p.stage + fmt("  %d / %d  (%d%%)",p.done,p.total,int(100LL*p.done/p.total));
+    }
+    void jobProgress(float width) const {
+        const auto p = prog_.snapshot();
+        const float f = p.total > 0 && p.done > 0 ? float(p.done) / float(p.total) : -float(ImGui::GetTime());
+        ImGui::ProgressBar(f, ImVec2(width, 0), progressLabel(p).c_str());
+    }
     // The left panel of a suite2p project: what is open, what an edit writes, and the two things done to the whole
     // plane here (tau estimated, spks made again). Nothing is detected or extracted in this folder.
     void projectPanel() {
@@ -394,8 +406,7 @@ public:
             tip("Read suite2p's files again (after suite2p itself changed them: its ROIs merged, detection run again)",
                 "suite2p のファイルを読み直す (suite2p 側で ROI の結合や再検出をしたあと)");
         } else {
-            const int total = prog_.total.load();
-            ImGui::ProgressBar(total && prog_.done.load() > 0 ? float(prog_.done.load()) / float(total) : -float(ImGui::GetTime()), ImVec2(-70 * scale_, 0), prog_.stage().c_str());
+            jobProgress(-70 * scale_);
             ImGui::SameLine();
             if (ImGui::Button("Cancel", ImVec2(-1, 0))) cancel_ = true;
         }
@@ -438,6 +449,7 @@ public:
         }
     }
     ~ExtractApp() {
+        stopMovie();
         stopMeasures();
         {
             nlohmann::json& s = gui::state();
@@ -609,19 +621,24 @@ private:
             "基準に、ROI は全部で 1 組、ops.json の filelist と frames_per_file に各記録とそのフレーム数)。大きさ・パス・チャンネルが同じで、\n"
             "フレームレートの差が 1 % 以内のものだけつなげる。結果は " + container_.u8string() + " の neo2p_<最初>+<残りの数>_<8 桁>\n"
             "(同じ記録を同じ順でつないだ結果がすでにあれば、その名前のまま)");
+        recordingChecks("recs", 8);
+    }
+    // The recordings to join, checked (the Recordings category and Quick config); a change makes the session again.
+    // True when the selection changed.
+    bool recordingChecks(const char* id, float rows) {
         const float row = ImGui::GetFrameHeightWithSpacing();
         bool changed = false;
-        if (ImGui::SmallButton("Select all##recs"))
+        if (ImGui::SmallButton(fmt("Select all##%s", id).c_str()))
             for (char& on : foundOn_) changed = changed || !on, on = 1;
         tip("Check all recordings in the list (if the combination cannot be joined, the reason is shown below)",
             "一覧の記録を全部チェックする (つなげない組み合わせなら、下に理由を出す)");
-        ImGui::BeginChild("##recs", ImVec2(0, std::min(float(found_.size()), 8.f) * row + 2 * ImGui::GetStyle().WindowPadding.y), ImGuiChildFlags_Borders);
+        ImGui::BeginChild(fmt("##%s", id).c_str(), ImVec2(0, std::min(float(found_.size()), rows) * row + 2 * ImGui::GetStyle().WindowPadding.y), ImGuiChildFlags_Borders);
         for (size_t i = 0; i < found_.size(); ++i) {
             std::error_code ec;
             const fs::path rel = fs::relative(found_[i].path.parent_path(), container_, ec);
             const std::string where = found_[i].level > 1 && !ec ? rel.u8string() + " / " : std::string();
             bool on = foundOn_[i] != 0;
-            if (ImGui::Checkbox(fmt("%s%s##rec%zu", where.c_str(), found_[i].name.c_str(), i).c_str(), &on)) foundOn_[i] = on, changed = true;
+            if (ImGui::Checkbox(fmt("%s%s##%s%zu", where.c_str(), found_[i].name.c_str(), id, i).c_str(), &on)) foundOn_[i] = on, changed = true;
             tip(found_[i].path.u8string());
         }
         ImGui::EndChild();
@@ -632,6 +649,7 @@ private:
             ImGui::TextWrapped("%s", sessionErr_.c_str());
             ImGui::PopStyleColor();
         }
+        return changed;
     }
     bool historyViewing() const { return !selectedHistory_.empty(); }
     fs::path resultRoot() const { return neo2p::ioPath(historyViewing()?selectedHistory_:fs::u8path(outDir_),96); }
@@ -665,7 +683,7 @@ private:
                 const auto& m=j.at("registration");mc.mode=m.at("mode");mc.nonrigid=m.at("nonrigid");
                 mc.block=m.at("block");mc.blockUm=m.at("blockUm");
                 int i=m.value("interpolation",-1);if(i<0)mc.interpolation.reset();else mc.interpolation=motion::Interpolation(i);
-                if(mc.mode<0||mc.mode>3||mc.block<1)throw std::runtime_error("Invalid registration settings");
+                if(mc.mode<0||mc.mode>s2pview::Motion::kCache||mc.block<1)throw std::runtime_error("Invalid registration settings");
                 mc.file=preset?std::string():m.value("file",std::string());mc.resolvedTable.reset();
             }
             bool square=j.value("xSquare",false);
@@ -678,6 +696,9 @@ private:
                     if(planes.size()==planeOn_.size())planeOn_=std::move(planes);
                 }
             }
+            if (o.classifier == neo2p::kSomaClassifier && classifier_ != neo2p::kSomaClassifier)
+                classifierBeforeSoma_ = classifier_;
+            o.classifier = neo2p::compatibleClassifier(o.detect.method, o.classifier, classifierBeforeSoma_);
             ro_=o;mc_=mc;xbin_=xb;xSquare_=square;classifier_=o.classifier;
             presetFilters_=preset||j.value("preset_filters",true);
             if(preset){prepPath_.clear();prepSummary_.clear();prepInput_.clear();prepErr_.clear();}
@@ -886,8 +907,11 @@ private:
         quickUx_=umX();quickUy_=umY();quickTau_=ro_.tau;quickFs_=ro_.fs>0?ro_.fs:info_.fs;
         quickDiameter_=float(quickPhysical_?(.5*(ro_.detect.diameter[0]*quickUy_+ro_.detect.diameter[1]*quickUx_)):
             std::sqrt(ro_.detect.diameter[0]*ro_.detect.diameter[1]));
-        quickProbe_=8;quickTarget_=0;quickSave_=false;quickName_.clear();quickError_.clear();quickCenter_=ImVec2(.5f,.5f);quickView_.reset();quickDown_=quickDragged_=false;
-        quickOpen_=true;quickTex_.release();quickW_=quickH_=0;quickAwaitPreview_=false;
+        quickProbe_=8;quickTarget_=0;quickMethod_=int(ro_.detect.method);quickSave_=false;quickName_.clear();quickError_.clear();quickCenter_=ImVec2(.5f,.5f);quickView_.reset();quickDown_=quickDragged_=false;
+        quickOpen_=true;quickImageRefresh();
+    }
+    void quickImageRefresh() {
+        quickTex_.release();quickW_=quickH_=0;quickAwaitPreview_=false;
         double ux=1,uy=1;pdUm(ux,uy);
         if(pd_.maxImg.size()==size_t(pd_.W)*pd_.H&&pd_.W>0)quickImage(pd_.maxImg,pd_.W,pd_.H,ux,uy,"Maximum projection");
         else if(pd_.meanImg.size()==size_t(pd_.W)*pd_.H&&pd_.W>0)quickImage(pd_.meanImg,pd_.W,pd_.H,ux,uy,"Mean image (maximum unavailable)");
@@ -897,7 +921,23 @@ private:
         if(!quickOpen_)return;
         ImGui::SetNextWindowSize(ImVec2(870*scale_,820*scale_),ImGuiCond_FirstUseEver);
         if(!ImGui::Begin("Quick config",&quickOpen_)){ImGui::End();return;}
-        ImGui::TextUnformatted("1. ROI size  /  2. Probe and frame rate  /  3. Target  /  Review");
+        // The settings scroll; the buttons below stay in view however small the window is .
+        const float quickFooter=ImGui::GetFrameHeight()*1.5f+ImGui::GetStyle().ItemSpacing.y*3+ImGui::GetStyle().SeparatorTextPadding.y+
+            (quickError_.empty()?0.f:ImGui::GetTextLineHeightWithSpacing()*2);
+        ImGui::BeginChild("##quickbody",ImVec2(0,-quickFooter));
+        ImGui::TextUnformatted("1. Recordings  /  2. ROI size  /  3. Probe and frame rate  /  4. Target and detector  /  Review");
+        // The recordings here too ; a change carries Quick config's own entries over to the new session
+        ImGui::SeparatorText("Recordings");
+        if(found_.size()>=2&&foundOn_.size()==found_.size()){
+            ImGui::BeginDisabled(job_.joinable());
+            if(recordingChecks("quickrecs",5)&&sessionErr_.empty()&&session_!=quickSession_){
+                const auto nb=quickBase_.at("nbinned"),bin=quickBase_.at("binSize");
+                quickBase_=currentSettings();quickBase_["nbinned"]=nb;quickBase_["binSize"]=bin;quickSession_=session_;
+                if(!(quickFs_>0)&&info_.fs>0)quickFs_=info_.fs;
+                quickImageRefresh();
+            }
+            ImGui::EndDisabled();
+        }else ImGui::TextWrapped("%s",session_.empty()?"No recording":session_.front().filename().u8string().c_str());
         if(ImGui::BeginTable("##quicktop",2,ImGuiTableFlags_SizingStretchSame)){
             ImGui::TableNextColumn();
             if(quickTex_.srv){
@@ -956,8 +996,12 @@ private:
             ImGui::TextWrapped("%s",probes[size_t(quickProbe_)].reason);
             if(probes[size_t(quickProbe_)].estimate)ImGui::TextUnformatted("Estimate / 目安: adjust to the recording.");
             ImGui::InputDouble("tau [s]##quick",&quickTau_,0,0,"%.3f");
+            const bool missingRate=!(quickFs_>0)||!std::isfinite(quickFs_);
+            const char* rateHint=gui::scanText("Enter a positive recording frame rate in Hz.","記録のフレームレートを正の値で入力してください（Hz）。");
+            gui::ProblemField fsField(missingRate?rateHint:"",scale_);
             ImGui::InputDouble("fs [Hz]##quick",&quickFs_,0,0,"%.3f");
-            if(!(quickFs_>0))ImGui::TextColored(ImVec4(1,.5f,.3f,1),"Frame rate is required.");
+            fsField.finish();
+            if(missingRate)ImGui::TextColored(gui::problemColor,"%s",gui::scanText("Frame rate is required.","フレームレートを入力してください。"));
             int nb=quickBase_.at("nbinned"),bin=quickBase_.at("binSize");
             if(ImGui::InputInt("nbinned##quick",&nb))quickBase_["nbinned"]=std::max(1,nb);
             if(ImGui::InputInt("bin (0: auto)##quick",&bin))quickBase_["binSize"]=std::max(0,bin);
@@ -971,10 +1015,15 @@ private:
         ImGui::SeparatorText("Target");
         for(size_t i=0;i<neo2p::quick::targets().size();++i){if(i)ImGui::SameLine();ImGui::RadioButton(neo2p::quick::targets()[i].name,&quickTarget_,int(i));}
         ImGui::TextWrapped("%s",neo2p::quick::targets()[size_t(quickTarget_)].reason);
+        ImGui::SetNextItemWidth(220*scale_);
+        ImGui::Combo("Detector##quick",&quickMethod_,kDetectorNames,IM_ARRAYSIZE(kDetectorNames));
+        tip("For normal (soma), switching to neoSoma selects its classifier. Keeping the detector preserves your classifier.",
+            "normal (soma) では、neoSoma に切り替えると専用分類器を選びます。検出器を変えなければ現在の分類器を維持します。");
         if(quickTarget_==3)ImGui::TextWrapped("This does not enable a dedicated one-photon registration pipeline.");
         ImGui::TextWrapped("Source: %s",neo2p::quick::source);
         nlohmann::json proposed;std::string validation;
-        try{proposed=neo2p::quick::settings(quickBase_,quickDiameter_,quickPhysical_,quickUx_,quickUy_,quickTau_,quickFs_,neo2p::quick::Target(quickTarget_));}
+        try{proposed=neo2p::quick::settings(quickBase_,quickDiameter_,quickPhysical_,quickUx_,quickUy_,quickTau_,quickFs_,neo2p::quick::Target(quickTarget_),
+                                              neo2p::DetectMethod(std::clamp(quickMethod_,0,3)),classifierBeforeSoma_);}
         catch(const std::exception& e){validation=e.what();}
         if(quickSession_!=session_)validation="Recording selection changed; reopen Quick config.";
         ImGui::SeparatorText("Current settings -> proposed settings");
@@ -989,9 +1038,17 @@ private:
             if(changes.empty())ImGui::TextUnformatted("No parameter changes.");ImGui::EndChild();
         }else ImGui::TextWrapped("%s",validation.c_str());
         if(ImGui::Button("Save as preset..."))quickSave_=!quickSave_;
-        if(quickSave_){inputText("Preset name",quickName_);ImGui::TextUnformatted(quickPhysical_?"Save on OK; geometry in micrometres.":"Save on OK; unknown pixel size, geometry in pixels.");}
+        if(quickSave_){inputText("Preset name",quickName_);ImGui::TextUnformatted(quickPhysical_?"Saved with \"Use this configuration\"; geometry in micrometres.":"Saved with \"Use this configuration\"; unknown pixel size, geometry in pixels.");}
+        ImGui::EndChild();
+        ImGui::Separator();
         ImGui::BeginDisabled(!validation.empty()||job_.joinable()||(quickSave_&&quickName_.empty()));
-        if(ImGui::Button("OK",ImVec2(90*scale_,0))){
+        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.16f,.52f,.30f,1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(.22f,.64f,.38f,1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(.12f,.44f,.25f,1));
+        ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1,1,1,1));
+        const bool useIt=ImGui::Button("Use this configuration",ImVec2(240*scale_,ImGui::GetFrameHeight()*1.5f));
+        ImGui::PopStyleColor(4);
+        if(useIt){
             bool saved=true;
             if(quickSave_){
                 std::vector<fs::path> roots={fs::u8path(outDir_)};for(const auto& p:session_)roots.push_back(p.parent_path());
@@ -1002,7 +1059,7 @@ private:
             if(saved){if(historyViewing())newRun(false);if(applySettings(proposed))quickOpen_=false;else quickError_=historyNote_;}
         }
         ImGui::EndDisabled();ImGui::SameLine();
-        if(ImGui::Button("Cancel",ImVec2(90*scale_,0)))quickOpen_=false;
+        if(ImGui::Button("Cancel",ImVec2(90*scale_,ImGui::GetFrameHeight()*1.5f)))quickOpen_=false;
         if(!quickError_.empty())ImGui::TextWrapped("%s",quickError_.c_str());
         ImGui::End();
     }
@@ -1370,8 +1427,12 @@ private:
                 "tau 0.7 (suite2p が速い GCaMP に使う値)、diameter は RCaMP3 と同じ大きさ (13.9 µm を、画素の大きさが分かる記録ではその px に)。\n"
                 "x は正方形に一番近い数 (正方形の画素ならそのまま)。分類器は suite2p のもの (exe の隣か ~/.neo2p の neo2p_classifier.json) にする");
             ImGui::SameLine();
-            if (ImGui::SmallButton("suite2p defaults")) presetFilters_ = false, ro_.detect = s2p::DetectOptions{}, ro_.extract = s2p::ExtractOptions{}, ro_.tau = 1, ro_.denoise = false,
-                                                        std::fill(std::begin(ro_.margin), std::end(ro_.margin), 0), xbin_ = 1, xSquare_ = false, forgetX();
+            if (ImGui::SmallButton("suite2p defaults")) {
+                presetFilters_ = false, ro_.detect = s2p::DetectOptions{}, ro_.extract = s2p::ExtractOptions{}, ro_.tau = 1, ro_.denoise = false;
+                ro_.detect.method = neo2p::DetectMethod::Suite2p;
+                classifier_ = neo2p::compatibleClassifier(ro_.detect.method, classifier_, classifierBeforeSoma_);
+                std::fill(std::begin(ro_.margin), std::end(ro_.margin), 0), xbin_ = 1, xSquare_ = false, forgetX();
+            }
             tip("suite2p defaults (no x bin, no denoise, threshold_scaling 1, estimated spatial_scale, high_pass 100, diameter 12)",
                 "suite2p の既定 (x はそのまま、denoise なし、threshold_scaling 1、spatial_scale 推定、high_pass 100、diameter 12)");
             ImGui::Spacing();  // a small gap between the categories
@@ -1444,17 +1505,18 @@ private:
         }
         if (category("Registration")) {
             ImGui::BeginDisabled(!prepPath_.empty());
-            const char* modes[] = {"Auto", "Measure", "File", "None"};
-            ImGui::SetNextItemWidth(120 * scale_);
-            ImGui::Combo("##mcmode", &mc_.mode, modes, 4);
+            const char* modes[] = {"Auto", "Measure", "File", "None", "Viewer cache"};
+            ImGui::SetNextItemWidth(150 * scale_);
+            ImGui::Combo("##mcmode", &mc_.mode, modes, IM_ARRAYSIZE(modes));
             tip("Auto: use the main window's motion correction (_cached\\<name>_motion.json) if available, otherwise measure. With scan correction or a filter:\n"
-                "the current result's motion if it was measured with the same settings and scan values, otherwise measure. Measure: recompute (same algorithm as view; time-multiplex splits direct and delayed,\n"
+                "use a result or cache with matching measurement settings and scan values, otherwise measure. Viewer cache: only use saved shifts for these scan coordinates, even if measurement settings differ. Measure: recompute (time-multiplex splits direct and delayed,\n"
                 "and saves to _cached so view can also open it). File: use the selected planes' compatible result table; each required lane needs at least one measured shift (other frames are interpolated). If no selected reference, try a unique compatible other result, recording cache, then verified compatibility root. Incompatible references or different tables require Measure or a valid explicit file. None: no motion correction.",
                 "Auto: メインのウィンドウの揺れ補正 (_cached\\<名前>_motion.json) があれば使い、なければ測る。走査補正かフィルタがあるときは、\n"
-                "今の結果の揺れ補正が同じ設定・同じ走査補正値で測ったものなら使い、なければ測る。Measure: 測り直す (view と同じ計算、time-multiplex は直進と\n"
+                "同じ設定・走査補正値で測った結果かキャッシュがあれば使い、なければ測る。Viewer cache: 計測設定が違っても同じ走査座標の保存済み補正だけを使い、再計測しない。Measure: 測り直す (time-multiplex は直進と\n"
                 "delayed を別々に。_cached に残すので view でも見られる)。File: 選択 plane の適合表を優先、必要 lane に測定済み shift が最低1つ必要（他は補間）。参照が無ければ他の適合表、記録キャッシュ、記録確認済みの直下互換表の順。不適合や異なる表なら Measure または適合ファイルの明示指定。None: 補正しない");
             ImGui::SameLine();
-            ImGui::TextDisabled(info_.motionFile ? "cache there" : "no cache");
+            if (scanPlanReady()) ImGui::TextDisabled(scanPlan_->plan.motionCacheFound ? "cache found" : "no cache at scan check");
+            else ImGui::TextDisabled("checking cache...");
             ImGui::BeginDisabled(mc_.mode==s2pview::Motion::kNone);
             const char* interpolations[]={"Saved / bilinear","Bilinear","Bicubic"};
             int interpolation=mc_.interpolation?(*mc_.interpolation==neo2p::core::motion::Interpolation::Bicubic?2:1):0;
@@ -1466,7 +1528,7 @@ private:
             tip("Saved / bilinear: replay the result's effective interpolation from ops (old results: bilinear), or the table's interpolation for a standalone file. Conflicting result modes require an explicit selection or Measure. Explicit override is recorded in the run.",
                 u8"保存値 / bilinear: 結果の ops に記録した実効補間を再現（旧結果は bilinear）、表を直接指定した時は表の補間を使用。結果の補間が競合する場合は明示選択または Measure。変更は run に記録します。");
             ImGui::EndDisabled();
-            ImGui::BeginDisabled(mc_.mode == s2pview::Motion::kFile || mc_.mode == s2pview::Motion::kNone);
+            ImGui::BeginDisabled(mc_.mode == s2pview::Motion::kFile || mc_.mode == s2pview::Motion::kCache || mc_.mode == s2pview::Motion::kNone);
             ImGui::Checkbox("nonrigid", &mc_.nonrigid);
             tip("nonrigid: also estimate blockwise shifts when measuring. For weaker time-multiplex delayed signal, rigid was sharper (2026-10-30).",
                 "nonrigid: ブロックごとのずれも (測るとき)。time-multiplex の delayed は信号が弱く、剛体のほうがくっきりした (2026-10-30)");
@@ -1513,19 +1575,23 @@ private:
             }
         }
         if (category("Detection")) {
-            const char* detectorNames[] = {"Suite2p (default)", "LCCD (fast soma)", "Hybrid (Suite2p + LCCD) (beta)", "NeoSoma (low SNR) (beta)"};
             int methodIndex = int(ro_.detect.method);
             ImGui::SetNextItemWidth(200 * scale_);
-            if (ImGui::Combo("Detector", &methodIndex, detectorNames, IM_ARRAYSIZE(detectorNames))) {
+            if (ImGui::Combo("Detector", &methodIndex, kDetectorNames, IM_ARRAYSIZE(kDetectorNames))) {
                 const auto previous = ro_.detect.method;
                 ro_.detect.method = neo2p::DetectMethod(methodIndex);
+                classifier_ = neo2p::compatibleClassifier(ro_.detect.method, classifier_, classifierBeforeSoma_);
+                // neoSoma uses its own classifier by default (v0.9.5); the earlier one comes back with another detector.
+                if (ro_.detect.method == neo2p::DetectMethod::NeoSoma && previous != neo2p::DetectMethod::NeoSoma &&
+                    classifier_ != neo2p::kSomaClassifier)
+                    classifierBeforeSoma_ = classifier_, classifier_ = neo2p::kSomaClassifier;
                 // Switching to/from NeoSoma for comparison must not discard the previous LCCD/Hybrid radius.
                 if (previous != neo2p::DetectMethod::NeoSoma && ro_.detect.method != neo2p::DetectMethod::NeoSoma) ro_.detect.lccdRadius = 0;
             }
-            tip("NeoSoma (low SNR): prioritizes cell bodies (including quiet rings around dark nuclei) in the mean image, "
-                "and adds cells with coherent, noise-normalized calcium activity. Does not take Suite2p's dendrite masks first.",
-                "NeoSoma (low SNR): 平均像の細胞体（暗い核の周囲のリング状・静かな細胞も含む）を優先し、ノイズ正規化した同期活動のある細胞を追加します。"
-                "Suite2p の樹状突起 ROI を先に採用しません。");
+            tip("neoSoma (beta) combines the mean image, local activity and rings in the mean and max-minus-mean images. "
+                "Selecting it also selects its Neurofinder classifier; turn that off here or under Classification.",
+                "neoSoma (beta) は平均画像、局所的な活動、平均画像や最大値と平均値の差に現れるリングを使います。"
+                "選ぶと専用の分類器も選ばれます。使わないときはここか Classification で外せます。");
             const bool somaOnly = ro_.detect.method == neo2p::DetectMethod::NeoSoma;
             if (neo2p::usesLccd(ro_.detect.method)) {
                 ImGui::SetNextItemWidth(120 * scale_);
@@ -1544,15 +1610,26 @@ private:
             if (somaOnly) {
                 ImGui::SetNextItemWidth(120 * scale_);
                 double threshold = ro_.detect.somaThreshold;
-                if (ImGui::InputDouble("NeoSoma threshold", &threshold, 0, 0, "%.2f") && std::isfinite(threshold) && threshold > 0)
+                if (ImGui::InputDouble("neoSoma threshold", &threshold, 0, 0, "%.2f") && std::isfinite(threshold) && threshold > 0)
                     ro_.detect.somaThreshold = threshold;
-                tip("Bright somata, activity peaks and dark somata use the same robust Z threshold. "
-                    "Set diameter to the outer cell-body size.",
-                    "明るい細胞体、活動ピーク、暗い細胞体には共通のロバスト Z 閾値を使います。"
-                    "diameter には細胞体の外径を指定します。");
-                ImGui::Checkbox("Detect dark soma cores", &ro_.detect.somaDarkCores);
-                tip("Add ROIs for enclosed cell bodies that appear darker than their surroundings in the mean image.",
-                    "平均画像で周囲より暗く、輪郭が閉じている細胞体も ROI に加えます。");
+                tip("Higher thresholds keep stronger candidates. Set diameter to the outer cell-body size. "
+                    "3.5 uses the benchmark sensitivity.",
+                    "閾値を上げると強い候補だけを残します。diameter は細胞体の外径です。ベンチマークの設定は 3.5 です。");
+                const char* polarityNames[] = {"Auto", "Bright", "Dark", "Both"};
+                int polarity = int(ro_.detect.somaPolarity);
+                ImGui::SetNextItemWidth(120 * scale_);
+                if (ImGui::Combo("Soma polarity", &polarity, polarityNames, IM_ARRAYSIZE(polarityNames)))
+                    ro_.detect.somaPolarity = neo2p::SomaPolarity(polarity);
+                tip("Auto uses bright somata and coherent activity, switching to dark contours when dark rings dominate. "
+                    "Both adds dark contours after bright and active cells.",
+                    "Auto は明るい細胞体と活動を使い、暗いリングが優勢な視野では暗い細胞の輪郭を検出します。"
+                    "Both は明るい細胞と活動を先に検出し、暗い細胞を追加します。");
+                bool useSoma = classifier_ == neo2p::kSomaClassifier;
+                if (ImGui::Checkbox("Use neoSoma classifier (beta)", &useSoma)) {
+                    if (useSoma) classifierBeforeSoma_ = classifier_;
+                    classifier_ = useSoma ? neo2p::kSomaClassifier : classifierBeforeSoma_;
+                }
+                somaClassifierTip();
             }
             ImGui::SetNextItemWidth(160 * scale_);
             double d[2] = {ro_.detect.diameter[0], ro_.detect.diameter[1]};
@@ -1711,14 +1788,36 @@ private:
             tip("sig_baseline: Gaussian sigma before baseline [trace samples]", "sig_baseline: ベースラインの前のガウスの σ [時系列サンプル]");
         }
         if (category("Classification")) {
-            ImGui::SetNextItemWidth(-60 * scale_);
-            inputText("##cls", classifier_);
-            tip("Classifier JSON converted from suite2p via tools/suite2p_classifier.py (the file neo2p uses; found beside the executable or in ~/.neo2p as neo2p_classifier.json).\n"
-                "builtin:suite2p: suite2p's default classifier, built in, used when no neo2p_classifier.json is found. If empty, all ROIs are marked as cells (no probability).",
-                "suite2p の分類器を tools/suite2p_classifier.py で変換した json (neo2p と同じもの。exe の隣か ~/.neo2p の neo2p_classifier.json を使う)。\n"
-                "builtin:suite2p: 組み込みの suite2p の既定の分類器。neo2p_classifier.json がないときに使う。空なら全部の ROI を細胞にする (確率なし)");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("...##cls")) chooseFile(classifier_, L"json\0*.json\0");
+            const bool somaDetector = ro_.detect.method == neo2p::DetectMethod::NeoSoma;
+            const bool custom = !classifier_.empty() && classifier_ != neo2p::kBuiltinClassifier && classifier_ != neo2p::kSomaClassifier;
+            const char* preview = custom ? "Custom JSON" : classifier_.empty() ? "Off" :
+                                  classifier_ == neo2p::kSomaClassifier ? "neoSoma (Neurofinder, beta)" : "Suite2p (built-in)";
+            ImGui::SetNextItemWidth(220 * scale_);
+            if (ImGui::BeginCombo("Classifier", preview)) {
+                if (ImGui::Selectable("Suite2p (built-in)", classifier_ == neo2p::kBuiltinClassifier))
+                    classifier_ = neo2p::kBuiltinClassifier;
+                ImGui::BeginDisabled(!somaDetector);
+                if (ImGui::Selectable("neoSoma (Neurofinder, beta)", classifier_ == neo2p::kSomaClassifier) &&
+                    classifier_ != neo2p::kSomaClassifier) {
+                    classifierBeforeSoma_ = classifier_;
+                    classifier_ = neo2p::kSomaClassifier;
+                }
+                ImGui::EndDisabled();
+                if (somaDetector) somaClassifierTip();
+                if (ImGui::Selectable("Custom JSON...", custom)) chooseFile(classifier_, L"json\0*.json\0");
+                if (ImGui::Selectable("Off", classifier_.empty())) classifier_.clear();
+                ImGui::EndCombo();
+            }
+            tip("Select the neoSoma detector to enable its classifier. Off keeps every ROI as a cell without a probability.",
+                "neoSoma を検出器に選ぶと専用の分類器を使えます。Off ではすべての ROI を確率なしで細胞とします。");
+            if (custom) {
+                ImGui::SetNextItemWidth(-60 * scale_);
+                inputText("##cls", classifier_);
+                tip("Classifier JSON made in this window or by tools/suite2p_classifier.py.",
+                    "この画面か tools/suite2p_classifier.py で作成した分類器の JSON を使います。");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("...##cls")) chooseFile(classifier_, L"json\0*.json\0");
+            }
             // A classifier fitted to this output's ROIs as they are labelled now 
             ImGui::BeginDisabled(planes_.empty());
             if (ImGui::SmallButton("Make classifier from this run")) makeClassifier();
@@ -1792,6 +1891,7 @@ private:
             }
             tip("Registration -> single-pass binning -> detection -> traces (re-reads per plane) -> OASIS -> classifier",
                 "揺れ補正 (Registration) → 1 回の読みでビン → 検出 → 時系列 (plane ごとにもう一度読む) → OASIS → 分類器");
+            runWaitNote();
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
@@ -1820,8 +1920,7 @@ private:
                 "1 回の試行は、その面のビン (中ほどの最大 1000 個) での検出 1 回。");
             ImGui::EndDisabled();
         } else if (job_.joinable()) {
-            const int total = prog_.total.load();
-            ImGui::ProgressBar(total && prog_.done.load() > 0 ? float(prog_.done.load()) / float(total) : -float(ImGui::GetTime()), ImVec2(-70 * scale_, 0), prog_.stage().c_str());
+            jobProgress(-70 * scale_);
             ImGui::SameLine();
             if (ImGui::Button("Cancel", ImVec2(-1, 0))) cancel_ = true;
             if(jobKind_==kRun){
@@ -1922,7 +2021,8 @@ private:
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::PushStyleColor(ImGuiCol_Text, accent);  // the stages' names in the accent, their lines below
-                ImGui::TextWrapped("%s%s", stages[k].stage.c_str(), now ? " ..." : "");
+                const auto label = now ? progressLabel(prog_.snapshot()) : stages[k].stage;
+                ImGui::TextWrapped("%s%s", label.c_str(), now ? " ..." : "");
                 ImGui::PopStyleColor();
                 if (first != std::string::npos) {
                     ImGui::Indent();
@@ -2026,7 +2126,36 @@ private:
     struct ScanPlanJob {
         std::thread thread;std::atomic<bool> cancel{false},done{false};
         std::string key;gui::ExtractionScanPlan plan;bool ok=false;
+        gui::ScanPlanProgress progress;std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
     };
+    // Below Run while it is off: what it waits for or why it cannot start (after Select all, Run
+    // stayed off for a while with nothing saying why; that was the scan check of every recording).
+    void runWaitNote(){
+        std::string why;bool problem=true;
+        if(!sessionErr_.empty())why=gui::scanText("Cannot run: the recordings checked cannot be joined (see Recordings).","実行できません: チェックした記録をつなげません (Recordings を参照)。");
+        else if(!prepErr_.empty())why=std::string(gui::scanText("Cannot run: preprocess settings: ","実行できません: 前処理の設定: "))+prepErr_;
+        else if(scanPlan_&&scanPlan_->done&&!scanPlan_->thread.joinable()&&!scanPlan_->ok&&scanPlan_->key==scanPlanKey())
+            why=std::string(gui::scanText("Cannot run: the scan check failed: ","実行できません: 走査の確認に失敗: "))+scanPlan_->plan.error;
+        else if(!scanPlanReady()){
+            problem=false;
+            const auto* j=scanPlan_&&scanPlan_->key==scanPlanKey()?scanPlan_.get():nullptr;
+            const int n=j?j->progress.members.load():0,k=j?j->progress.inspected.load():0;
+            const double s=j?std::chrono::duration<double>(std::chrono::steady_clock::now()-j->started).count():0;
+            if(!j||j->progress.stage==gui::ScanPlanProgress::Opening)
+                why=gui::scanText("Waiting: scan check before Run (opening the recordings)...","待機中: Run 前の走査確認 (記録を開いています)...");
+            else if(j->progress.stage==gui::ScanPlanProgress::Inspecting)
+                why=fmt(gui::scanText("Waiting: scan check before Run, scan direction %d / %d recordings (%.0f s)...","待機中: Run 前の走査確認、走査方向 %d / %d 記録 (%.0f 秒)..."),k,n,s);
+            else why=fmt(gui::scanText("Waiting: scan check before Run, calibrating the scan correction of %d recordings (%.0f s)...","待機中: Run 前の走査確認、%d 記録の走査補正を校正中 (%.0f 秒)..."),n,s);
+        }
+        if(why.empty())return;
+        const ImGuiContext& g=*ImGui::GetCurrentContext();  // full strength, though Run's disabled block is around it
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha,g.DisabledStackSize>0?g.DisabledAlphaBackup:ImGui::GetStyle().Alpha);
+        ImGui::PushStyleColor(ImGuiCol_Text,problem?ImVec4(1,.45f,.35f,1):ImVec4(1,.82f,.35f,1));
+        ImGui::TextWrapped("%s",why.c_str());
+        ImGui::PopStyleColor();ImGui::PopStyleVar();
+        if(!problem)tip("Run starts once the scan direction of every recording checked is known and its correction calibrated (Advanced preprocess settings shows the values).",
+                 "チェックした全記録の走査方向を判定し、その補正を校正し終えると Run を押せます (値は Advanced preprocess settings に表示)。");
+    }
     std::string scanPlanKey(){
         nlohmann::json p=nlohmann::json::array();
         for(const auto& path:session_)p.push_back(path.u8string());
@@ -2054,7 +2183,7 @@ private:
         // The current result's scan calibration reused where nothing changed , not after Refresh
         const fs::path results=scanFreshAt_==scanPlanRevision_?fs::path():fs::u8path(outDir_);
         j->thread=std::thread([j,paths=session_,preset=prepPath_,automatic=scanSettings_.autoEnabled(),threads=ro_.threads,results,which=selectedPlanes()]{
-            j->ok=j->plan.build(paths,preset,automatic,j->cancel,threads,results,which);
+            j->ok=j->plan.build(paths,preset,automatic,j->cancel,threads,results,which,&j->progress);
             errorlog::write("neo2p-view", std::string("scan plan: ")+(j->ok?"ready":"failed: "+j->plan.error)+
                             (j->plan.options.scanReuse.empty()?", no saved calibration offered":", saved calibration offered: "+j->plan.options.scanReuse.u8string())+
                             " (results "+results.u8string()+", planes "+std::to_string(which.size())+")");
@@ -2191,6 +2320,7 @@ private:
             o.optimized = &jobOptimization_;
         }
         s2pview::Motion mc = mc_;  // only the paths of the planes run measured
+        mc.selectedPlanes=o.planes;
         for (int k : o.planes)
             if (std::find(mc.paths.begin(), mc.paths.end(), info_.planes[size_t(k)].path) == mc.paths.end()) mc.paths.push_back(info_.planes[size_t(k)].path);
         const fs::path out = neo2p::ioPath(fs::u8path(outDir_),48);
@@ -2222,6 +2352,7 @@ private:
                 // Auto: the current result's table when measured with these settings and scan values, else measured
                 // (Auto measured again every time on this path)
                 o.rawMotion=mc.mode==s2pview::Motion::kNone?s2p::RunOptions::RawMotion::None:
+                    mc.mode==s2pview::Motion::kCache?s2p::RunOptions::RawMotion::Cache:
                     mc.mode==s2pview::Motion::kFile?s2p::RunOptions::RawMotion::File:
                     mc.mode==s2pview::Motion::kAuto?s2p::RunOptions::RawMotion::Auto:s2p::RunOptions::RawMotion::Measure;
                 o.rawInterpolation=mc.interpolation;
@@ -2315,6 +2446,7 @@ private:
             if (jobErr_.empty()) {
                 ro_.tau = autoRunOptions_->tau;
                 ro_.detect = autoRunOptions_->detect;
+                classifier_ = neo2p::compatibleClassifier(ro_.detect.method, classifier_, classifierBeforeSoma_);
                 ro_.minDiameterUm = autoRunOptions_->minDiameterUm;
                 sizeUm_ = autoRunSize_;
                 if (jobOptimization_.applied) {
@@ -2381,7 +2513,7 @@ private:
         // A suite2p project keeps the plane shown (Read the folder again), or shows the one its path named: an edit
         // goes to the plane shown, so it must not fall back to the first unasked (2026-12-10).
         const fs::path wanted = !project_ ? fs::path() : plane_ >= 0 && plane_ < int(planes_.size()) ? planes_[size_t(plane_)] : projectPlane_;
-        planes_.clear(), plane_ = -1, pd_ = s2p::PlaneData{}, dirty_ = true;
+        planes_.clear(), planeRuns_.clear(), plane_ = -1, pd_ = s2p::PlaneData{}, dirty_ = true;
         tauText_.clear(), tauEst_ = 0;
         select_.clear();
         std::error_code ec;
@@ -2400,6 +2532,7 @@ private:
         }
         for (int k = 0; k < 64; ++k)
             if (neo2p::runPathExists(out / fs::u8path(fmt("plane%d", k)) / "ops.json", ec)) planes_.push_back(out / fs::u8path(fmt("plane%d", k)));
+        for (const auto& dir : planes_) planeRuns_.push_back(s2p::planeRunRef(dir));
         // A session's result (its ops.json's filelist): those recordings, so adding a ROI reads the frames it was made of
         const std::vector<fs::path> files = s2pview::sessionFiles(out);
         if (adopt && !historyViewing() && !files.empty() && !sameFiles(files, session_)) adoptSession(files);  // (the Source kept when only the spelling differs)
@@ -2488,6 +2621,13 @@ private:
         updateStd();
         resetWandDefaults();
         applyWandDemo();
+        // Offscreen-only demo hook (as NEO2P_WAND_DEMO; never writes): NEO2P_MOVIE_DEMO=<frame> shows the Movie playing from it.
+        if (const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN"); off && *off && pd_.T > 0)
+            if (const wchar_t* m = _wgetenv(L"NEO2P_MOVIE_DEMO"); m && *m)
+                bg_ = 6, movieT_ = std::clamp(int(std::wcstol(m, nullptr, 10)), 0, pd_.T - 1), moviePlaying_ = true, movieLast_ = 0, dirty_ = true;
+        // (the same, NEO2P_QUICK_DEMO=1: Quick config open)
+        if (const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN"); off && *off && !quickOpen_)
+            if (const wchar_t* q = _wgetenv(L"NEO2P_QUICK_DEMO"); q && *q == L'1') openQuickConfig();
     }
     void pollMeasures() {
         if(!measuresThread_.joinable()||!measuresDone_.load())return;
@@ -2658,10 +2798,12 @@ private:
         stopMeasures();
         if (historyViewing()) return;
         if (!labelsValid_ || job_.joinable() || select_.chosen.empty()) return;
-        for (int i : select_.chosen)
-            if (i >= 0 && i < int(pd_.stat.size())) pd_.stat[size_t(i)].type = type;
         std::string err;
-        if (!s2p::saveTypes(pd_, err)) curErr_ = err;
+        if (!s2p::setCellTypes(pd_, std::vector<int>(select_.chosen.begin(), select_.chosen.end()), type, err)) {
+            curErr_ = err;
+            return;
+        }
+        curErr_.clear();
         errorlog::write("neo2p-view", fmt("extraction: type [%s] for %zu ROIs (%s)", type.c_str(), select_.chosen.size(), pd_.dir.u8string().c_str()));
         rebuildRows();
         dirty_ = true;
@@ -3091,6 +3233,12 @@ private:
                        : "No minImg.npy (a result made before 2026-12-09); re-extract to generate it",
             hasMaxMin_ ? "ビン化した動画の Max - Min (各画素のビンの中の最大から最小を引いたもの)。1-photon の記録の背景のように、どのビンでも変わらない明るさは消える"
                        : "minImg.npy がない (2026-12-09 より前の結果)。再抽出すると保存される");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Movie", &bg_, 6)) dirty_ = true, movieLast_ = ImGui::GetTime();
+        tip("The motion-corrected, unfiltered frames of this result (as the correlation map reads them), with the ROIs over them.\n"
+            "Opens the recording the first time; the display range is fixed from the mean and max images (LUT beside).",
+            "この結果の揺れ補正済み・フィルタなしのフレームを ROI と重ねて再生する (相関マップと同じ読み方)。\n"
+            "最初に記録を開く。表示範囲は平均像と最大像から決めて固定する (横の LUT で調整)");
         if (bg_ != 3) {  // the background's LUT ("mean / max / std saturate too much")
             ImGui::SameLine();
             ImGui::SetNextItemWidth(170 * scale_);
@@ -3109,7 +3257,8 @@ private:
             if (ImGui::SmallButton("Reset##lut")) lutLo_[bg_] = 1, lutHi_[bg_] = 99.5f, lutGamma_[bg_] = 1, dirty_ = true;
             tip("Reset to 1 % - 99.5 %, Gamma 1", "1 % - 99.5 %、ガンマ 1 に戻す");
         }
-        ImGui::SameLine();
+        movieControls();
+        gui::sameLineIfFits(ImGui::CalcTextSize("Reset view").x+2*ImGui::GetStyle().FramePadding.x);
         if (ImGui::Button("Reset view")) view_.reset();
         boxEnd();
         boxRow();
@@ -3308,7 +3457,7 @@ private:
     // post-process window's zoomed image; Reset view goes back to the whole image.
     void zoomToRoi(int i) {
         if (i < 0 || i >= int(pd_.stat.size()) || pd_.W <= 0 || pd_.H <= 0) return;
-        const s2p::RoiStat& st = pd_.stat[size_t(i)];
+        const DisplayPixels st(pd_.stat[size_t(i)], pd_.W, pd_.H);
         if (st.xpix.empty() || st.ypix.size() != st.xpix.size()) return;
         double ux = 1, uy = 1;
         pdUm(ux, uy);
@@ -3602,6 +3751,29 @@ private:
             "選択した ROI を全部消す (検出した ROI も、手で足した ROI も。X / Delete でも)。全部のファイルから除き、最初に消したときに\n"
             "Run の結果を plane のフォルダの detected\\ に残す。細胞でないことにするだけなら Not a cell (B)");
         typeControls();
+        const bool hasSomaScores = planeHasSomaScores();
+        if (hasSomaScores) {
+            ImGui::SetNextItemWidth(120 * scale_);
+            ImGui::SliderFloat("##somacut", &somaCut_, 0.f, 1.f, "neoSoma %.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(historyViewing() || !labelsValid_ || job_.joinable());
+            if (ImGui::SmallButton(fmt("Apply neoSoma >= %.2f##somareview", somaCut_).c_str())) {
+                if (s2p::applySomaScore(pd_, std::round(100.0 * somaCut_) / 100, curErr_)) {
+                    curErr_.clear();
+                    rebuildRows();
+                    dirty_ = true;
+                }
+            }
+            ImGui::EndDisabled();
+            tip(fmt("Update all scored Cell labels in this plane, including any manual edits. Keeps the original Prob column. "
+                    "The built-in neoSoma classifier uses %.2f. Scores represent relative evidence for a cell.", neo2p::somaScoreThreshold()),
+                fmt("この面でスコアのある ROI の Cell 判定を一括更新し、手で変更した判定も上書きします。Prob 列は保持します。"
+                    "組み込み neoSoma の閾値は %.2f です。スコアは相対値です。", neo2p::somaScoreThreshold()));
+            if (active >= 0 && active < int(pd_.stat.size()) && neo2p::core::finiteBits(pd_.stat[size_t(active)].somaScore)) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("Score %.3f", pd_.stat[size_t(active)].somaScore);
+            }
+        }
         ImGui::SetNextItemWidth(120 * scale_);
         ImGui::SliderFloat("##neoprobthreshold", &neoThreshold_, 0.f, 1.f, "NeoProb %.2f", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
@@ -3634,13 +3806,35 @@ private:
             "ImgCorr (ROI の重みとまわりの像の相関)、Overlap (ほかの ROI にも入っている画素の割合)。\n"
             "PeakZ (F - c Fneu の 99 パーセンタイルから中央値を引き、速い雑音で割ったもの) と F/Fneu (F の中央値 / Fneu の中央値) はいつも出る。\n"
             "SpksZ と MaxFExZ は雑音で正規化。VcorrRing と MaxPRing は ROI とその周囲を比較する。");
-        if (!advanced_) {  // (a column that is no longer there: not sorted by, not an axis)
-            if (!sortByType_ && !columnVisible(sortColumn_, advanced_)) sortColumn_ = Id, sortAscending_ = true;
-            for (int& cc : scatterCol_)
-                if (!columnVisible(cc, advanced_)) cc = &cc == &scatterCol_[0] ? int(Skew) : int(Snr), clearScatterRange(), scatterView_.reset();
+        if (hasSomaScores) {
+            // Read the resolved polarity of this result independently of the settings for the next run.
+            const auto used = pd_.ops.find("soma_polarity_used");
+            if (used != pd_.ops.end() && used->is_string()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("neoSoma  %s", used->get_ref<const std::string&>().c_str());
+                tip("Polarity used for this plane.", "この面の検出で実際に使われた極性です。");
+            }
+            if (active >= 0 && active < int(pd_.stat.size())) {
+                const auto& st = pd_.stat[size_t(active)];
+                if (neo2p::core::finiteBits(st.somaMotionR2)) {
+                    ImGui::SameLine();
+                    const bool flagged = st.somaMotionR2 >= .25;
+                    ImGui::TextColored(flagged ? ImVec4(1.f, .65f, .21f, 1.f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+                                       "Motion R2 %.2f%s", st.somaMotionR2, flagged ? "  Review" : "");
+                    tip("Activity correlated with residual motion. A review hint only, with no effect on the Cell label.",
+                        "残留運動と活動波形の関連を示します。確認の目安で、Cell 判定には影響しません。");
+                }
+            }
         }
-        const auto shown = [&](int c) { return columnVisible(c, advanced_); };
-        const int nShown = advanced_ ? int(ColumnCount) : int(FirstAdvanced) + 1;
+        if (!sortByType_ && !columnVisible(sortColumn_, advanced_, hasSomaScores)) sortColumn_ = Id, sortAscending_ = true;
+        for (int& cc : scatterCol_)
+            if (!columnVisible(cc, advanced_, hasSomaScores)) {
+                cc = &cc == &scatterCol_[0] ? int(Skew) : int(Snr);
+                clearScatterRange();
+                scatterView_.reset();
+            }
+        const auto columns = tableColumns(advanced_, hasSomaScores);
+        const int nShown = int(columns.size());
         // The action above may have removed rows, or changed which pass the cell filter.
         rebuildRows();
         const ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_RowBg |
@@ -3654,18 +3848,17 @@ private:
         const auto widthFor = [&](int c) { return c >= MeanRingZ ? std::max(75 * scale_, ImGui::CalcTextSize(columnName(c)).x + 30 * scale_)
                                                                : (c == Cell ? 48 : 75) * scale_; };
         float innerWidth = 90 * scale_ + (nShown + 1) * (2 * ImGui::GetStyle().CellPadding.x + scale_);
-        for (int c = 0; c < ColumnCount; ++c) if (shown(c)) innerWidth += widthFor(c);
-        if (ImGui::BeginTable(advanced_ ? "roitableadv" : "roitable", nShown + 1, flags, ImVec2(0, hist ? -histH : 0.f), innerWidth)) {
+        for (int c : columns) innerWidth += widthFor(c);
+        const char* tableName = !advanced_ ? "roitable" : hasSomaScores ? "roitableadv_soma" : "roitableadv";
+        if (ImGui::BeginTable(tableName, nShown + 1, flags, ImVec2(0, hist ? -histH : 0.f), innerWidth)) {
             ImGui::TableSetupScrollFreeze(2, 1);
-            for (int c = 0; c < ColumnCount; ++c) {
-                if (!shown(c)) continue;
+            for (int c : columns) {
                 ImGui::TableSetupColumn(columnName(c), c == Id ? ImGuiTableColumnFlags_DefaultSort : 0,
                                         widthFor(c), ImGuiID(columnTableId(c)));
                 if (c == Cell) ImGui::TableSetupColumn("Type", 0, 90 * scale_, ImGuiID(kTypeColumn));
             }
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
-            for (int c = 0; c < ColumnCount; ++c) {
-                if (!shown(c)) continue;
+            for (int c : columns) {
                 ImGui::TableNextColumn();ImGui::TableHeader(columnName(c));
                 if (*columnTip(c,false)) measureTip(c);
                 else tip("Click header to sort ascending / descending. Missing values sort last; ties break by ROI #. 'M' indicates manual ROIs.",
@@ -3714,8 +3907,8 @@ private:
                     ImGui::TableNextColumn();
                     const std::string& ty = pd_.stat[size_t(i)].type;
                     ImGui::TextUnformatted(ty.empty() ? "-" : ty.c_str());
-                    for (int col = Prob; col < ColumnCount; ++col) {
-                        if (!shown(col)) continue;
+                    for (int col : columns) {
+                        if (col < Prob) continue;
                         ImGui::TableNextColumn();
                         const double v = value(pd_.stat, pd_.iscell, i, Column(col));
                         if (!std::isfinite(v)) ImGui::TextUnformatted("-");
@@ -4059,7 +4252,8 @@ private:
             dirty_ = true;
         }
     }
-    void scatterRoiImage(const s2p::RoiStat& roi, ImVec2 slot, const ImVec4& color, bool halo) {
+    void scatterRoiImage(const s2p::RoiStat& stat, ImVec2 slot, const ImVec4& color, bool halo) {
+        const DisplayPixels roi(stat, pd_.W, pd_.H);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         ImGui::Dummy(slot);
         if (!scatterMeanTex_.srv || roi.xpix.empty() || roi.ypix.size() != roi.xpix.size()) return;
@@ -4324,8 +4518,8 @@ private:
                 if (a != 0) ImGui::SameLine();
                 ImGui::SetNextItemWidth(135 * scale_);
                 if (ImGui::BeginCombo(a == 0 ? "##scx" : "##scy", names[scatterCol_[a]])) {
-                    for (int c = Prob; c < ColumnCount; ++c) {
-                        if (!columnVisible(c, advanced_)) continue;
+                    for (int c : tableColumns(advanced_, planeHasSomaScores())) {
+                        if (c < Prob) continue;
                         if (ImGui::Selectable(names[c], c == scatterCol_[a])) scatterCol_[a] = c, axes = true;
                         measureTip(c);
                     }
@@ -4930,8 +5124,7 @@ private:
     }
     void traces() {
         if (job_.joinable() && jobKind_ == kAdd) {
-            const int total = prog_.total.load();
-            ImGui::ProgressBar(total && prog_.done.load() > 0 ? float(prog_.done.load()) / float(total) : -float(ImGui::GetTime()), ImVec2(-1, 0), prog_.stage().c_str());
+            jobProgress(-1);
         } else if (!log_.empty() && jobKind_ == kAdd) {
             ImGui::TextDisabled("%s", log_.c_str());
         }
@@ -5036,10 +5229,11 @@ private:
     double colorValue(int i) const {
         return s2p::curation::value(pd_.stat, pd_.iscell, i, colorColumns_[color_]);
     }
-    static void grayscale(const std::vector<float>& img, std::vector<uint32_t>& rgba, size_t pixels, double ql, double qh, float gamma) {
+    static void grayscale(const std::vector<float>& img, std::vector<uint32_t>& rgba, size_t pixels, double ql, double qh, float gamma,
+                          const float* fixedLo = nullptr, const float* fixedHi = nullptr) {
         std::vector<float> s;
-        for (size_t i = 0; i < img.size(); i += 7) if (std::isfinite(img[i])) s.push_back(img[i]);
-        float lo = 0, hi = 1;
+        if (!fixedLo) for (size_t i = 0; i < img.size(); i += 7) if (std::isfinite(img[i])) s.push_back(img[i]);
+        float lo = fixedLo ? *fixedLo : 0, hi = fixedHi ? *fixedHi : 1;
         if (!s.empty()) {
             std::sort(s.begin(), s.end());
             lo = s[size_t(ql * double(s.size() - 1))], hi = std::max(lo + 1e-3f, s[size_t(qh * double(s.size() - 1))]);
@@ -5052,14 +5246,205 @@ private:
             rgba[i] = IM_COL32(v, v, v, 255);
         }
     }
+    // ---- The Movie background
+    std::string movieKey() const {
+        return outDir_ + "|" + std::to_string(plane_) + "|" + pd_.ops.value("run_id", std::string()) + "|" + std::to_string(pd_.T) + "|" +
+               std::to_string(pd_.W) + "x" + std::to_string(pd_.H);
+    }
+    void stopMovie() {
+        if (movie_) {
+            {
+                std::lock_guard<std::mutex> lk(movie_->mu);
+                movie_->cancel = true;
+            }
+            movie_->cv.notify_all();
+            movie_.reset();  // (its thread holds its own reference and ends)
+        }
+        moviePlaying_ = false;
+        if (!movieFrame_.empty()) movieFrame_.clear(), dirty_ = true;
+    }
+    void startMovie() {
+        const bool playing = moviePlaying_;
+        stopMovie();
+        moviePlaying_ = playing, movieLast_ = -1;  // wait for the source to open before starting the clock
+        if (plane_ < 0 || pd_.W <= 0 || pd_.H <= 0 || pd_.T <= 0) return;
+        auto job = std::make_shared<MovieJob>();
+        job->key = movieKey(), job->W = pd_.W, job->H = pd_.H, job->T = pd_.T;
+        movie_ = job;
+        movieT_ = std::clamp(movieT_, 0, pd_.T - 1);
+        const int planeNo = planeIndex();
+        const fs::path results = neo2p::ioPath(fs::u8path(outDir_), 48);
+        // The recording: a session's files from the result, else the one open here (as a ROI added reads it)
+        const bool project = project_;
+        const s2p::ProjectMovie plane(pd_);
+        std::vector<fs::path> paths;
+        nlohmann::json ops;
+        if (!project) {
+            paths = s2pview::sessionFiles(results);
+            if (paths.empty()) paths = session_;
+            ops = pd_.ops;
+        }
+        job->prog.set("Opening the movie", 0);
+        std::thread([job, paths = std::move(paths), results, ops = std::move(ops), planeNo, project, plane] {
+            auto src = std::make_shared<s2p::Source>();
+            std::string report, err;
+            bool ok = false;
+            try {
+                ok = project ? s2p::projectSource(plane, planeNo, *src, err)
+                             : s2pview::prepareCorrelationSource(paths, results, ops, planeNo, *src, report, err, job->cancel, &job->prog,
+                                                                true, s2pview::ResultView::Movie);
+            } catch (const std::exception& e) {
+                ok = false, err = e.what();
+            }
+            if (ok && (src->W != job->W || src->H != job->H || src->T != job->T))
+                ok = false, err = fmt("the movie (%d x %d, %d frames) is not this result's (%d x %d, %d frames)", src->W, src->H, src->T, job->W, job->H, job->T);
+            if (!ok) {
+                job->err = job->cancel ? "" : err, job->state = 2;
+                return;
+            }
+            if (report.find("result data.bin") != std::string::npos) job->note = "from the result's data.bin (recording not opened)";
+            job->fs = src->fs;
+            job->state = 1;
+            s2pview::MovieFrameReader reader(*src,planeNo);
+            std::vector<float> buf;
+            for (;;) {
+                int t, average;
+                {
+                    std::unique_lock<std::mutex> lk(job->mu);
+                    job->cv.wait(lk, [&] { return job->cancel.load() || job->want != job->have || job->wantAverage != job->haveAverage; });
+                    if (job->cancel) return;
+                    t = job->want;
+                    average = job->wantAverage;
+                }
+                bool got = false;
+                try {
+                    got = reader.read(t,average,buf,job->cancel);
+                } catch (...) {
+                }
+                std::lock_guard<std::mutex> lk(job->mu);
+                job->have = t, job->haveAverage = average;
+                if (got) job->frame.swap(buf), job->readErr.clear();
+                else job->frame.clear(), job->readErr = fmt("frame %d could not be read", t + 1);
+                job->fresh = true;  // discard the previous frame on a failed read, too
+            }
+        }).detach();
+    }
+    // The Movie's row (under the background's): opening, then play / pause, the frame and the rate. Called every frame.
+    void movieControls() {
+        if (bg_ != 6) {
+            if (movie_) stopMovie();
+            return;
+        }
+        if (plane_ < 0 || !pd_.ops.is_object()) {  // (no result shown: none loaded, or a load failed)
+            if (movie_) stopMovie();
+            return;
+        }
+        if (job_.joinable() && jobKind_ == kRun) {  // (the result is being made again)
+            if (movie_) stopMovie();
+            ImGui::TextDisabled("Movie: waiting for the run to finish");
+            return;
+        }
+        if (!movie_ || movie_->key != movieKey()) startMovie();
+        if (!movie_) {
+            ImGui::TextDisabled("Movie: no result in this plane");
+            return;
+        }
+        MovieJob& m = *movie_;
+        if (m.state == 0) {
+            ImGui::TextDisabled("Movie: %s", m.prog.stage().c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Cancel##movie")) stopMovie(), bg_ = 0, dirty_ = true;
+            return;
+        }
+        if (m.state == 2) {
+            ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "Movie: %s", m.err.empty() ? "canceled" : m.err.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Retry##movie")) startMovie();
+            return;
+        }
+        const int T = m.T;
+        const double now = ImGui::GetTime();
+        const double rate = movieFps_ > 0 ? double(movieFps_) : std::min(m.fs > 0 ? m.fs : 30., 30.);
+        if (moviePlaying_) movieT_ = s2pview::advanceMovieFrame(movieT_, T, rate, now, movieLast_);
+        if (ImGui::Button(moviePlaying_ ? "Pause##movie" : "Play##movie", ImVec2(60 * scale_, 0))) moviePlaying_ = !moviePlaying_, movieLast_ = now;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(220 * scale_);
+        int t = movieT_ + 1;
+        if (ImGui::SliderInt("##movieframe", &t, 1, T, "frame %d")) movieT_ = std::clamp(t - 1, 0, T - 1), moviePlaying_ = false;
+        ImGui::SameLine();
+        ImGui::Text("/ %d", T);
+        if (m.fs > 0) ImGui::SameLine(), ImGui::Text("(%.2f s)", movieT_ / m.fs);
+        gui::sameLineIfFits(205 * scale_);
+        ImGui::SetNextItemWidth(150 * scale_);
+        float fps = float(rate);
+        if (ImGui::SliderFloat("##moviefps", &fps, 1.f, 240.f, "%.1f fps",
+                               ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
+            movieFps_ = fps, movieLast_ = now;
+        tip("Playback speed only. Intermediate frames are skipped when reading or drawing is slower.",
+            "動画の再生速度。読み込みや描画が追いつかない場合は途中のフレームを飛ばします。");
+        ImGui::SameLine();
+        const bool autoRate = movieFps_ == 0;
+        if (autoRate) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        if (ImGui::SmallButton("Auto##moviefps")) movieFps_ = 0, movieLast_ = now;
+        if (autoRate) ImGui::PopStyleColor();
+        tip("Use the recording rate up to 30 fps.", "記録のフレームレートに戻します（上限 30 fps）。");
+        if (m.fs > 0) {
+            gui::sameLineIfFits(148 * scale_);
+            for (float speed : {0.5f,1.f,2.f,4.f}) {
+                if (speed != 0.5f) ImGui::SameLine();
+                const float target = std::clamp(float(speed*m.fs),1.f,240.f);
+                if (ImGui::SmallButton(fmt("x%g##movie",speed).c_str())) movieFps_ = target, movieLast_ = now;
+                tip(fmt("%gx recording rate (%.1f fps)",speed,target),fmt("記録速度の %g 倍（%.1f fps）",speed,target));
+            }
+        }
+        gui::sameLineIfFits(215 * scale_);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Average");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150 * scale_);
+        ImGui::SliderInt("##movieaverage", &movieAverage_, 1, s2pview::MovieFrameReader::maxAverage,
+                         movieAverage_ > 1 ? "%d frames" : "1 frame (off)", ImGuiSliderFlags_AlwaysClamp);
+        tip("Display only. Average the current frame and the previous N - 1 frames, skipping missing samples. ROI traces are unchanged.",
+            "表示だけに適用します。今のフレームと直前の N − 1 枚を欠損値を除いて平均します。ROI の時系列は変わりません。");
+        std::string readErr;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            if (m.want != movieT_ || m.wantAverage != movieAverage_) {
+                m.want = movieT_, m.wantAverage = movieAverage_;
+                m.cv.notify_one();
+            }
+            if (m.haveAverage == movieAverage_ && (moviePlaying_ || m.have == movieT_)) {
+                if (m.fresh) movieFrame_.swap(m.frame), m.fresh = false, dirty_ = true;
+                readErr = m.readErr;
+            }
+        }
+        if (!readErr.empty()) gui::sameLineIfFits(ImGui::CalcTextSize(readErr.c_str()).x), ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", readErr.c_str());
+        else if (!m.note.empty()) gui::sameLineIfFits(ImGui::CalcTextSize(m.note.c_str()).x+10*scale_), ImGui::TextDisabled("(%s)", m.note.c_str());
+    }
+    // The Movie's fixed display range: black from the mean image, white from the max image (no flicker between frames).
+    void movieRange(double ql, double qh, float& lo, float& hi) const {
+        const auto quantile = [](const std::vector<float>& img, double q, float fallback) {
+            std::vector<float> s;
+            for (size_t i = 0; i < img.size(); i += 7) if (std::isfinite(img[i])) s.push_back(img[i]);
+            if (s.empty()) return fallback;
+            const size_t k = size_t(q * double(s.size() - 1));
+            std::nth_element(s.begin(), s.begin() + std::ptrdiff_t(k), s.end());
+            return s[k];
+        };
+        lo = quantile(pd_.meanImg, ql, 0.f);
+        hi = std::max(lo + 1e-3f, quantile(pd_.maxImg.empty() ? pd_.meanImg : pd_.maxImg, qh, lo + 1.f));
+    }
     void render() {
         dirty_ = false;
         const int W = pd_.W, H = pd_.H;
         static const std::vector<float> none;
-        const std::vector<float>& img = bg_ == 3 ? none : bg_ == 5 ? maxMinImg_ : bg_ == 4 ? pd_.meanImgE : bg_ == 2 ? pd_.stdImg : bg_ == 1 ? pd_.maxImg : pd_.meanImg;
-        const int b = std::clamp(bg_, 0, 5);  // (5: Max-Min, its own LUT)
+        const bool movie = bg_ == 6 && movieFrame_.size() == size_t(W) * H;  // (the mean until its first frame is read)
+        const std::vector<float>& img = bg_ == 3 ? none : movie ? movieFrame_ : bg_ == 5 ? maxMinImg_ : bg_ == 4 ? pd_.meanImgE : bg_ == 2 ? pd_.stdImg : bg_ == 1 ? pd_.maxImg : pd_.meanImg;
+        const int b = std::clamp(bg_, 0, 6);  // (5: Max-Min, 6: Movie, each its own LUT)
         const double ql = std::clamp(double(lutLo_[b]) / 100, 0., 1.), qh = std::clamp(double(lutHi_[b]) / 100, 0., 1.);
-        grayscale(img, rgba_, size_t(W) * H, ql, qh, 1.f / std::max(0.2f, lutGamma_[b]));
+        float movieLo = 0, movieHi = 1;
+        if (bg_ == 6) movieRange(ql, qh, movieLo, movieHi);
+        grayscale(img, rgba_, size_t(W) * H, ql, qh, 1.f / std::max(0.2f, lutGamma_[b]), bg_ == 6 ? &movieLo : nullptr, bg_ == 6 ? &movieHi : nullptr);
         // The colour range from every ROI of the plane, cells and not cells ("a yellow SNR among the not cells means
         // nothing if it is poor beside the cells'"): a colour means the same whichever list is shown.
         std::vector<double> values;
@@ -5096,6 +5481,12 @@ private:
                 const float l = k < st.lam.size() ? float(st.lam[k] / sum) : 0.f;
                 map_[p] = i, weight[p] = l;
             }
+            // A fainter halo is selectable, but never covers an actual fluorescence pixel.
+            for (const auto& yx : st.somaOutlineExtra) {
+                if (yx[0] < 0 || yx[0] >= H || yx[1] < 0 || yx[1] >= W) continue;
+                const size_t p = size_t(yx[0]) * W + yx[1];
+                if (map_[p] < 0) map_[p] = i, weight[p] = -1.f;
+            }
         }
         for (size_t p = 0; p < map_.size(); ++p)
             if (map_[p] >= 0 && weight[p] > 1e-10f) lamSum += weight[p], ++lamCount;
@@ -5127,7 +5518,7 @@ private:
         for (size_t p = 0; p < map_.size(); ++p) {
             if (map_[p] < 0) continue;
             const uint32_t c = cols[size_t(map_[p])], q = rgba_[p];
-            const float a = opacity * std::clamp(0.75f * weight[p] / lamMean, 0.f, 1.f);
+            const float a = opacity * (weight[p] < 0 ? .28f : std::clamp(0.75f * weight[p] / lamMean, 0.f, 1.f));
             rgba_[p] = IM_COL32(uint8_t((q & 0xFF) * (1 - a) + (c & 0xFF) * a), uint8_t(((q >> 8) & 0xFF) * (1 - a) + ((c >> 8) & 0xFF) * a),
                                 uint8_t(((q >> 16) & 0xFF) * (1 - a) + ((c >> 16) & 0xFF) * a), 255);
         }
@@ -5137,7 +5528,7 @@ private:
             junkMap_.assign(size_t(W) * H, -1);
             std::vector<uint8_t> jin;
             for (int j = int(pd_.junk.stat.size()) - 1; j >= 0; --j) {
-                const s2p::RoiStat& st = pd_.junk.stat[size_t(j)];
+                const DisplayPixels st(pd_.junk.stat[size_t(j)], W, H);
                 if (st.xpix.empty()) continue;
                 const int x0 = *std::min_element(st.xpix.begin(), st.xpix.end()), x1 = *std::max_element(st.xpix.begin(), st.xpix.end());
                 const int y0 = *std::min_element(st.ypix.begin(), st.ypix.end()), y1 = *std::max_element(st.ypix.begin(), st.ypix.end());
@@ -5160,7 +5551,7 @@ private:
         if (!color_)
             for (int i = 0; i < int(pd_.stat.size()); ++i) {
                 if (!showRois_ || !visible(i) || isCell(i)) continue;
-                const auto& st = pd_.stat[size_t(i)];
+                const DisplayPixels st(pd_.stat[size_t(i)], W, H);
                 const bool selected = select_.has(i) || i == select_.active;
                 roi_selection_outline::boundary(st.xpix, st.ypix, W, H, [&](size_t p, const auto&, int) {
                     if (selected || map_[p] == i) rgba_[p] = cols[size_t(i)];
@@ -5171,7 +5562,7 @@ private:
             if (showRois_ && select_.has(i) && i != select_.active && visible(i)) outline.push_back(i);
         if (select_.active >= 0 && select_.active < int(pd_.stat.size()) && showRois_ && visible(select_.active)) outline.push_back(select_.active);
         for (int i : outline) {
-            const s2p::RoiStat& st = pd_.stat[size_t(i)];
+            const DisplayPixels st(pd_.stat[size_t(i)], W, H);
             const uint32_t col = i == select_.active ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 0, 255);
             roi_selection_outline::paint(rgba_, st.xpix, st.ypix, W, H, col, !color_ && !isCell(i));
         }
@@ -5426,18 +5817,12 @@ private:
         if (historyViewing()) return;
         std::string err;
         int n = 0;
-        for (const fs::path& d : planes_) {
-            s2p::PlaneData p;
-            if (!s2p::loadPlane(d, p, err) || !s2p::redeconvolve(p, ro_.tau, err)) {
-                err=fmt("Re-deconvolve stopped after %d plane(s): ",n)+d.u8string()+": "+(err.empty()?"save failed":err);
-                break;
-            }
-            ++n;
-        }
+        if (!s2p::redeconvolvePlanes(planeRuns_, ro_.tau, n, err))
+            err=fmt("Re-deconvolve stopped after %d plane(s): ",n)+(err.empty()?"save failed":err);
         log_ = err.empty() ? fmt("Recomputed spks with tau %.2f s (%d plane%s)", ro_.tau, n, n == 1 ? "" : "s") : "";
         clearRunLog();
         jobErr_ = err;
-        if (plane_ >= 0) openPlane(plane_);
+        if (n > 0 && plane_ >= 0) openPlane(plane_);
     }
 
     int xbin_ = 1;  // x binned by this for the run (2: the RCaMP3 settings' square pixels)
@@ -5497,6 +5882,7 @@ private:
     // the counts as they are, x not binned.
     void rcamp3(bool gcamp7f = false) {  // (or the jGCaMP7f preset: the same px counts' handling)
         gcamp7f ? s2p::jgcamp7fPreset(ro_, xbin_) : s2p::rcamp3Preset(ro_, xbin_);
+        classifier_ = neo2p::compatibleClassifier(ro_.detect.method, classifier_, classifierBeforeSoma_);
         xSquare_ = info_.scaleKnown, xbin_ = xSquare_ ? squareXbin() : 1;
         forgetX();
         if (!xSquare_) return;
@@ -5511,13 +5897,17 @@ private:
     // A preset's classifier: the first of these beside the exe, then the first of them in ~/.neo2p (neo2p::classifierFolders;
     // a macOS app's exe is inside its bundle); none there: left as it is.
     void presetClassifier(std::initializer_list<const char*> names) {
+        // Keep the preset's previous classifier available when switching back to Suite2p.
+        const bool soma = !project_ && ro_.detect.method == neo2p::DetectMethod::NeoSoma;
+        auto& fallback = soma ? classifierBeforeSoma_ : classifier_;
+        if (soma) classifier_ = neo2p::kSomaClassifier;
         std::error_code ec;
         for (const fs::path& d : neo2p::classifierFolders(exeDir()))
             for (const char* n : names)
-                if (fs::exists(d / n, ec)) return void(classifier_ = (d / n).u8string());
+                if (fs::exists(d / n, ec)) return void(fallback = (d / n).u8string());
         // none of them: suite2p's, built in, where suite2p's was asked for 
         for (const char* n : names)
-            if (std::string(n) == "neo2p_classifier.json") return void(classifier_ = neo2p::kBuiltinClassifier);
+            if (std::string(n) == "neo2p_classifier.json") return void(fallback = neo2p::kBuiltinClassifier);
     }
     static constexpr double kPresetUm = 1.39;  // the preset's pixel [um]
     double umX() const { return info_.umPerPxX * xbin_; }  // the run's pixels
@@ -5644,9 +6034,41 @@ private:
     std::vector<char> planeOn_;
     s2pview::Motion mc_;
     s2p::RunOptions ro_;
+    // Most ROIs reuse their extraction coordinates directly. For a grown neoSoma
+    // footprint only, append the geometric pixels for outlines, previews and zoom.
+    struct DisplayPixels {
+        std::vector<int> xs, ys;
+        const std::vector<int>& xpix;
+        const std::vector<int>& ypix;
+        DisplayPixels(const s2p::RoiStat& r, int w, int h)
+            : xpix(r.somaOutlineExtra.empty() ? r.xpix : xs), ypix(r.somaOutlineExtra.empty() ? r.ypix : ys) {
+            if (r.somaOutlineExtra.empty()) return;
+            xs = r.xpix;
+            ys = r.ypix;
+            for (auto p : r.somaOutlineExtra)
+                if (p[0] >= 0 && p[0] < h && p[1] >= 0 && p[1] < w) xs.push_back(p[1]), ys.push_back(p[0]);
+        }
+        DisplayPixels(const DisplayPixels&) = delete;
+    };
+
+    bool planeHasSomaScores() const {
+        return std::any_of(pd_.stat.begin(), pd_.stat.end(),
+                           [](const auto& st) { return neo2p::core::finiteBits(st.somaScore); });
+    }
+
+    void somaClassifierTip() {
+        tip("Uses the shape, local contrast and time course of each neoSoma ROI. Trained on Neurofinder labels and simulated PMT noise. "
+            "Sets the initial Cell label and score. All ROIs stay available for review.",
+            "Neurofinder の正解ラベルと PMT 模擬ノイズで学習した分類器です。形状、局所コントラスト、時間変化から "
+            "Cell の初期判定とスコアを付けます。すべての ROI を後で見直せます。");
+    }
+
+    static constexpr const char* kDetectorNames[] = {"Suite2p", "LCCD (fast soma)", "Hybrid (Suite2p + LCCD) (beta)", "neoSoma (beta) (default)"};
+    std::string classifierBeforeSoma_ = neo2p::kBuiltinClassifier;
     std::string classifier_, outDir_, richNote_;
     std::vector<neo2p::DetectionHistory> histories_;
     bool quickOpen_=false,quickPhysical_=false,quickSave_=false,quickAwaitPreview_=false;
+    int quickMethod_=int(neo2p::DetectOptions{}.method);  // the detector chosen in Quick config
     nlohmann::json quickBase_;
     std::vector<fs::path> quickSession_;
     gui::Texture quickTex_;
@@ -5681,6 +6103,7 @@ private:
     std::unique_ptr<neo2p::Classifier> richClassifier_;
     bool richAuto_ = true;
     float neoThreshold_ = 0.5f;
+    float somaCut_ = float(neo2p::somaScoreThreshold());
     std::string prepPath_,prepSummary_,prepErr_,prepInput_,handoff_,overwriteLabel_;
     fs::path overwriteRun_;  // Overwrite this run: the past run deleted after the next Run succeeds
     std::set<fs::path> overwriteBefore_;  // the history's runs when that Run began
@@ -5711,6 +6134,7 @@ private:
     s2p::PlaneData added_;              // the plane with the ROI being added
     // The curation.
     std::vector<fs::path> planes_;
+    std::vector<s2p::PlaneRunRef> planeRuns_;
     int plane_ = -1, bg_ = 3, show_ = 0, xFor_ = -2;
     int histWhich_ = 0, histShow_ = -1, histBins_ = 100;  // (half the width of 50 bins)
     bool histRange_ = false, histDrag_ = false;  // the histogram's range: set; being dragged
@@ -5773,7 +6197,31 @@ private:
     int junkSel_ = -1;          // the junk ROI clicked
     std::vector<int> junkMap_;  // image pixel -> junk ROI (when shown)  // the histogram's ROIs (follows show_ when that changes), bins
     gui::ScreenshotButton shot_;  // the camera at the top left
-    float lutLo_[6] = {1, 1, 1, 1, 1, 1}, lutHi_[6] = {99.5f, 99.5f, 99.5f, 99.5f, 99.5f, 99.5f}, lutGamma_[6] = {1, 1, 1, 1, 1, 1};  // per background [%]
+    float lutLo_[7] = {1, 1, 1, 1, 1, 1, 1}, lutHi_[7] = {99.5f, 99.5f, 99.5f, 99.5f, 99.5f, 99.5f, 99.5f}, lutGamma_[7] = {1, 1, 1, 1, 1, 1, 1};  // per background [%] (6: Movie)
+    // The Movie background: the result's corrected, unfiltered frames as the correlation map reads
+    // them (s2pview::prepareCorrelationSource; a suite2p project: its data.bin), one at a time on a thread of their own.
+    struct MovieJob {
+        std::atomic<bool> cancel{false};
+        std::atomic<int> state{0};  // 0 opening, 1 ready, 2 failed
+        s2p::Progress prog;
+        std::string err, note, key;
+        int W = 0, H = 0, T = 0;
+        double fs = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        int want = -1, have = -1;  // the frame asked for, the one read last
+        int wantAverage = 1, haveAverage = 1;
+        std::vector<float> frame;
+        bool fresh = false;
+        std::string readErr;
+    };
+    std::shared_ptr<MovieJob> movie_;
+    std::vector<float> movieFrame_;
+    int movieT_ = 0;
+    int movieAverage_ = 1;
+    bool moviePlaying_ = false;
+    double movieLast_ = 0;
+    float movieFps_ = 0;  // 0: the recording's rate (at most 30 frames/s)
     std::vector<float> maxMinImg_;  // pd_.maxImg - pd_.minImg (bg_ 5), when the result has minImg.npy
     bool hasMaxMin_ = false;
     // Curation state uses ROI identities, independent of the current table order .

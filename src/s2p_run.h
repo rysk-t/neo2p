@@ -86,7 +86,7 @@ struct OptimizeResult;  // (s2p_opt.h)
 struct RunOptions {
     const neo2p::BinningTestHooks* binningTestHooks=nullptr;
     neo2p::preprocess::Options preprocessing;
-    enum class RawMotion {None,Measure,File,Auto};  // Auto: neo2p::RunOptions::kAuto
+    enum class RawMotion {None,Measure,File,Auto,Cache};
     nlohmann::json historySettings; // front-end controls, persisted only in detection_history
     RawMotion rawMotion=RawMotion::Measure;
     neo2p::core::vproc::MotionOptions rawMotionOptions;
@@ -153,6 +153,11 @@ struct Progress {
     std::string stage() const {
         std::lock_guard<std::mutex> lk(mu_);
         return stage_;
+    }
+    struct Snapshot { std::string stage; int done, total; };
+    Snapshot snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return {stage_, done.load(), total.load()};
     }
     void clearStages() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -227,6 +232,7 @@ struct PlaneData {
     std::vector<float> vcorr, maxProj;            // H x W, NaN outside the saved crop; empty when unavailable
     nlohmann::json ops;
     Junk junk;  // loaded with the plane when there is some
+    bool loadedFromDisk = false;  // a loaded plane must still have its ops.json when edited
 };
 bool loadPlane(const std::filesystem::path& dir, PlaneData& p, std::string& err);
 struct SaveIscellTestHooks {
@@ -244,6 +250,7 @@ bool applyMinSizeLabels(PlaneData& p, double minDiameterUm, double umX, double u
                         const SaveIscellTestHooks* hooks = nullptr);
 // The ROIs' types (RoiStat::type) written: stat.json only (stat.npy, read by suite2p, keeps its keys).
 bool saveTypes(PlaneData& p, std::string& err);
+bool setCellTypes(PlaneData& p, const std::vector<int>& rois, const std::string& type, std::string& err);
 // Every file of the ROIs written again (after ROIs were added or removed by hand).
 bool saveAll(PlaneData& p, std::string& err);
 // Inject an unsuccessful publication after N new entries have been moved into
@@ -251,7 +258,8 @@ bool saveAll(PlaneData& p, std::string& err);
 struct RoiEditTestHooks { int failPublishAfter = -1; };
 // A ROI added by hand (as the viewer's add ROI): its statistics among the others (roi_stats, none
 // dropped), its masks among every ROI's, its traces from the recording (Source plane `plane`), dF, OASIS; a cell
-// (probability NaN), stat.json's "manual"; every file written.
+// with stat.json's "manual". The original built-in classifier supplies Prob when reproducible (else NaN).
+// The initial Cell label is independent of that score. Every file is written together.
 bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string& err, const std::atomic<bool>& cancel,
             Progress* progress = nullptr, const RoiEditTestHooks* hooks = nullptr);
 // Junk ROIs `which` (indices into p.junk) put back at the end of the ROIs, every file written (both).
@@ -259,7 +267,18 @@ bool restoreJunk(PlaneData& p, std::vector<int> which, std::string& err, const R
 // The frames of a suite2p project's plane (suite2p_project.h; p read from it) for a ROI added: suite2p's registered
 // movie, data.bin in the plane folder (int16, Ly x Lx a frame), so the ROI's traces are of the frames suite2p's own
 // are. `plane` is the index addRoi is given. False: no data.bin there, or not of this plane's size.
-bool projectSource(const PlaneData& p, int plane, Source& src, std::string& err);
+// Snapshot only the data.bin metadata for asynchronous opening. PlaneData can contain GB of traces.
+struct ProjectMovie {
+    explicit ProjectMovie(const PlaneData& p);
+    std::filesystem::path dir;
+    int W, H, T;
+    double fs;
+    bool imported;
+};
+bool projectSource(const ProjectMovie& p, int plane, Source& src, std::string& err);
+inline bool projectSource(const PlaneData& p, int plane, Source& src, std::string& err) {
+    return projectSource(ProjectMovie(p), plane, src, err);
+}
 // ROI i taken out of every file.
 bool removeRoi(PlaneData& p, int i, std::string& err);
 // These ROIs taken out (any, detected or added by hand), every file written once; the run's files kept in
@@ -285,10 +304,13 @@ struct RoiMeasureResult {
 // Only unmeasured ROIs are evaluated; the result is published by the caller after completion.
 RoiMeasureResult calculateRoiMeasures(const PlaneData& p, bool advanced, const neo2p::Classifier* richClassifier = nullptr,
                                      const std::atomic<bool>* cancel = nullptr, bool onlyUnmeasured = true);
+// Within-plane review priority in input order. Supply all measured ROIs in one plane.
+std::vector<double> neoProbReviewScores(const std::vector<RoiStat>& stat);
 const std::vector<std::string>& neoProbClassifierKeys();
 void computeNeoProb(PlaneData& p, const neo2p::Classifier* richClassifier = nullptr);
 // Applies the threshold to finite scores and writes only the editable cell labels.
 bool applyNeoProb(PlaneData& p, double threshold, std::string& err);
+bool applySomaScore(PlaneData& p, double threshold, std::string& err);
 // tau from the cells' traces as estimate_tau.py measures it: each cell's F as dF/F against
 // its 20th percentile, the noise SD from the frame-to-frame differences (MAD / 0.6745 / sqrt 2); events: a peak over 6 SD,
 // the largest within 2 s, flat before it (the mean 15 .. 8 frames before under 2 SD), not rising again before it falls to
@@ -306,5 +328,13 @@ struct TauEstimate {
 bool estimateTau(const PlaneData& p, TauEstimate& out, const std::vector<int>* rois = nullptr);
 // spks again with this tau (dF less its baseline, OASIS), spks.npy and ops.json's tau written.
 bool redeconvolve(PlaneData& p, double tau, std::string& err, const RoiEditTestHooks* hooks = nullptr);
+// Remember each plane separately when opening a result. An empty ID denotes a legacy plane,
+// nullopt means the plane could not be verified. No trace arrays are kept for other planes.
+struct PlaneRunRef {
+    std::filesystem::path dir;
+    std::optional<std::string> id;
+};
+PlaneRunRef planeRunRef(const std::filesystem::path& dir);
+bool redeconvolvePlanes(const std::vector<PlaneRunRef>& planes, double tau, int& completed, std::string& err);
 
 }  // namespace s2p

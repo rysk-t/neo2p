@@ -1,0 +1,344 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1343" height="1504" viewBox="0 0 1343 1504" role="img" aria-labelledby="title description">
+<title id="title">Ground truth and selected masks</title><desc id="description">All panels use the same area per ROI. Each lens counts one-to-one matches. The accompanying CSV gives unrounded counts.</desc>
+<rect width="1343" height="1504" fill="#ffffff"/>
+<g font-family="Arial, Helvetica, sans-serif" font-variant-numeric="tabular-nums">
+<circle cx="60.00" cy="28.00" r="9.00" fill="#e4edf4" stroke="#607c91" stroke-width="1.3"/>
+<text x="79.00" y="33.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="start">Missed GT</text>
+<circle cx="324.00" cy="28.00" r="9.00" fill="#006d63" stroke="#006d63" stroke-width="1.3"/>
+<text x="343.00" y="33.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="start">Matched</text>
+<circle cx="565.00" cy="28.00" r="9.00" fill="#fce1ce" stroke="#fce1ce" stroke-width="1.3"/>
+<text x="584.00" y="33.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="start">Unmatched detections</text>
+<text x="1309.00" y="33.78" font-size="17" font-weight="400" fill="#465f72" text-anchor="end">GT = 2,658</text>
+<text x="54.00" y="83.78" font-size="17" font-weight="700" fill="#465f72" text-anchor="middle">Noise</text>
+<text x="260.00" y="84.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="middle">neoSoma (Both)</text>
+<text x="563.00" y="84.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="middle">neoSoma (Auto)</text>
+<text x="866.00" y="84.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="middle">Suite2p</text>
+<text x="1169.00" y="84.80" font-size="20" font-weight="700" fill="#162e43" text-anchor="middle">CaImAn</text>
+<polyline points="24.00,104.00 1319.00,104.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="213.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">Original</text>
+<circle cx="215.07" cy="208.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="301.43" cy="208.00" r="81.50" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-0-0"><circle cx="215.07" cy="208" r="78"/></clipPath>
+<circle cx="301.43" cy="208.00" r="81.50" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-0-0)"/>
+<circle cx="215.07" cy="208.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="182.31" y="127.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="301.43" cy="208.00" r="81.50" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="335.66" y="123.96" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="178.50" y="214.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,697</text>
+<text x="256.50" y="214.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">961</text>
+<text x="338.00" y="214.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,941</text>
+<circle cx="520.78" cy="208.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="605.47" cy="208.00" r="77.75" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-0-1"><circle cx="520.78" cy="208" r="78"/></clipPath>
+<circle cx="605.47" cy="208.00" r="77.75" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-0-1)"/>
+<circle cx="520.78" cy="208.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="488.02" y="127.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="605.47" cy="208.00" r="77.75" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="638.13" y="127.45" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="485.25" y="214.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,748</text>
+<text x="563.25" y="214.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">910</text>
+<text x="641.00" y="214.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,731</text>
+<circle cx="824.72" cy="208.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="912.06" cy="208.00" r="73.22" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-0-2"><circle cx="824.72" cy="208" r="78"/></clipPath>
+<circle cx="912.06" cy="208.00" r="73.22" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-0-2)"/>
+<circle cx="824.72" cy="208.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="791.96" y="127.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="912.06" cy="208.00" r="73.22" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="942.81" y="131.67" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="792.78" y="214.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,890</text>
+<text x="870.78" y="214.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">768</text>
+<text x="944.00" y="214.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,574</text>
+<circle cx="1133.44" cy="208.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1217.10" cy="208.00" r="65.46" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-0-3"><circle cx="1133.44" cy="208" r="78"/></clipPath>
+<circle cx="1217.10" cy="208.00" r="65.46" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-0-3)"/>
+<circle cx="1133.44" cy="208.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1100.68" y="127.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1217.10" cy="208.00" r="65.46" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1244.59" y="138.88" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1103.54" y="214.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,984</text>
+<text x="1181.54" y="214.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">674</text>
+<text x="1247.00" y="214.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,198</text>
+<polyline points="24.00,300.00 1319.00,300.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="409.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">0.5×</text>
+<circle cx="217.46" cy="404.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="301.74" cy="404.00" r="78.80" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-1-0"><circle cx="217.46" cy="404" r="78"/></clipPath>
+<circle cx="301.74" cy="404.00" r="78.80" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-1-0)"/>
+<circle cx="217.46" cy="404.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="184.70" y="323.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="301.74" cy="404.00" r="78.80" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="334.84" y="322.48" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="181.20" y="410.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,718</text>
+<text x="259.20" y="410.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">940</text>
+<text x="338.00" y="410.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,772</text>
+<circle cx="523.09" cy="404.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="605.54" cy="404.00" r="75.38" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-1-1"><circle cx="523.09" cy="404" r="78"/></clipPath>
+<circle cx="605.54" cy="404.00" r="75.38" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-1-1)"/>
+<circle cx="523.09" cy="404.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="490.33" y="323.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="605.54" cy="404.00" r="75.38" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="637.19" y="325.66" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="487.62" y="410.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,759</text>
+<text x="565.62" y="410.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">899</text>
+<text x="641.00" y="410.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,583</text>
+<circle cx="822.73" cy="404.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="912.05" cy="404.00" r="75.22" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-1-2"><circle cx="822.73" cy="404" r="78"/></clipPath>
+<circle cx="912.05" cy="404.00" r="75.22" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-1-2)"/>
+<circle cx="822.73" cy="404.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="789.97" y="323.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="912.05" cy="404.00" r="75.22" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="943.64" y="325.81" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="790.78" y="410.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,883</text>
+<text x="868.78" y="410.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">775</text>
+<text x="944.00" y="410.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,697</text>
+<circle cx="1133.14" cy="404.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1217.11" cy="404.00" r="65.75" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-1-3"><circle cx="1133.14" cy="404" r="78"/></clipPath>
+<circle cx="1217.11" cy="404.00" r="65.75" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-1-3)"/>
+<circle cx="1133.14" cy="404.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1100.38" y="323.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1217.11" cy="404.00" r="65.75" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1244.73" y="334.61" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1103.25" y="410.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,983</text>
+<text x="1181.25" y="410.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">675</text>
+<text x="1247.00" y="410.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,214</text>
+<polyline points="24.00,496.00 1319.00,496.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="605.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">1×</text>
+<circle cx="220.11" cy="600.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="303.33" cy="600.00" r="74.56" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-2-0"><circle cx="220.11" cy="600" r="78"/></clipPath>
+<circle cx="303.33" cy="600.00" r="74.56" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-2-0)"/>
+<circle cx="220.11" cy="600.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="187.35" y="519.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="303.33" cy="600.00" r="74.56" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="334.65" y="522.42" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="185.44" y="606.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,790</text>
+<text x="263.44" y="606.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">868</text>
+<text x="338.00" y="606.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,561</text>
+<circle cx="525.95" cy="600.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="607.30" cy="600.00" r="70.75" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-2-1"><circle cx="525.95" cy="600" r="78"/></clipPath>
+<circle cx="607.30" cy="600.00" r="70.75" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-2-1)"/>
+<circle cx="525.95" cy="600.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="493.19" y="519.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="607.30" cy="600.00" r="70.75" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="637.02" y="525.96" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="492.25" y="606.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,838</text>
+<text x="570.25" y="606.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">820</text>
+<text x="641.00" y="606.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,367</text>
+<circle cx="825.57" cy="600.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="914.69" cy="600.00" r="69.74" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-2-2"><circle cx="825.57" cy="600" r="78"/></clipPath>
+<circle cx="914.69" cy="600.00" r="69.74" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-2-2)"/>
+<circle cx="825.57" cy="600.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="792.81" y="519.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="914.69" cy="600.00" r="69.74" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="943.98" y="526.90" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="796.26" y="606.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,989</text>
+<text x="874.26" y="606.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">669</text>
+<text x="944.00" y="606.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,456</text>
+<circle cx="1135.18" cy="600.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1217.18" cy="600.00" r="63.64" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-2-3"><circle cx="1135.18" cy="600" r="78"/></clipPath>
+<circle cx="1217.18" cy="600.00" r="63.64" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-2-3)"/>
+<circle cx="1135.18" cy="600.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1102.42" y="519.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1217.18" cy="600.00" r="63.64" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1243.91" y="532.57" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1105.36" y="606.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,993</text>
+<text x="1183.36" y="606.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">665</text>
+<text x="1247.00" y="606.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,105</text>
+<polyline points="24.00,692.00 1319.00,692.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="801.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">1.5×</text>
+<circle cx="223.58" cy="796.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="304.94" cy="796.00" r="69.48" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-3-0"><circle cx="223.58" cy="796" r="78"/></clipPath>
+<circle cx="304.94" cy="796.00" r="69.48" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-3-0)"/>
+<circle cx="223.58" cy="796.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="190.82" y="715.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="304.94" cy="796.00" r="69.48" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="334.12" y="723.14" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="190.52" y="802.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,865</text>
+<text x="268.52" y="802.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">793</text>
+<text x="338.00" y="802.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,316</text>
+<circle cx="529.80" cy="796.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="608.98" cy="796.00" r="65.23" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-3-1"><circle cx="529.80" cy="796" r="78"/></clipPath>
+<circle cx="608.98" cy="796.00" r="65.23" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-3-1)"/>
+<circle cx="529.80" cy="796.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="497.04" y="715.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="608.98" cy="796.00" r="65.23" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="636.37" y="727.10" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="497.77" y="802.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,916</text>
+<text x="575.77" y="802.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">742</text>
+<text x="641.00" y="802.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,117</text>
+<circle cx="829.17" cy="796.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="918.29" cy="796.00" r="62.54" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-3-2"><circle cx="829.17" cy="796" r="78"/></clipPath>
+<circle cx="918.29" cy="796.00" r="62.54" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-3-2)"/>
+<circle cx="829.17" cy="796.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="796.41" y="715.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="918.29" cy="796.00" r="62.54" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="944.55" y="729.60" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="803.46" y="802.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,123</text>
+<text x="881.46" y="802.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">535</text>
+<text x="944.00" y="802.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,174</text>
+<circle cx="1137.39" cy="796.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1217.87" cy="796.00" r="60.74" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-3-3"><circle cx="1137.39" cy="796" r="78"/></clipPath>
+<circle cx="1217.87" cy="796.00" r="60.74" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-3-3)"/>
+<circle cx="1137.39" cy="796.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1104.63" y="715.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1217.87" cy="796.00" r="60.74" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1243.38" y="731.27" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1108.26" y="802.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,026</text>
+<text x="1186.26" y="802.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">632</text>
+<text x="1247.00" y="802.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">980</text>
+<polyline points="24.00,888.00 1319.00,888.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="997.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">2×</text>
+<circle cx="227.09" cy="992.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="305.94" cy="992.00" r="64.97" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-4-0"><circle cx="227.09" cy="992" r="78"/></clipPath>
+<circle cx="305.94" cy="992.00" r="64.97" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-4-0)"/>
+<circle cx="227.09" cy="992.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="194.33" y="911.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="305.94" cy="992.00" r="64.97" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="333.23" y="923.34" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="195.03" y="998.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,916</text>
+<text x="273.03" y="998.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">742</text>
+<text x="338.00" y="998.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,102</text>
+<circle cx="533.59" cy="992.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="610.10" cy="992.00" r="60.31" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-4-1"><circle cx="533.59" cy="992" r="78"/></clipPath>
+<circle cx="610.10" cy="992.00" r="60.31" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-4-1)"/>
+<circle cx="533.59" cy="992.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="500.83" y="911.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="610.10" cy="992.00" r="60.31" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="635.43" y="927.67" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="502.69" y="998.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">1,973</text>
+<text x="580.69" y="998.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">685</text>
+<text x="641.00" y="998.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">904</text>
+<circle cx="830.77" cy="992.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="921.36" cy="992.00" r="57.87" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-4-2"><circle cx="830.77" cy="992" r="78"/></clipPath>
+<circle cx="921.36" cy="992.00" r="57.87" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-4-2)"/>
+<circle cx="830.77" cy="992.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="798.01" y="911.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="921.36" cy="992.00" r="57.87" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="945.67" y="929.94" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="808.13" y="998.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,224</text>
+<text x="886.13" y="998.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">434</text>
+<text x="944.00" y="998.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">1,029</text>
+<circle cx="1140.94" cy="992.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1218.92" cy="992.00" r="56.15" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-4-3"><circle cx="1140.94" cy="992" r="78"/></clipPath>
+<circle cx="1218.92" cy="992.00" r="56.15" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-4-3)"/>
+<circle cx="1140.94" cy="992.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1108.18" y="911.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1218.92" cy="992.00" r="56.15" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1242.50" y="931.54" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1112.85" y="998.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,076</text>
+<text x="1190.85" y="998.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">582</text>
+<text x="1247.00" y="998.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">795</text>
+<polyline points="24.00,1084.00 1319.00,1084.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="1193.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">3×</text>
+<circle cx="231.55" cy="1188.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="308.16" cy="1188.00" r="58.29" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-5-0"><circle cx="231.55" cy="1188" r="78"/></clipPath>
+<circle cx="308.16" cy="1188.00" r="58.29" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-5-0)"/>
+<circle cx="231.55" cy="1188.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="198.79" y="1107.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="308.16" cy="1188.00" r="58.29" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="332.64" y="1125.55" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="201.71" y="1194.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,014</text>
+<text x="279.71" y="1194.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">644</text>
+<text x="338.00" y="1194.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">841</text>
+<circle cx="538.73" cy="1188.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="612.14" cy="1188.00" r="53.13" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-5-1"><circle cx="538.73" cy="1188" r="78"/></clipPath>
+<circle cx="612.14" cy="1188.00" r="53.13" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-5-1)"/>
+<circle cx="538.73" cy="1188.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="505.97" y="1107.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="612.14" cy="1188.00" r="53.13" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="634.45" y="1130.35" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="509.87" y="1194.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,067</text>
+<text x="587.87" y="1194.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">591</text>
+<text x="641.00" y="1194.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">642</text>
+<circle cx="838.59" cy="1188.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="925.84" cy="1188.00" r="45.57" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-5-2"><circle cx="838.59" cy="1188" r="78"/></clipPath>
+<circle cx="925.84" cy="1188.00" r="45.57" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-5-2)"/>
+<circle cx="838.59" cy="1188.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="805.83" y="1107.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="925.84" cy="1188.00" r="45.57" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="944.98" y="1137.38" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="820.43" y="1194.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,370</text>
+<polyline points="898.43,1181.00 898.43,1120.00" fill="none" stroke="#00766b" stroke-width="1.6" stroke-linejoin="round"/>
+<circle cx="898.43" cy="1181.00" r="2.40" fill="#ffffff" stroke="none" stroke-width="1.3"/>
+<text x="898.43" y="1112.78" font-size="17" font-weight="700" fill="#00766b" text-anchor="middle">288</text>
+<text x="944.00" y="1194.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">619</text>
+<circle cx="1145.70" cy="1188.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1223.50" cy="1188.00" r="46.79" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-5-3"><circle cx="1145.70" cy="1188" r="78"/></clipPath>
+<circle cx="1223.50" cy="1188.00" r="46.79" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-5-3)"/>
+<circle cx="1145.70" cy="1188.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1112.94" y="1107.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1223.50" cy="1188.00" r="46.79" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1243.16" y="1136.24" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1122.21" y="1194.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,239</text>
+<text x="1200.21" y="1194.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">419</text>
+<text x="1247.00" y="1194.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">537</text>
+<polyline points="24.00,1280.00 1319.00,1280.00" fill="none" stroke="#d2dfe7" stroke-width="1" stroke-linejoin="round"/>
+<text x="54.00" y="1389.78" font-size="17" font-weight="700" fill="#162e43" text-anchor="middle">4×</text>
+<circle cx="234.77" cy="1384.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="310.89" cy="1384.00" r="52.34" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-6-0"><circle cx="234.77" cy="1384" r="78"/></clipPath>
+<circle cx="310.89" cy="1384.00" r="52.34" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-6-0)"/>
+<circle cx="234.77" cy="1384.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="202.01" y="1303.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="310.89" cy="1384.00" r="52.34" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="332.88" y="1327.09" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="207.66" y="1390.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,120</text>
+<text x="285.66" y="1390.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">538</text>
+<text x="338.00" y="1390.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">659</text>
+<circle cx="542.72" cy="1384.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="614.81" cy="1384.00" r="46.48" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-6-1"><circle cx="542.72" cy="1384" r="78"/></clipPath>
+<circle cx="614.81" cy="1384.00" r="46.48" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-6-1)"/>
+<circle cx="542.72" cy="1384.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="509.96" y="1303.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="614.81" cy="1384.00" r="46.48" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="634.33" y="1332.54" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="516.52" y="1390.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,172</text>
+<text x="594.52" y="1390.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">486</text>
+<text x="641.00" y="1390.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">458</text>
+<circle cx="839.90" cy="1384.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="930.71" cy="1384.00" r="39.39" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-6-2"><circle cx="839.90" cy="1384" r="78"/></clipPath>
+<circle cx="930.71" cy="1384.00" r="39.39" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-6-2)"/>
+<circle cx="839.90" cy="1384.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="807.14" y="1303.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="930.71" cy="1384.00" r="39.39" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="947.25" y="1339.12" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="826.61" y="1390.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,484</text>
+<polyline points="904.61,1377.00 904.61,1316.00" fill="none" stroke="#00766b" stroke-width="1.6" stroke-linejoin="round"/>
+<circle cx="904.61" cy="1377.00" r="2.40" fill="#ffffff" stroke="none" stroke-width="1.3"/>
+<text x="904.61" y="1308.78" font-size="17" font-weight="700" fill="#00766b" text-anchor="middle">174</text>
+<text x="944.00" y="1390.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">504</text>
+<circle cx="1147.58" cy="1384.00" r="78.00" fill="#e4edf4" stroke="none" stroke-width="1.3"/>
+<circle cx="1226.25" cy="1384.00" r="42.17" fill="#fce1ce" stroke="none" stroke-width="1.3"/>
+<clipPath id="mask-6-3"><circle cx="1147.58" cy="1384" r="78"/></clipPath>
+<circle cx="1226.25" cy="1384.00" r="42.17" fill="#006d63" stroke="none" stroke-width="1.3" clip-path="url(#mask-6-3)"/>
+<circle cx="1147.58" cy="1384.00" r="78.00" fill="none" stroke="#607c91" stroke-width="1.3"/>
+<text x="1114.82" y="1303.22" font-size="14" font-weight="700" fill="#607c91" text-anchor="middle">GT</text>
+<circle cx="1226.25" cy="1384.00" r="42.17" fill="none" stroke="#963708" stroke-width="1.3"/>
+<text x="1243.96" y="1336.54" font-size="14" font-weight="700" fill="#963708" text-anchor="middle">Detected</text>
+<text x="1126.83" y="1390.12" font-size="18" font-weight="700" fill="#162e43" text-anchor="middle">2,322</text>
+<text x="1204.83" y="1390.12" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">336</text>
+<text x="1247.00" y="1390.12" font-size="18" font-weight="700" fill="#963708" text-anchor="middle">441</text>
+</g>
+</svg>

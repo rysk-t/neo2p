@@ -38,16 +38,22 @@ x86-64 環境では **AVX2 と FMA に対応する CPU** が必要です（Intel
 
 1. `neo2p-view.exe`（または `neo2p-view.app`）を起動し、起動画面（`Open`、`Open folder...`、履歴一覧、またはドラッグ＆ドロップ）から記録を開きます。
 2. スライダーや `Play` で時間軸を確認し、`Proj`（平均・標準偏差・最大投影）や `Display`（コントラスト・LUT）で見え方を調整します。
-3. `Pre-processing` → `Compute` を押して揺れ補正を実行すると、補正済みの動画が表示されます。
+3. `Pre-processing` → `Compute` で揺れ補正を測定します。すでに `Signal Extraction` で測定した場合は、`Load saved` で補正済みの動画を表示できます。
 4. `Signal Extraction` を開き、フレームレートと減衰時定数（`tau`）を確認（または **Quick config...** / プリセットを選択）して `Run`（あるいは `Auto-optimize and re-run`）を押します。
 5. 検出された ROI とトレースを確認しながら選別します。結果は記録の隣の `neo2p/plane<k>/` に suite2p 形式で保存されます。
 
+`Signal Extraction` の `Registration` で `Viewer cache` を選ぶと、メインビューアで保存した補正を再測定せずに使えます。記録の組み合わせと順序、面の分け方、走査補正が同じで、選択した面に使える補正が必要です。走査補正が違う場合は、ビューアの `Scan phase` → `Load` で抽出時の `scan_calibration.json` を読み込み、`Apply scan correction` を確認してから `Load saved` を押してください。連結記録のメインビューアで共有できるのは走査補正なしの表です。
+
+`Auto` は使える補正がなければ測定し、`Measure` は毎回測り直します。測定中は参照画像の作成に続いて、進捗バーとログに処理数と割合を表示します。
+
 `Signal Extraction` の補助機能:
 
-- **Quick config...**: 最大投影（または平均像）上で対象サイズの円を合わせ、指示薬の目安 `tau`・フレームレート・対象構造（soma / dendrite / axon boutons / 1p。※1p は検出設定の調整のみで専用の 1 光子位置合わせは行いません）を選ぶと、変更点の差分を確認して適用・プリセット保存できます。
+- **Quick config...**: つなぐ記録を選び（**Select all** で全部）、最大投影（または平均像）上で対象サイズの円を合わせ、指示薬の目安 `tau`・フレームレート・対象構造（soma / dendrite / axon boutons / 1p。※1p は検出設定の調整のみで専用の 1 光子位置合わせは行いません）と検出器を選ぶと、変更点の差分を確認して **Use this configuration** で適用できます（プリセットとしての保存も可）。`Run` の前には、チェックした記録ごとに走査方向を判定して補正を校正します。その間は `Run` の下に、何を待っているか（または実行できない理由）を表示します。
+  - `normal (soma)` では、検出器を neoSoma に切り替えると専用分類器を選びます。検出器を変えずに ROI 径を調整すると、Off を含め現在の分類器設定を維持します。
 - **Define area**（Registration と Detection の間）: `Draw area...` で画像（今の結果の平均像・最大像、なければ 100 フレームの平均像）を開き、多角形か矩形を描く。検出ははじめからその中だけで ROI を探す。Detection の `margins [px]` も同じ画像に表示される。領域なしなら画像全体。
 - **プリセット（`Save preset...`）**: Main / Registration / Detection / Extraction / Deconvolution / Classification の設定を `~/.neo2p/presets/<名前>.json` に保存できます（フレームレート・出力先・記録固有ファイルは除外。画素サイズが既知ならサイズ設定を µm で保存）。独自プリセットボタンは右クリックで上書き・削除できます。
 - **実行履歴**: 検出が完了するたび、設定と結果ファイル（`data.bin`、`binned.npy`、`mov.npy` などの大きな動画は除外）が `detection_history/<UTC日時>/` に保存されます。左上のドロップダウンから読み取り専用で比較でき、**Use these settings** で設定を **New run** にコピー、**Restore this result** で現在の状態を `before-restore` として退避したうえで結果を復元できます。
+- **Movie** では揺れ補正後・フィルタ前の動画に ROI を重ねて再生できます。スライダーで再生速度（1〜240 fps）と `Average`（1〜16 枚）を選べます。`Auto` は記録速度（上限 30 fps）に戻します。平均は現在と直前のフレームから欠損値を除いて計算し、表示だけに適用します。元記録がオフラインのとき、Movie と相関マップはフィルタ前の `data.bin` と `data.bin.run.json` の対応を確認して読みます。両ファイルは一緒に保管してください。補正条件や動画の由来を確認できない旧結果では元記録や再実行が必要な場合があります。外部から読み込んだ Suite2p プロジェクトではその `data.bin` を直接読みます。
 
 ## 対応データ形式
 
@@ -125,11 +131,20 @@ neo2p --run PATH OUTDIR [options]
 
 各平面（パス × チャンネル）の結果は `OUTDIR/plane<k>/` に出力されます。
 
-### NeoSoma: 細胞体優先の検出
+### neoSoma（beta）
 
-樹状突起の活動ばかり検出される場合や、核が暗く抜けたリング状の細胞体が多い記録では、Detector に **NeoSoma (low SNR)**（`--detector neosoma`）を選び、`diameter` に細胞体の外径（px）を指定します。平均像から静かな細胞体も含めて抽出し、平均像で見えにくい活動細胞もカルシウム応答から補います。感度は **NeoSoma threshold**（`--soma-threshold`、既定 `3.5`）で調整します。トレース抽出・スパイク推定・分類は他の検出器と共通です。
+[Neurofinder の検出ベンチマーク（英語）](docs/benchmark.md#cell-detection-under-added-pmt-noise-v095)では、neoSoma の **Both** と **Auto** を Suite2p・CaImAn と比較しています。元動画8記録で、Both は Auto より正解と一致したマスクが51件多く、未一致のマスクも210件多くなりました。平均 F1 は Both が **0.3576**、Auto が **0.3612** です。両設定の評価には、評価施設を除く3施設5記録で学習した同じ分類器を使いました。アプリ内蔵の分類器は全13記録で学習しています。
 
-時間平均画像で細胞体自体が周囲より暗く見える場合は、**Detect dark soma cores** を有効にします。指定した細胞体の大きさに近く、輪郭が閉じた暗い領域も ROI に加えます。CLI では `--run`、`--detect` のどちらでも `--detector neosoma --soma-dark-cores` を指定できます。既定はオフです。
+新規解析では **Signal Extraction → Detection** と **Quick config** の検出器は **neoSoma (beta)** が既定です。**diameter** に細胞体の外径を縦・横の画素数で指定します。**neoSoma threshold** は既定の `3.5` から始め、強い候補に絞るときは上げます。**Soma polarity** の既定は **Both** です。明るい細胞と局所的に同期する活動を検出してから、暗い細胞の輪郭を中心から放射状に探して追加します。明るい細胞の検出では、平均画像や最大値と平均値の差に見えるリングについても、向かい合う部分で同時に活動しているか確認します。**Auto** は通常は明るい細胞の検出だけを行い、暗い細胞が優勢な視野では暗い細胞の検出だけに切り替えます。血管や影の多い視野では、この切り替えでほとんどの細胞を取りこぼすことがあります。**Bright** と **Dark** はそれぞれの方式に固定します。時間ビンが4個未満の場合、または縦・横いずれかの直径が5画素未満か、その方向の画像幅の半分を超える場合は、従来の細胞体検出で処理します。
+
+neoSoma を選ぶと専用の分類器も選ばれます。**Use neoSoma classifier (beta)** と **Classification → neoSoma (Neurofinder, beta)** はどちらも同じ分類器の設定で、別の分類器を使うときはここで外します。ROI の形、周囲とのコントラスト、時間変化から Neurofinder の注釈と一致しやすい候補を採点し、`0.30` 以上を最初の Cell 判定とします。スコアは学習データと撮像条件に依存する相対値です。分類後もすべての候補と蛍光抽出の重みを保持します。取りこぼしが気になる場合は、結果を見ながら判定の閾値を下げてください。別の検出器に切り替えると元の分類器に戻ります。
+
+- 楕円または **Magic wand** で手動追加した ROI は、スコアにかかわらず最初は Cell です。マスク内の中心画素 `med` と、実行時に選んだ内蔵分類器の **Prob**（`iscell.npy` の第2列）を保存します。neoSoma は波形の抽出中に ROI 周辺の検出用ビンを再構成し、`stat.json` に `soma_score` も記録します。検出専用フィルタを使った場合や ROI が検出範囲をはみ出す場合など、同じ条件で採点できないときはスコアを空欄にします。外部分類器または分類器なしの場合も Prob は空欄です。既存 ROI の値は更新しません。
+  - 複数面の同時読み出しで欠けたフレームは、`ops.json` の `soma_excluded_frames` に記録し、手動 ROI の採点でも除外します。その面で取得できた蛍光波形は維持します。以前の結果で検出に使ったフレームが特定できない場合も、neoSoma のスコアは空欄です。
+- **Apply neoSoma** は、この面でスコアのある ROI の判定を手動変更分も含めて一括更新します。元の Prob 列と未採点 ROI の判定は保持します。**Show advanced features** で分類スコア（SomaScore）、面内の確認用順位（SomaReview）、残留運動との関連（MotionR2）を確認できます。従来の NeoProb も独立して使えます。
+- `stat.json` に `soma_score` を保存します。運動との関連が計算できれば `soma_motion_r2` も保存します。輪郭を広げた部分は `soma_outline_extra` に元画像の `[y,x]` 座標で記録し、画面では薄く表示します。蛍光・周辺信号の抽出と `stat.npy` には重み付きの `ypix`、`xpix`、`lam` を使います。
+- 結果画面と実行レポート（`run.txt`）には各面の検出で使った極性を表示します。Auto が選んだ場合は `auto -> dark` のように示します。`ops.json` と `detect.json` に、実際の極性（`soma_polarity_used`）、モデルの識別子（`soma_score_model`）、初期閾値（`soma_score_default_cut`）を保存します。
+- CLI の `--run` と `--detect` も neoSoma が既定です。従来の検出器を使うには `--detector suite2p` を指定します。既定の極性（`both`）を変えるときは `--soma-polarity auto|bright|dark` を加えます。`--run` で neoSoma を使うと、別の分類器を指定しない限り `--classifier builtin:neosoma` になります。採点済みの neoSoma の `stat.json` を使う `--extract` では `--classifier builtin:neosoma` を指定します。分類器は内蔵で CPU で動作します。
 
 ### 出力ファイル（`OUTDIR/`）
 
@@ -158,9 +173,9 @@ neo2p --run PATH OUTDIR [options]
 | `--preset rcamp3`、`--preset jgcamp7f` | 指示薬プリセット（それより前のオプションは初期化） |
 | `--bin N`、`--nbins N` | 検出用ビンのフレーム数 [max(T / nbins, tau × fs)]、最大 [5000] ビン |
 | `--diameter D`、`--spatial-scale N`、`--threshold S` | 検出設定 [12 px、自動推定、1]。NeoSoma では `D` が細胞体外径 |
-| `--detector suite2p\|lccd\|hybrid\|neosoma` | 検出器 [suite2p]。`hybrid` は非重複の LCCD ROI を追加、`neosoma` は細胞体優先 |
-| `--lccd-threshold Z`、`--soma-threshold Z` | LCCD / NeoSoma の候補しきい値 [3.5]。NeoSoma の明るい細胞体、活動、暗い細胞体の候補はいずれもロバスト Z で評価する |
-| `--soma-dark-cores` | NeoSoma で周囲より暗い細胞体も検出する [オフ] |
+| `--detector suite2p\|lccd\|hybrid\|neosoma` | 検出器 [neosoma]。`hybrid` は非重複の LCCD ROI を追加、`neosoma` は細胞体優先 |
+| `--lccd-threshold Z`、`--soma-threshold Z` | LCCD / neoSoma の候補しきい値 [3.5] |
+| `--soma-polarity auto\|bright\|dark\|both` | neoSoma の極性 [both]。従来の `--soma-dark-cores` は `both` を選択。 |
 | `--optimize`、`--optimize-trials N`、`--optimize-bins N` | 実行前に 1 平面で検出設定を自動調整 [オフ、全試行、最大 1000 ビン] |
 | `--denoise` | 検出前に suite2p の PCA denoise を適用 [オフ]（Suite2p および Hybrid の Suite2p 側のみ） |
 | `--high-pass N` | 検出用の時間ハイパス窓（ビン数）[100] |
@@ -169,7 +184,7 @@ neo2p --run PATH OUTDIR [options]
 | `--xbin N` | 揺れ補正後に x 方向を N 列ずつ平均 |
 | `--auto` | 平均像から細胞径を推定し、直径・空間スケール・`spatial_hp_detect`・最小 ROI サイズを設定 |
 | `--min-size UM` | 指定径未満の ROI を非細胞に設定 |
-| `--classifier FILE` | 分類器 [exe 横、次に `~/.neo2p` の `neo2p_classifier.json`、なければ内蔵の suite2p 既定分類器] |
+| `--classifier FILE\|builtin:suite2p\|builtin:neosoma` | 分類器 [neoSoma では `builtin:neosoma`。それ以外は exe 横、次に `~/.neo2p` の `neo2p_classifier.json`、なければ内蔵の suite2p 既定分類器] |
 | `--rois FILE` | 検出を省き指定 ROI で抽出 |
 | `--join PATH2`、`--depth N` | 複数記録を 1 セッションとして処理 |
 | `--data-bin` | suite2p GUI 用の登録済みバイナリ（`data.bin`）も書き出し |
@@ -183,7 +198,7 @@ neo2p --run PATH OUTDIR [options]
 
 ## 細胞分類器
 
-suite2p の既定分類器を内蔵しており、外部ファイルがなければ自動で適用されます。独自の suite2p 分類器（`classifier_user.npy` など）を使う場合は、Python（`numpy` のみ必要）で一度だけ変換します。
+`--detector suite2p` では、外部ファイルがなければ内蔵の suite2p 分類器を使います。独自の suite2p 分類器（`classifier_user.npy` など）を使う場合は、Python（`numpy` のみ必要）で一度だけ変換します。
 
 ```
 python tools/suite2p_classifier.py <suite2p>/classifiers/classifier.npy neo2p_classifier.json
@@ -275,7 +290,7 @@ neo2p は独立した C++ 実装であり、suite2p 1.1 のアルゴリズムを
 
 研究で neo2p を使用する際は、このリポジトリを引用してください（`CITATION.cff` 対応）。
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.4). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.5). https://github.com/rysk-t/neo2p (2026).
 
 使用した手法の原論文の引用も推奨します。
 

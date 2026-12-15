@@ -41,7 +41,8 @@ public:
     // have a separate sequential Z registration path in the viewer.
     bool measure(const Recording& r, int s, const MotionOptions& o,
                  const std::vector<std::vector<int>>& lanes, motion::ThreadPool& pool,
-                 std::vector<PlaneMotion>& out, const std::atomic<bool>& cancel, std::string& err) const;
+                 std::vector<PlaneMotion>& out, const std::atomic<bool>& cancel, std::string& err,
+                 std::atomic<int>* done=nullptr) const;
 private:
     bool finish(const Recording& r, const nlohmann::json& root, std::string& err);
     std::string id_;

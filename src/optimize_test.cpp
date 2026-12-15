@@ -58,6 +58,7 @@ void backgroundChanges() {
 
 void rankingTies() {
     s2p::OptimizeOptions opts;
+    opts.detect.method = neo2p::DetectMethod::Suite2p;
     opts.threads = 1;
     opts.detect.maxRois = 2;
     std::atomic<bool> cancel{false};
@@ -92,6 +93,7 @@ void searchQuality() {
                 binned[(size_t(t) * h + y) * w + x] = value;
             }
     s2p::OptimizeOptions base;
+    base.detect.method = neo2p::DetectMethod::Suite2p;
     base.detect.thresholdScaling = .02;
     base.detect.maxRois = 300;
     base.detect.highpassTime = 30;
@@ -198,6 +200,7 @@ void largeTile() {
         return true;
     };
     s2p::RunOptions options;
+    options.detect.method = neo2p::DetectMethod::Suite2p;
     options.binSize = 1;
     options.detect.maxRois = 12;
     options.threads = 2;

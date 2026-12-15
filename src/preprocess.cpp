@@ -689,7 +689,7 @@ bool Chain::observed(int t,Lane lane,std::vector<uint64_t>& invalid)const {
 }
 
 bool Chain::measure(int path,const MotionOptions& o,const std::vector<std::vector<int>>& lanesIn,ThreadPool& pool,
-                    std::vector<PlaneMotion>& out,const std::atomic<bool>& cancel,std::string& err)const {
+                    std::vector<PlaneMotion>& out,const std::atomic<bool>& cancel,std::string& err,std::atomic<int>* done)const {
     const auto lanes=lanesIn.empty()?std::vector<std::vector<int>>{{}}:lanesIn;
     const int C=members_.front().r->adCh;const size_t px=size_t(W_)*H_;
     out.clear();
@@ -741,8 +741,10 @@ bool Chain::measure(int path,const MotionOptions& o,const std::vector<std::vecto
             std::atomic<int> next{0};
             pool.run(pool.size(),[&](int){
                 ThreadPool one(1);std::vector<float> v;
-                for(int t;!cancel&&!pool.failed()&&(t=next++)<T_;)
+                for(int t;!cancel&&!pool.failed()&&(t=next++)<T_;){
                     if(reg(t,v))pc.measureSharedFloat(v,results[size_t(t)],one);
+                    if(done)done->fetch_add(1,std::memory_order_relaxed);
+                }
             });
             if(pool.failed())return err="float motion worker failed",false;
             auto& ps=p.passes[size_t(pass)];

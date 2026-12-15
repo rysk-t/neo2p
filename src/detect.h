@@ -37,6 +37,12 @@ namespace neo2p {
 struct RoiStat {
     std::vector<int> ypix, xpix;  // its pixels (full image)
     std::vector<float> lam;       // their weights
+    // neoSoma's geometric outline can extend beyond the fluorescence mask. Only ypix/xpix/lam
+    // enter stats, neuropil exclusion, extraction and Suite2p's stat.npy. Extras are (y,x).
+    std::vector<std::array<int, 2>> somaOutlineExtra;
+    double somaScore = std::numeric_limits<double>::quiet_NaN();  // built-in neoSoma, stat.json
+    double somaMotionR2 = std::numeric_limits<double>::quiet_NaN();  // review only, stat.json
+    double somaReview = std::numeric_limits<double>::quiet_NaN();  // within-plane rank, recomputed on load
     int med[2] = {0, 0};          // its centre pixel (y, x)
     double footprint = 0;         // the scale it was found at (0 .. 4)
     // roi_stats
@@ -81,6 +87,33 @@ struct RoiStat {
 
 enum class DetectMethod { Suite2p, Lccd, Hybrid, NeoSoma };
 
+enum class SomaPolarity { Auto, Bright, Dark, Both };
+
+inline const char* somaPolarityName(SomaPolarity mode) {
+    switch (mode) {
+    case SomaPolarity::Auto: return "auto";
+    case SomaPolarity::Bright: return "bright";
+    case SomaPolarity::Dark: return "dark";
+    case SomaPolarity::Both: return "both";
+    }
+    return "unknown";
+}
+
+// The polarity for the run's report: the one used, and Auto's choice ("auto -> dark").
+inline std::string somaPolarityReport(SomaPolarity given, SomaPolarity used) {
+    return given == SomaPolarity::Auto ? std::string("auto -> ") + somaPolarityName(used) : std::string(somaPolarityName(used));
+}
+
+inline bool parseSomaPolarity(const std::string& name, SomaPolarity& mode) {
+    for (const auto value : {SomaPolarity::Auto, SomaPolarity::Bright, SomaPolarity::Dark, SomaPolarity::Both}) {
+        if (name == somaPolarityName(value)) {
+            mode = value;
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool usesSuite2p(DetectMethod method) {
     return method == DetectMethod::Suite2p || method == DetectMethod::Hybrid;
 }
@@ -108,7 +141,7 @@ struct DetectOptions {
     bool connected = false;  // each ROI cut to its part connected to its largest lam (suite2p applies it only with sparse_mode off)
     double npixNormMin = 0, npixNormMax = 100;
     int threads = 0;
-    DetectMethod method = DetectMethod::Suite2p;
+    DetectMethod method = DetectMethod::NeoSoma;
     double lccdThreshold = 3.5;
     double lccdRadius = 0;  // LCCD radius in pixels, or 0 to use diameter
     // LCCD also on the mean image (cell bodies by their shape, active or not): Hybrid's (a field whose
@@ -119,13 +152,16 @@ struct DetectOptions {
     int vmultBins = 0;
     // The independent, soma-first detector. Its temporal matched filter uses tau / bin_duration (the runners
     // set this once the bin size and frame rate are known). Neither setting is used by Suite2p, LCCD or Hybrid.
-    double somaThreshold = 3.5;  // robust spatial Z on the anatomy and activity seed maps
+    double somaThreshold = 3.5;  // anatomical Z and relative sensitivity of the other branches
     double somaTauBins = 1;
-    bool somaDarkCores = false;  // Also segment enclosed somata darker than their surround in the mean image.
+    // Both by default: bright and active cells, then dark contours. Auto (bright unless dark rings dominate) skips the
+    // bright branch when it switches, so a field with vessels and shadows can lose almost every cell (v0.9.5).
+    SomaPolarity somaPolarity = SomaPolarity::Both;
     // The detection's area inside the movie given (DetectRegion::mask: Lyc x Lxc, 1 inside), or null: all of it. Set by
     // the runners from the run's DetectArea, never saved. sparsery takes its movie as 0 outside from the start (no
     // candidate, no ROI pixel there); for every method detectWithMethod drops a ROI whose middle is outside.
     std::shared_ptr<const std::vector<uint8_t>> area;
+    bool somaCovarianceSeeds = false;  // Activity centers from off-scan-line and lag-one covariance.
 };
 
 // The area ROIs are looked for in (「ROIをとるためのROI」, drawn after the motion correction): polygons,
@@ -154,6 +190,7 @@ inline bool inDetectArea(const DetectOptions& o, int y, int x, int ch, int cw) {
 }
 
 struct DetectOutput {
+    SomaPolarity somaPolarityUsed = SomaPolarity::Auto;  // resolved by neoSoma
     std::vector<RoiStat> stat;
     std::vector<float> Vmax, Vsplit;  // per ROI found by sparsery (before roi_stats)
     std::vector<int> ihop;

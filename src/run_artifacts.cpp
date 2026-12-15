@@ -15,6 +15,55 @@ using core::vproc::MotionTable;
 using core::vproc::Recording;
 using core::vproc::motionCacheFile;
 
+bool publishRunMovie(const fs::path& staged, const fs::path& movie, const std::string& runId, int plane,
+                     const std::atomic<bool>& cancel, std::string& err) {
+    const auto sidecar = ioPath(movie.parent_path() / kMovieOrigin, 48);
+    if (!checkRunFile(sidecar, err) || !checkRunFile(staged, err)) return false;
+    std::error_code ec;
+    const auto modified = fs::last_write_time(ioPath(staged), ec);
+    if (ec || runId.empty()) return err = "Cannot identify data.bin for this Run", false;
+    core::vproc::ExportFile origin, binary;
+    if (!origin.create(sidecar, err)) return false;
+    std::ofstream out(origin.path);
+    out << json{{"run_id",runId},{"plane",plane},{"modified",modified.time_since_epoch().count()}} << '\n';
+    out.close();
+    if (!out) return err = "Cannot write " + sidecar.u8string(), false;
+    // Publish the sidecar first, with rollback if replacing the binary fails.
+    binary.path = staged;
+    return core::vproc::publishExport(binary, movie, origin, sidecar, cancel, err);
+}
+
+bool matchesRunMovie(const fs::path& movie, const std::string& runId, int plane) {
+    if (runId.empty()) return false;
+    const auto sidecar = ioPath(movie.parent_path() / kMovieOrigin);
+    std::string err;
+    if (!checkRunFile(sidecar, err) || !checkRunFile(movie, err)) return false;
+    std::ifstream in(sidecar);
+    if (!in) return false;
+    const auto origin = json::parse(in, nullptr, false);
+    std::error_code ec;
+    const auto modified = fs::last_write_time(ioPath(movie), ec);
+    return !ec && origin.is_object() && origin.contains("run_id") && origin.at("run_id") == runId &&
+           origin.contains("plane") && origin.at("plane") == plane &&
+           origin.contains("modified") && origin.at("modified") == modified.time_since_epoch().count();
+}
+
+void removeRunMovie(const fs::path& movie, std::error_code& ec) {
+    removeRunEntry(movie, ec);
+    if (ec) return;
+    const auto sidecar = movie.parent_path() / kMovieOrigin;
+    RunEntry kind;
+    std::string why;
+    if (inspectRunEntry(sidecar, kind, why) && kind == RunEntry::File) removeRunEntry(sidecar, ec);
+}
+
+std::string motionRecordingFingerprint(const Recording& r){
+    std::vector<const Recording*> records;
+    if(r.joined())for(const auto& member:r.members())records.push_back(member.get());
+    else records.push_back(&r);
+    return motionRecordingFingerprint(records);
+}
+
 std::string motionRecordingFingerprint(const std::vector<const Recording*>& records){
     try{
         json members=json::array();
@@ -39,6 +88,82 @@ std::string motionRecordingFingerprint(const std::vector<const Recording*>& reco
         }
         return members.empty()?std::string():preprocess::fingerprint(members);
     }catch(const std::exception&){return {};} // unavailable original file: do not claim identity
+}
+
+bool matchesMotionCache(const MotionTable& table,int frames,const Recording& first,
+                        const std::string& recordingId,const std::string& scanId,std::string& err){
+    if(!table.validateGeometry(frames,first.Z,err))return false;
+    if(table.scanFingerprint!=scanId)return err="Motion table uses different scan coordinates",false;
+    if(!table.recordingFingerprint.empty()&&table.recordingFingerprint!=recordingId)
+        return err="Motion table belongs to another recording or session",false;
+    if(table.planes.empty())return err="Empty motion table",false;
+    for(const auto& p:table.planes){
+        if(p.plane<0||p.plane>=first.planes||p.width!=first.W||p.height!=first.H)
+            return err="Motion table plane dimensions differ",false;
+        for(int c:p.channels)if(c<0||c>=first.adCh)return err="Motion table channel differs",false;
+    }
+    return true;
+}
+
+// Copy the already serialized result without re-encoding a potentially large
+// nonrigid table. The optional binary is hash-bound to the JSON by MotionTable.
+static bool copyMotionCache(const fs::path& source,const fs::path& dest,std::string& err){
+    const auto copy=[&](const fs::path& from,const fs::path& to){
+        core::vproc::ExportFile temp;
+        if(!checkRunFile(from,err)||!checkRunFile(to,err)||!temp.create(to,err))return false;
+        std::error_code ec;
+        if(!fs::copy_file(ioPath(from),temp.path,fs::copy_options::overwrite_existing,ec))
+            return err="Cannot copy "+from.u8string()+": "+ec.message(),false;
+        return temp.publish(to,err);
+    };
+    if(!copy(source,dest))return false;
+    auto binary=source,cache=dest;
+    binary.replace_extension(".f32");cache.replace_extension(".f32");
+    if(runPathExists(ioPath(binary))&&!copy(binary,cache))err="Binary motion cache skipped: "+err;
+    return true;
+}
+
+void RunArtifacts::publishMotionCache(const std::vector<Member>& session,std::string& report)const{
+    if(!motionForViewer||session.empty())return;
+    const auto& m=*motionForViewer;
+    const auto& r=*session.front().r;
+    std::string why;
+    try{
+        const auto base=session.size()>1?sessionStem(session)+"_session":session.front().e.name;
+        if(fillMissingCacheOnly&&runPathExists(ioPath(motionCacheFile(r,base,m.scanFingerprint))))return;
+        const auto dest=motionCacheFile(r,base,m.scanFingerprint,true);
+        if(dest.empty())why="no cache location";
+        else if(m.recordingFingerprint.empty()||m.recordingFingerprint!=motionRecordingFingerprint(session))
+            why="recording identity unavailable or changed";
+        else if(ensureCacheDirectory(dest.parent_path(),why)){
+            // A run may have measured just one path. Keep the other paths
+            // only when the table describes the same measurement settings.
+            MotionTable previous;
+            const MotionTable* share=&m;
+            bool partial=false;
+            for(int path=0;path<r.planes;++path)if(!m.plane(path))partial=true;
+            if(partial){
+                std::string ignored;
+                if(previous.load(motionCacheFile(r,base,m.scanFingerprint),ignored)&&previous.fullPrecision&&
+                   previous.recordingFingerprint==m.recordingFingerprint&&
+                   matchesMotionCache(previous,m.T,r,m.recordingFingerprint,m.scanFingerprint,ignored)&&sameMotionMeasurement(previous.opt,m.opt,m.T)&&
+                   previous.opt.interpolation==m.opt.interpolation){
+                    auto& paths=previous.planes;
+                    paths.erase(std::remove_if(paths.begin(),paths.end(),[&](const auto& p){return m.plane(p.plane)!=nullptr;}),paths.end());
+                    if(!paths.empty()){
+                        paths.insert(paths.end(),m.planes.begin(),m.planes.end());
+                        share=&previous;
+                    }
+                }
+            }
+            if(share==&m?copyMotionCache(dir_/"motion.json",dest,why):share->save(dest,why,true,m.recordingFingerprint)){
+                report+="Motion cache for the viewer: "+dest.u8string()+"\n";
+                if(!why.empty())report+=why+"\n";
+                return;
+            }
+        }
+    }catch(const std::exception& e){why=e.what();}
+    report+="Cannot share motion cache with the viewer: "+why+"\n";
 }
 
 const char* motionFileSourceName(MotionFileSource source){
@@ -180,13 +305,14 @@ const char* motionError="; specify --motion-file (or Measure motion again)";
 
 bool PreviousResults::motion(const std::vector<Member>& session,const std::vector<int>& which,
                 const std::string& scanId,const fs::path& explicitFile,
-                MotionSelection& selected,std::string& err,std::optional<core::motion::Interpolation> overrideMode)const{
+                MotionSelection& selected,std::string& err,std::optional<core::motion::Interpolation> overrideMode,bool cacheOnly)const{
     selected={};
     if(session.empty())return err="no recording",false;
     const auto& r=*session.front().r;
     const auto specs=planeSpecs(r);
     if(!validSelection(specs,which))return err="invalid selected motion plane",false;
     const int T=session.back().t0+session.back().r->T;
+    if(cacheOnly&&!explicitFile.empty())return err="Viewer cache cannot be combined with an explicit motion file",false;
     const auto recordId=explicitFile.empty()?motionRecordingFingerprint(session):std::string();
 
     // "bound" means the location or a matching result ops identifies the
@@ -211,6 +337,16 @@ bool PreviousResults::motion(const std::vector<Member>& session,const std::vecto
     }
     const auto base=session.size()>1?sessionStem(session)+"_session":session.front().e.name;
     const auto cache=motionCacheFile(r,base,scanId);
+    const auto useCache=[&](std::string& why){
+        if(!load(cache,true,false,selected.table,why))return false;
+        selected.file=cache;selected.source=MotionFileSource::RecordingCache;return true;
+    };
+    if(cacheOnly){
+        std::string why;
+        if(useCache(why))return true;
+        return err="No compatible viewer motion cache for the selected planes and scan correction: "+why+
+                   " (Compute in the viewer or choose Measure)",false;
+    }
     const auto root=root_/fs::u8path(base+(scanId.empty()?"":"_scan-"+scanId)+"_motion.json");
 
     // Collect authoritative references first, even when their metadata
@@ -276,9 +412,7 @@ bool PreviousResults::motion(const std::vector<Member>& session,const std::vecto
     // the old recording-owned cache first, then the root compatibility
     // alias (only with independent recording identity evidence).
     std::string cacheWhy,rootWhy;
-    if(load(cache,true,false,selected.table,cacheWhy)){
-        selected.file=cache;selected.source=MotionFileSource::RecordingCache;return true;
-    }
+    if(useCache(cacheWhy))return true;
     const auto shortRoot=root.parent_path()/fs::u8path(compatibilityName(root.filename().u8string()));
     const auto candidate=neo2p::runPathExists(ioPath(root))?root:shortRoot;
     if(load(candidate,false,false,selected.table,rootWhy)){

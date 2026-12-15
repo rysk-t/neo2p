@@ -79,6 +79,15 @@ struct BinningTestHooks {
     mutable uint64_t slotBytes=0; mutable int slots=0,ringSize=0;
 };
 uint64_t binningMemoryBudget(uint64_t availableOverride=UINT64_MAX);
+// PCA shares the Mac's available-memory estimate with binning. Auto-optimize
+// also charges its retained detector buffers against this workspace target.
+inline size_t pcaWorkspaceBudget() {
+#ifdef NEO2P_ACCELERATE
+    return size_t(binningMemoryBudget());
+#else
+    return size_t(1) << 30;
+#endif
+}
 uint64_t linuxAvailableMemory(uint64_t fallback,const std::filesystem::path& proc="/proc",
                               const std::filesystem::path& cgroup="/sys/fs/cgroup");
 uint64_t binningSlotBytes(size_t planes,size_t pixels,size_t bytesPerPixel,size_t maskWords,

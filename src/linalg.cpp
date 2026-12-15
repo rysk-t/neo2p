@@ -11,10 +11,10 @@
 
 namespace neo2p::la {
 
-// Tiles of 4 x 4 rows, each pair's products kept in 4 lanes (an elementwise loop the compiler vectorises without
-// reassociating), over chunks of 512 columns so that the rows read stay in the cache.
+// A 3 x 3 tile leaves room for nine accumulators and six input vectors in AVX2 registers.
+// Preserve the four partial sums per pair and the cache-friendly 512-column chunks.
 void gram(const double* X, int nb, int n, double* G) {
-    constexpr int T = 4, V = 4, P = 512;
+    constexpr int T = 3, V = 4, P = 512;
     std::fill(G, G + size_t(nb) * nb, 0.0);
     for (int p0 = 0; p0 < n; p0 += P) {
         const int p1 = std::min(n, p0 + P), pv = p0 + (p1 - p0) / V * V;
@@ -246,29 +246,41 @@ int topEigen(double* A, int n, int k, double* U, double* w, const std::atomic<bo
     return k;
 }
 
-void project(const double* U, int nb, int k, const double* X, int n, double* C, double* R) {
-    const int tile = std::clamp(32768 / std::max(1, k), 128, 4096);
-    for (int begin = 0; begin < n; begin += tile) {
-        const int width = std::min(tile, n - begin);
-        for (int c = 0; c < k; ++c) std::fill_n(C + size_t(c) * n + begin, width, 0.0);
-        for (int t = 0; t < nb; ++t) {
-            const double* x = X + size_t(t) * n + begin;
-            for (int c = 0; c < k; ++c) {
-                const double u = U[size_t(t) * k + c];
-                double* cr = C + size_t(c) * n + begin;
-                for (int i = 0; i < width; ++i) cr[i] += u * x[i];
-            }
+// Pack a narrow strip of B once for all row groups. A 6 x 8 output tile
+// fits in twelve AVX2 registers. Each dot product still visits k in order.
+void multiply(const double* A, const double* B, double* out, int rows, int inner, int cols, bool transposeA) {
+    constexpr int H = 6, W = 8;
+    const size_t rowStride = transposeA ? 1 : inner, step = transposeA ? rows : 1;
+    std::vector<double> panel(size_t(inner) * W);
+    for (int x = 0; x < cols; x += W) {
+        const int width = std::min(W, cols - x);
+        for (int k = 0; k < inner; ++k) {
+            const double* src = B + size_t(k) * cols + x;
+            double* dst = panel.data() + size_t(k) * W;
+            if (width == W) std::copy_n(src, W, dst);
+            else std::copy_n(src, width, dst);
         }
-        for (int t = 0; t < nb; ++t) {
-            double* r = R + size_t(t) * n + begin;
-            std::fill(r, r + width, 0.0);
-            for (int c = 0; c < k; ++c) {
-                const double u = U[size_t(t) * k + c];
-                const double* cr = C + size_t(c) * n + begin;
-                for (int i = 0; i < width; ++i) r[i] += u * cr[i];
+        for (int y = 0; y < rows; y += H) {
+            const int height = std::min(H, rows - y);
+            // Repeat the last input row for a partial tile. Only real outputs are copied.
+            size_t offset[H];
+            for (int i = 0; i < H; ++i) offset[i] = size_t(y + std::min(i, height - 1)) * rowStride;
+            double sum[H][W]{};
+            for (int k = 0; k < inner; ++k) {
+                const double* line = panel.data() + size_t(k) * W;
+                for (int i = 0; i < H; ++i) {
+                    const double a = A[offset[i] + size_t(k) * step];
+                    for (int j = 0; j < W; ++j) sum[i][j] = std::fma(a, line[j], sum[i][j]);
+                }
             }
+            for (int i = 0; i < height; ++i) std::copy_n(sum[i], width, out + size_t(y + i) * cols + x);
         }
     }
+}
+
+void project(const double* U, int nb, int k, const double* X, int n, double* C, double* R) {
+    multiply(U, X, C, k, nb, n, true);
+    multiply(U, C, R, nb, k, n, false);
 }
 
 }  // namespace neo2p::la

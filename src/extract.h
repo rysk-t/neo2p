@@ -50,9 +50,10 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
 // from several threads at once.
 using FrameSource = std::function<bool(int t, float* buf)>;
 // F and Fneu: n x T. exactSums false: every frame's neuropil summed in the list's order (the same values; for the tests
-// to compare).
+// to compare). When frameGroup > 1, each group of consecutive frames starting at a multiple of frameGroup
+// is read in order by a single worker, so a frame callback can accumulate detection bins without locks.
 void extractTraces(const Masks& m, int T, size_t px, const FrameSource& frame, int threads, std::vector<float>& F,
-                   std::vector<float>& Fneu, bool exactSums = true);
+                   std::vector<float>& Fneu, bool exactSums = true, int frameGroup = 1);
 
 // Frames that are not there (NaN: a block the acquisition software filled with zeros, left out by the extraction; 2026-11-01)
 // in n traces of T: put in by the straight line between their neighbours (at an end, the nearest there; a trace with none,
@@ -73,13 +74,19 @@ std::vector<float> oasis(const std::vector<float>& F, int n, int T, double tau, 
 // The classifier built into the programs: suite2p's default (res/suite2p_classifier.json), loaded by
 // Classifier::load when given this name instead of a file; defaultClassifier gives it when no file is found.
 inline constexpr const char* kBuiltinClassifier = "builtin:suite2p";
+inline constexpr const char* kSomaClassifier = "builtin:neosoma";
 
-// suite2p's classifier, as tools/suite2p_classifier.py writes it.
+// The neoSoma score is a ranking score learned with a balanced class prior, not an
+// absolute probability that a biological cell exists. The decision threshold is fixed.
+double somaScoreThreshold();
+
+// Suite2p classifier JSON or a built-in classifier.
 struct Classifier {
     std::vector<std::string> keys;
     std::vector<std::vector<double>> grid, p;  // [key][node]
     std::vector<double> coef;
     double intercept = 0;
+    bool usesSoma = false;
     bool load(const std::string& file, std::string& err, bool allowExtended = true);
     // Fitted to these ROIs and their labels (iscell: n x 2, as run() gives; the first of each pair), as suite2p fits its
     // own (classification/classifier.py, Classifier._fit; tools/suite2p_classifier.py): keys' 100 quantile nodes, the

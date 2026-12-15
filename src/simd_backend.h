@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -55,6 +56,8 @@ void unpackRows8(float*, int, const float*, const float*, const float*);
 void packCols8(const float*, int, int, const int*, float*, float*);
 void unpackCols8(float*, int, int, const float*, const float*);
 void stripStagesAvx2(float*, float*, int, int, const float*, const float*, int);
+// Unscaled MAD for eight adjacent columns. Leaves out untouched for non-finite samples or row counts outside 2..256.
+void mad8(const float* samples, std::size_t stride, int rows, float* out);
 unsigned map8(const float*, const float*, int, int, const int16_t*, const int16_t*, int16_t*, const uint64_t*, uint64_t*, int);
 unsigned map8(const float*, const float*, int, int, const float*, const float*, float*, const uint64_t*, uint64_t*, int);
 #else

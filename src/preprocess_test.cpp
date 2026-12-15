@@ -549,14 +549,18 @@ static void historyPresetTests(const fs::path& dir){
         signalSettings(restored,restored.nbinned,xb)==signalSettings(o,o.nbinned,2)&&restored.fs==99,err);
     DetectOptions dark;
     dark.method=DetectMethod::NeoSoma;
-    dark.somaDarkCores=true;
+    dark.somaPolarity=neo2p::SomaPolarity::Both;
     auto detection=detectionSettings(dark);
     DetectOptions reopened;
     readDetectionSettings(detection,reopened);
-    check("NeoSoma preset retains dark soma detection",reopened.somaDarkCores);
+    check("NeoSoma preset retains dark soma detection",reopened.somaPolarity==neo2p::SomaPolarity::Both);
+    detection.erase("somaPolarity");
+    detection["somaDarkCores"]=true;
+    readDetectionSettings(detection,reopened);
+    check("Legacy dark cores maps to both",reopened.somaPolarity==neo2p::SomaPolarity::Both);
     detection.erase("somaDarkCores");
     readDetectionSettings(detection,reopened);
-    check("Earlier NeoSoma presets restore dark soma detection to off",!reopened.somaDarkCores);
+    check("Earlier NeoSoma presets take the default polarity (both)",reopened.somaPolarity==neo2p::SomaPolarity::Both);
     settings["classifier"]=(root/"neo2p_classifier.json").u8string();settings["filters"]["deepcad"]["model"]=(root/"model.pt").u8string();
     auto physical=portableSignalSettings(settings,true,1.4,.7,{root});
     auto converted=presetGeometry(physical,true,.7,.35);
@@ -579,19 +583,49 @@ static void historyPresetTests(const fs::path& dir){
         readSignalPreset(presetDir/fs::u8path(u8"my calcium 設定.json"),loaded,err)&&loaded["tau"]==2.3&&deleteSignalPreset(presetDir,u8"my calcium 設定",err),err);
 }
 static void quickConfigTests(const fs::path& dir){
-    ::s2p::RunOptions o;o.classifier="builtin:suite2p";auto base=signalSettings(o,o.nbinned,1);base["fs"]=30;
+    ::s2p::RunOptions o;
+    check("New runs and recording presets start with neoSoma",
+          o.detect.method==DetectMethod::NeoSoma&&RunOptions{}.detect.method==DetectMethod::NeoSoma&&
+          rcamp3Settings().detect.method==DetectMethod::NeoSoma&&jgcamp7fSettings().detect.method==DetectMethod::NeoSoma);
+    o.detect.method=DetectMethod::Suite2p;o.classifier=kBuiltinClassifier;
+    auto base=signalSettings(o,o.nbinned,1);base["fs"]=30;
     const auto original=base;
     const double expectedTau[]={.7,1.,1.25,.7,.26,.46,1.18,1.5,1.};
     bool probes=true;for(size_t i=0;i<quick::probes().size();++i)probes=probes&&quick::probes()[i].tau==expectedTau[i]&&
         quick::probes()[i].estimate==(i>=3)&&std::string(quick::probes()[i].reason).size()>20;
     check("Quick config probe table distinguishes recommendations and starting points",probes&&quick::probes()[3].tau==jgcamp7fSettings().tau&&quick::probes()[7].tau==rcamp3Settings().tau);
     bool targets=true;for(int i=0;i<4;++i){
-        auto j=quick::settings(base,12,true,.5,1.,.7,30,quick::Target(i));
+        auto j=quick::settings(base,12,true,.5,1.,.7,30,quick::Target(i),DetectMethod::Suite2p);
         targets=targets&&j["detection"]["connected"]==DetectOptions{}.connected&&j["detection"]["somaCrop"]==(i==0||i==3)&&
             j["detection"]["highpassTime"]==(i==3?5:100)&&j["classifier"]==(i==0?"builtin:suite2p":"")&&
             j["detection"]["diameter"]==json::array({12.,24.})&&j["minDiameterUm"]==(i==0||i==3?6.:0.);
     }
     check("Quick config target table and physical size match the existing estimator",targets&&base==original);
+    const auto soma=quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::NeoSoma);
+    const auto somaDendrite=quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Dendrite,DetectMethod::NeoSoma);
+    check("Quick config detector: neoSoma with its classifier, none for non-soma targets",
+          soma["detection"]["method"]==int(DetectMethod::NeoSoma)&&soma["classifier"]==kSomaClassifier&&
+          somaDendrite["classifier"]==""&&quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Normal)==soma);
+    for(const char* choice:{kBuiltinClassifier,"","custom.json",kSomaClassifier}){
+        auto current=soma;current["classifier"]=choice;
+        const auto resized=quick::settings(current,14,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::NeoSoma);
+        const auto changes=quick::differences(current,resized);
+        ::s2p::RunOptions applied;int xbin=1;
+        readSignalSettings(resized,applied,xbin);
+        check("Quick config resizing only keeps the selected classifier in the preview and applied settings",
+              applied.classifier==choice&&applied.detect.method==DetectMethod::NeoSoma&&
+              resized["detection"]["diameter"]==json::array({14.,28.})&&
+              std::none_of(changes.begin(),changes.end(),[](const auto& c){return c.field=="/classifier";}),choice);
+    }
+    const auto restored=quick::settings(soma,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::Suite2p,"custom.json");
+    const auto off=quick::settings(soma,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::Lccd,"");
+    const auto axon=quick::settings(soma,12,true,.5,1.,.7,30,quick::Target::Axon,DetectMethod::NeoSoma);
+    check("Quick config restores the previous classifier in the proposal and still disables it for boutons",
+          restored["classifier"]=="custom.json"&&off["classifier"]==""&&axon["classifier"]=="");
+    check("Suite2p defaults restore a compatible classifier and keep explicit choices",
+          compatibleClassifier(DetectMethod::Suite2p,kSomaClassifier,kBuiltinClassifier)==kBuiltinClassifier&&
+          compatibleClassifier(DetectMethod::Suite2p,kSomaClassifier,"").empty()&&
+          compatibleClassifier(DetectMethod::Suite2p,"custom.json",kBuiltinClassifier)=="custom.json");
     auto px=quick::settings(base,12,false,1,1,1,30,quick::Target::Normal);
     check("Quick config unknown scale uses pixels without inventing a physical minimum",px["minDiameterUm"]==0&&px["detection"]["diameter"]==json::array({12.,12.}));
     const auto normalDiff=quick::differences(base,px);
@@ -776,6 +810,160 @@ static int correlationBench(const fs::path& root,const fs::path& out){
     }
     std::ofstream f(out/"correlation.json");f<<j.dump(2)<<'\n';std::cout<<j.dump(2)<<'\n';return f?0:2;
 }
+static void offlineMovieTests(const fs::path& dir){
+    const auto root=dir/"offline-movie",plane=root/"plane1",binary=plane/"data.bin",staged=plane/"data.bin.new";
+    fs::create_directories(plane);
+    const std::atomic<bool> no{false},cancel{true};
+    std::string err,report;
+    ::s2p::Source src;
+    auto run=[&](const std::string& id,int value,json& ops,fs::path& saved){
+        ops={{"run_id",id},{"Lx",8},{"Ly",8},{"nframes",3},{"fs",10.},{"rois",1},{"cells",1},{"reg_file",binary.u8string()}};
+        {std::ofstream out(staged,std::ios::binary);std::vector<int16_t> px(3*8*8,int16_t(value));
+            out.write(reinterpret_cast<const char*>(px.data()),std::streamsize(px.size()*sizeof(int16_t)));}
+        if(!publishRunMovie(staged,binary,id,1,no,err))return false;
+        {std::ofstream out(plane/"ops.json");out<<ops.dump();}
+        for(const auto* f:{"F.npy","Fneu.npy","spks.npy","stat.npy","stat.json","ops.npy","meanImg.npy"})
+            std::ofstream(plane/f)<<id;
+        writeNpy(plane/"iscell.npy","<f8",{1,2},std::vector<double>{1,.9});
+        return snapshotDetection(root,{{"mode","run"},{"planes",json::array({{{"plane",1},{"ops",ops}}})}},saved,err);
+    };
+    auto open=[&](const json& ops){return s2pview::prepareCorrelationSource({},root,ops,1,src,report,err,no,nullptr,true,s2pview::ResultView::Movie);};
+    json a,b;fs::path first,second;
+    std::vector<float> frame(64);
+    bool ok=run("aaaaaaaaaaaa",11,a,first);
+    check("Movie opens plane1 offline without plane0",ok&&open(a)&&src.read(1,{1},{frame.data()},{},true)&&frame[12]==11&&
+          !src.read(1,{0},{frame.data()},{},true)&&!fs::exists(first/"plane1"/kMovieOrigin),err);
+    src={};
+    if(!ok)return;
+    {std::ofstream out(staged);out<<"canceled";}
+    check("Canceled movie publication preserves the previous owner",!publishRunMovie(staged,binary,"bbbbbbbbbbbb",1,cancel,err)&&
+          matchesRunMovie(binary,"aaaaaaaaaaaa",1)&&open(a),err);
+    src={};err.clear();
+#ifdef _WIN32
+    // The sidecar can be replaced, but the locked data.bin cannot. Roll back both as a pair.
+    {std::ofstream out(staged);out<<"blocked";}
+    HANDLE locked=CreateFileW(binary.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    const bool blocked=locked!=INVALID_HANDLE_VALUE&&!publishRunMovie(staged,binary,"bbbbbbbbbbbb",1,no,err);
+    if(locked!=INVALID_HANDLE_VALUE)CloseHandle(locked);
+    check("Failed data.bin replacement rolls back its origin",blocked&&matchesRunMovie(binary,"aaaaaaaaaaaa",1)&&
+          open(a)&&src.read(2,{1},{frame.data()},{},true)&&frame[12]==11,err);
+    src={};err.clear();
+#endif
+    const bool paused=open(a)&&src.read(1,{1},{frame.data()},{},true)&&frame[12]==11;
+    ok=run("bbbbbbbbbbbb",22,b,second);
+    check("A paused Movie allows replacement and never reads the next Run's pixels",paused&&ok&&
+          !src.read(1,{1},{frame.data()},{},true),err);
+    check("The new movie owns its binary",ok&&open(b)&&src.read(2,{1},{frame.data()},{},true)&&frame[12]==22,err);
+    src={};
+    if(!ok)return;
+    ok=restoreDetectionHistory(root,first,report,err)&&deleteDetectionHistory(root,second,err);
+    check("Restoring A and deleting B's history cannot attach B's movie to A",ok&&matchesRunMovie(binary,"bbbbbbbbbbbb",1)&&
+          json::parse(bytes(plane/"ops.json")).at("run_id")==a.at("run_id")&&!open(a)&&err.find("verify")!=std::string::npos,err);
+    {std::ofstream out(plane/"ops.json");out<<b.dump();}
+    std::error_code ec;fs::remove(plane/kMovieOrigin,ec);
+    check("Offline playback fails closed without binary provenance",!open(b)&&err.find("verify")!=std::string::npos,err);
+}
+static void movieRerunTests(const fs::path& root,const std::vector<Member>& ms){
+    const auto plane=root/"plane0",backup=root/"plane0.before-run";
+    std::atomic<bool> stop{false};std::string err,report;std::vector<PlaneOutput> result;
+    RunOptions opt;opt.fs=30;opt.threads=2;opt.motion=RunOptions::kNone;opt.cells=opt.dataBin=true;
+    RoiInput roi;roi.plane=0;
+    for(int y=40;y<43;++y)for(int x=20;x<23;++x)roi.xpix.push_back(x),roi.ypix.push_back(y);
+    opt.rois={roi};
+    auto run=[&]{err.clear();return runPipeline(ms,opt,root,result,report,err,stop);};
+    if(!run()){check("Movie re-run fixture",false,err);return;}
+    std::ofstream(plane/"notes.txt")<<"keep";
+    auto snapshot=[&]{
+        std::map<fs::path,std::string> files;
+        for(const auto& item:fs::directory_iterator(plane))if(item.is_regular_file())files.emplace(item.path(),bytes(item.path()));
+        return files;
+    };
+    auto old=snapshot();
+    auto intact=[&]{
+        for(const auto& [file,data]:old)if(!fs::exists(file)||bytes(file)!=data)return false;
+        for(const auto& item:fs::directory_iterator(plane))if(!old.count(item.path()))return false;
+        return true;
+    };
+    const auto ops=json::parse(old.at(plane/"ops.json"));
+    for(auto& x:opt.rois[0].xpix)x+=12;
+    opt.movie=true;
+#ifdef _WIN32
+    HANDLE lock=CreateFileW((plane/"data.bin").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    const bool blocked=lock!=INVALID_HANDLE_VALUE&&!run();
+    if(lock!=INVALID_HANDLE_VALUE)CloseHandle(lock);
+    check("A locked data.bin stops CLI before it changes any plane file",blocked&&intact()&&!fs::exists(backup),err);
+#endif
+    opt.stage=[&](const std::string& stage,int,int){if(stage=="Reading (binning)")stop=true;};
+    const bool canceled=!run()&&stop;
+    check("Canceling a CLI movie re-run restores every plane file",canceled&&intact()&&!fs::exists(backup),err);
+    stop=false;opt.stage={};
+    // The collision becomes visible at commit, after the new movie and ops have both been written.
+    fs::create_directory(plane/"mov.npy");
+    std::ofstream(plane/"mov.npy"/"note")<<"original";
+    const bool conflict=!run()&&bytes(plane/"mov.npy"/"note")=="original";
+    if(conflict){
+        fs::remove(plane/"mov.npy"/"note");
+        fs::remove(plane/"mov.npy");
+    }
+    check("A late output collision preserves an unrelated directory and the entire Run",conflict&&intact()&&!fs::exists(backup),err);
+    err.clear();
+    ::s2p::PlaneData previous;
+    const bool loaded=::s2p::loadPlane(plane,previous,err)&&previous.stat.size()==1&&previous.iscell.size()==2;
+    check("Load the plane before replacing it with different ROIs",loaded,err);
+    const auto openedRun=::s2p::planeRunRef(plane);
+    ::s2p::Source paused;
+    const bool opened=s2pview::prepareCorrelationSource({},root,ops,0,paused,report,err,stop,nullptr,true,s2pview::ResultView::Movie);
+    std::vector<float> frame(size_t(paused.W)*paused.H);
+    const bool replaced=opened&&paused.read(1,{0},{frame.data()},{},true)&&run();
+    check("A paused Movie permits a full CLI re-run and rejects its replacement",replaced&&
+        !paused.read(2,{0},{frame.data()},{},true)&&!fs::exists(backup)&&bytes(plane/"notes.txt")=="keep"&&
+        bytes(plane/"stat.json")!=old.at(plane/"stat.json")&&
+        matchesRunMovie(plane/"data.bin",json::parse(bytes(plane/"ops.json")).at("run_id"),0),err);
+    if(!loaded||!replaced)return;
+    // The paused viewer still holds the old ROIs. Even matching dimensions and count cannot authorize a write.
+    old=snapshot();
+    const double label=previous.iscell.front();
+    check("A stale viewer cannot relabel the next Run",!::s2p::setCellLabel(previous,0,label<.5,err)&&
+          err.find("Reopen")!=std::string::npos&&previous.iscell.front()==label&&intact(),err);
+    const auto type=previous.stat.front().type;
+    check("A stale Type edit restores the displayed type and preserves the next Run",!::s2p::setCellTypes(previous,{0},"edited",err)&&
+          err.find("Reopen")!=std::string::npos&&previous.stat.front().type==type&&intact(),err);
+    check("A stale viewer cannot replace the next Run's spikes",!::s2p::redeconvolve(previous,2.,err)&&
+          err.find("Reopen")!=std::string::npos&&intact(),err);
+    check("A stale viewer cannot rewrite the next Run's ROIs",!::s2p::removeRoi(previous,0,err)&&
+          err.find("Reopen")!=std::string::npos&&previous.stat.size()==1&&intact(),err);
+    // An unchanged plane comes first in the GUI batch. A stale later plane must prevent *any* write.
+    const auto peer=root/"plane1";
+    fs::create_directory(peer);
+    for(const auto& [file,data]:old)if(file.filename()!="data.bin"&&file.filename()!=kMovieOrigin&&file.filename()!="mov.npy")
+        fs::copy_file(file,peer/file.filename());
+    const auto firstPlane=::s2p::planeRunRef(peer);
+    int completed=0;
+    check("A later stale plane blocks re-deconvolution before the first write",
+          !::s2p::redeconvolvePlanes({firstPlane,openedRun},2.25,completed,err)&&completed==0&&
+          err.find("Reopen")!=std::string::npos&&bytes(peer/"ops.json")==old.at(plane/"ops.json")&&
+          bytes(peer/"spks.npy")==old.at(plane/"spks.npy")&&intact(),err);
+    check("Reopening all planes enables batch re-deconvolution",
+          ::s2p::redeconvolvePlanes({firstPlane,::s2p::planeRunRef(plane)},2.25,completed,err)&&completed==2&&
+          json::parse(bytes(peer/"ops.json")).at("tau")==2.25&&json::parse(bytes(plane/"ops.json")).at("tau")==2.25,err);
+    err.clear();
+    ::s2p::PlaneData current;
+    check("Reopening the current Run enables editing again",::s2p::loadPlane(plane,current,err)&&current.iscell.size()==2&&
+          ::s2p::setCellLabel(current,0,current.iscell.front()<.5,err)&&bytes(plane/"iscell.npy")!=old.at(plane/"iscell.npy"),err);
+    check("Type edits persist on the reopened plane",::s2p::setCellTypes(current,{0},"edited",err)&&
+          ::s2p::loadPlane(plane,current,err)&&current.stat.size()==1&&current.stat.front().type=="edited",err);
+    old=snapshot();
+    check("Failed Type serialization leaves no pending change or file",
+          !::s2p::setCellTypes(current,{0},std::string(1,char(0xff)),err)&&current.stat.front().type=="edited"&&intact(),err);
+    auto legacy=current.ops;
+    legacy.erase("run_id");
+    {std::ofstream f(plane/"ops.json");f<<legacy.dump();}
+    const bool reopened=::s2p::loadPlane(plane,current,err);
+    fs::rename(plane/"ops.json",plane/"ops.saved");
+    old=snapshot();
+    check("A loaded legacy result cannot write into a plane missing its ops",reopened&&
+          !::s2p::saveIscell(current,err)&&err.find("Reopen")!=std::string::npos&&intact(),err);
+}
 static void correlationReplayTests(const fs::path& dir){
     const auto a=dir/"corr-a.tif",b=dir/"corr-b.tif",root=dir/"corr-run";
     std::atomic<bool> no{false};std::string err,report;std::vector<Member> ms;
@@ -786,9 +974,18 @@ static void correlationReplayTests(const fs::path& dir){
     progress.set("old stage",4,3);
     check("Progress publishes the initial count with its stage",progress.stage()=="old stage"&&progress.done==3&&progress.total==4);
     // (the plane's stage starts at 0 of 1; the stages before the pass and the run summary after it are not the plane's)
-    o.stage=[&](const std::string& stage,int total,int done){progress.set(stage,total,done);if(stage.rfind("Detection and traces",0)==0)initial=total==1&&progress.done==0;};
+    bool motionStart=false,motionEnd=false;
+    o.stage=[&](const std::string& stage,int total,int done){
+        const auto before=progress.snapshot();
+        if(before.stage=="Motion correction"&&stage!=before.stage)
+            motionEnd=before.total==320&&before.done==before.total;
+        progress.set(stage,total,done);
+        if(stage=="Motion correction"&&total>0)motionStart=total==320&&done==0;
+        if(stage.rfind("Detection and traces",0)==0)initial=total==1&&progress.done==0;
+    };
     bool ok=motionFixture(a,err)&&motionFixture(b,err)&&openSession({a,b},1,ms,err)&&runPipeline(ms,o,root,result,report,err,no,&progress.done);
     check("Correlation fixture: joined scan-corrected Run with xbin and motion",ok,err);if(!ok)return;
+    check("Scan motion stage counts both recordings before binning",motionStart&&motionEnd);
     check("Single-plane progress reaches its total",initial&&progress.done==1&&progress.total==1);
     o.stage={};
     auto readOps=[&](const fs::path& r){std::ifstream f(r/"plane0/ops.json");return json::parse(f);};
@@ -871,6 +1068,7 @@ static void correlationReplayTests(const fs::path& dir){
         check("Shared correlation calculation reads every joined frame with r=1 at the seed",ok&&frames==320&&maps.size()==1&&std::abs(maps[0][48*48+24]-1)<1e-5f,err);
     }
     check("Correlation replay leaves frozen correction artifacts unchanged",calBefore==bytes(cal)&&motionBefore==bytes(fs::u8path(ops.at("motion_file").get<std::string>())));
+    movieRerunTests(dir/"movie-rerun",ms);
 }
 static void correlationIdentityTests(const fs::path& dir){
     const auto first=dir/"day-one"/"recording",second=dir/"day-two"/"recording";
@@ -885,6 +1083,13 @@ static void correlationIdentityTests(const fs::path& dir){
     ::s2p::Source source;
     auto prepare=[&](const fs::path& input){err.clear();return s2pview::prepareCorrelationSource({input},dir/"identity-result",ops,0,source,report,err,no,nullptr,false);};
     check("Correlation accepts its original recording opened as a directory",prepare(first),err);
+    auto timed=ops;timed["fs"]=10.;
+    check("Movie uses the frame rate entered for extraction",
+          s2pview::prepareCorrelationSource({a},dir/"identity-result",timed,0,source,report,err,no,nullptr,true,s2pview::ResultView::Movie)&&source.fs==10.,err);
+    timed.erase("motion_file");timed.erase("run_id");
+    check("Movie refuses unknown legacy motion without measuring or creating a cache",
+          !s2pview::prepareCorrelationSource({a},dir/"identity-result",timed,0,source,report,err,no,nullptr,true,s2pview::ResultView::Movie)&&
+          err.find("motion information")!=std::string::npos&&!fs::exists(first/"_cached"),err);
     check("Same basename/size/timestamp in another directory is not the original",!prepare(b)&&err.find("different file")!=std::string::npos,err);
     check("Directory input from another day cannot bypass identity",!prepare(second)&&err.find("different file")!=std::string::npos,err);
     auto& file=ops["recording_index"][0]["identity"]["files"][0];
@@ -981,6 +1186,7 @@ int main(int argc,char** argv){
     }
 #endif
     historyPresetTests(dir);
+    offlineMovieTests(dir);
     quickConfigTests(dir);
     historyReviewRegressionTests(dir);
     correlationReplayTests(dir);
@@ -1408,6 +1614,21 @@ int main(int argc,char** argv){
                 ran&&allNull&&same&&measuredReport.find("WARNING: no measured motion shifts")!=std::string::npos&&
                 j.value("motion_unmeasured",false)&&report.find("WARNING: no measured motion shifts")==std::string::npos,err);
         }else check("uniform motion reference fixture",false,err);
+        if(ok){
+            const auto& r=*ms.front().r;
+            const auto cache=motionCacheFile(r,ms.front().e.name,{},true);
+            fs::create_directories(cache.parent_path());
+            MotionTable one;one.T=r.T;
+            PlaneMotion lane;lane.width=r.W;lane.height=r.H;lane.lane=0;lane.channels={1};
+            lane.frames.resize(r.T);lane.frames[0].ok=true;one.planes.push_back(lane);
+            s2pview::Motion saved;saved.mode=s2pview::Motion::kCache;saved.selectedPlanes={1};
+            ::s2p::Source replay;std::string log,why;
+            check("Raw viewer cache requires only the selected channel",one.save(cache,why,true,motionRecordingFingerprint(r))&&
+                s2pview::prepare(file,saved,replay,log,why,no,nullptr),why);
+            saved.selectedPlanes={0};
+            check("Raw viewer cache refuses an uncovered channel without measuring",
+                !s2pview::prepare(file,saved,replay,log,why,no,nullptr)&&log.find("motion correction measured")==std::string::npos,why);
+        }
         const auto flat=dir/"unmeasured-gui.tif";
         s2pview::Motion mc;mc.mode=s2pview::Motion::kMeasure;mc.nonrigid=false;
         ::s2p::Source src;
@@ -2397,7 +2618,10 @@ int main(int argc,char** argv){
                 bad.save(legacy,err);const auto original=bytes(legacy),originalBinary=bytes(cache/"jitter_motion.f32");
                 opts.file.clear();opts.mode=mode;opts.nonrigid=false;
                 report.clear();err.clear();
-                const bool prepared=s2pview::prepare(file,opts,source,report,err,no,nullptr);
+                ::s2p::Progress measured;
+                const bool prepared=s2pview::prepare(file,opts,source,report,err,no,&measured);
+                check("Raw motion progress counts both paths",prepared&&measured.stage()=="Motion correction"&&
+                      measured.total==160&&measured.done==160);
                 MotionTable recovered;
                 const bool loaded=prepared&&recovered.load(fs::u8path(source.motionFile),err);
                 bool moved=false;
@@ -2406,7 +2630,7 @@ int main(int argc,char** argv){
                     moved|=raw.frame(t,{path},{x.data()})&&source.frame(t,{path},{y.data()})&&x!=y;
                 }
                 check(mode==s2pview::Motion::kAuto?"legacy Auto remeasures raw coordinates":"legacy Measure clears scan fingerprint",
-                    loaded&&recovered.scanFingerprint.empty()&&recovered.plane(0)&&recovered.plane(1)&&moved&&
+                    loaded&&recovered.fullPrecision&&!recovered.recordingFingerprint.empty()&&recovered.scanFingerprint.empty()&&recovered.plane(0)&&recovered.plane(1)&&moved&&
                     bytes(legacy)==original&&bytes(cache/"jitter_motion.f32")==originalBinary&&fs::u8path(source.motionFile)==alternate,report+err);
             }
             // New scan cache writes cannot overwrite the recovered raw table.
@@ -2418,6 +2642,20 @@ int main(int argc,char** argv){
                 const auto& rr=*ms.front().r;
                 const auto rawCache=motionCacheFile(rr,"jitter");
                 const auto rawBytes=bytes(rawCache);
+                {
+                    s2pview::Motion cached;cached.mode=s2pview::Motion::kCache;
+                    ::s2p::Source replay;std::string log,why;
+                    std::vector<float> first(96*96),second(first.size());
+                    check("Viewer cache reuses exact raw shifts without measuring",s2pview::prepare(file,cached,replay,log,why,no,nullptr)&&
+                        replay.motionTable&&replay.motionTable->recordingFingerprint==motionRecordingFingerprint(rr)&&
+                        source.frame(7,{1},{first.data()})&&replay.frame(7,{1},{second.data()})&&first==second&&
+                        log.find("motion correction measured")==std::string::npos&&bytes(rawCache)==rawBytes,why);
+                    if(replay.motionTable){
+                        const auto& m=*replay.motionTable;
+                        check("Viewer rejects another recording of identical size",!matchesMotionCache(m,rr.T,rr,"other",{},why));
+                        check("Viewer rejects a different scan calibration",!matchesMotionCache(m,rr.T,rr,m.recordingFingerprint,"other",why));
+                    }
+                }
                 const auto scanCache=motionCacheFile(rr,"jitter",bad.scanFingerprint,true);
                 check("raw and scan motion cache paths differ",scanCache!=rawCache&&bad.save(scanCache,err)&&
                     motionCacheFile(rr,"jitter",bad.scanFingerprint)==scanCache&&bytes(rawCache)==rawBytes,err);
@@ -2516,6 +2754,7 @@ int main(int argc,char** argv){
                     return refs.size()>=3&&std::all_of(refs.begin(),refs.end(),[](const auto& item){return !item.second.empty()&&bytes(item.first)==item.second;});
                 };
                 err.clear();report.clear();
+                const auto rawBeforeScan=bytes(rawCache);
                 ::s2p::Progress planeProgress;
                 ran=::s2p::run(rawSrc,opt,runDir,results,report,err,no,&planeProgress);
                 check("raw GUI first run saves scan and both motion paths",ran&&results.size()==2,err);
@@ -2534,6 +2773,51 @@ int main(int argc,char** argv){
                     const auto rootScan=bytes(runDir/"scan_calibration.json");
                     const auto aliasName=compatibilityName(ms.front().e.name+"_scan-"+old1.at("preprocessing").at("scan_fingerprint").get<std::string>()+"_motion.json");
                     const auto rootMotion=bytes(runDir/fs::u8path(aliasName));
+                    {
+                        // Use the main viewer's actual scan and motion readers, then
+                        // measure a different two-pass table as Compute would.
+                        const auto id=old1.at("preprocessing").at("scan_fingerprint").get<std::string>();
+                        const auto saved=motionCacheFile(rr,ms.front().e.name,id);
+                        const auto recordingId=motionRecordingFingerprint(rr);
+                        std::string why,log;
+                        auto sc=ViewScan::load(rr,fs::u8path(old1.at("scan_calibration_file").get<std::string>()),why);
+                        MotionTable shown;
+                        const bool loaded=sc&&sc->id()==id&&shown.load(saved,why)&&shown.fullPrecision&&
+                            matchesMotionCache(shown,rr.T,rr,recordingId,sc->id(),why)&&shown.plane(0)&&shown.plane(1);
+                        check("Extraction publishes exact shifts for the matching viewer scan",loaded&&
+                            bytes(saved)==bytes(fs::u8path(old1.at("motion_file").get<std::string>())),why);
+                        check("A scan-corrected Run preserves the raw cache",!rawBeforeScan.empty()&&bytes(rawCache)==rawBeforeScan);
+                        if(loaded){
+                            std::vector<::s2p::PlaneResult> replay;
+                            auto partial=opt;partial.planes={0};
+                            MotionTable both;
+                            check("Measuring a subset preserves other compatible viewer paths",
+                                ::s2p::run(rawSrc,partial,dir/"partial-share",replay,log,why,no)&&both.load(saved,why)&&
+                                both.plane(0)&&both.plane(1),why);
+                            core::motion::ThreadPool pool(2);
+                            std::atomic<int> done{0};
+                            shown.opt.passes=2;
+                            const bool computed=sc->measure(rr,0,shown.opt,{{}},pool,shown.planes,no,why,&done)&&
+                                shown.save(saved,why,true,recordingId);
+                            check("Viewer Compute counts every scan pass",computed&&done==2*rr.T,why);
+                            auto reuse=opt;reuse.planes={0};reuse.rawMotion=::s2p::RunOptions::RawMotion::Cache;
+                            const auto target=dir/"viewer-cache-replay";
+                            const auto measured=bytes(saved);
+                            log.clear();why.clear();
+                            const bool used=computed&&::s2p::run(rawSrc,reuse,target,replay,log,why,no);
+                            std::ifstream fileIn(target/"plane0/ops.json");const auto op=json::parse(fileIn,nullptr,false);
+                            check("Extraction uses the viewer's two-pass table without measuring",used&&op.is_object()&&
+                                log.find("recording cache")!=std::string::npos&&log.find("motion correction measured")==std::string::npos&&
+                                bytes(fs::u8path(op.value("motion_file",std::string())))==measured&&bytes(saved)==measured,why);
+                            reuse.planes={1};log.clear();why.clear();
+                            check("Viewer cache does not silently measure a missing path",!::s2p::run(rawSrc,reuse,target,replay,log,why,no)&&
+                                why.find("viewer motion cache")!=std::string::npos&&bytes(saved)==measured,why);
+                            reuse.planes={0};reuse.rawMotion=::s2p::RunOptions::RawMotion::Auto;
+                            reuse.rawMotionOptions=shown.opt;log.clear();why.clear();
+                            check("Auto finds matching Compute in a fresh output folder",::s2p::run(rawSrc,reuse,dir/"viewer-cache-auto",replay,log,why,no)&&
+                                log.find("recording cache")!=std::string::npos&&log.find("motion correction measured")==std::string::npos,why);
+                        }
+                    }
                     // A File replay creates a different immutable filename
                     // but exactly the same table. It must remain possible
                     // to select both paths, without asking unnecessarily.
@@ -2589,8 +2873,12 @@ int main(int argc,char** argv){
                     {   // Auto (kAuto): the current table when measured with the same settings and scan values, else measured
                         opt.rawMotion=::s2p::RunOptions::RawMotion::Auto;
                         err.clear();report.clear();
+                        const auto cachePath=motionCacheFile(rr,ms.front().e.name,measured0.at("preprocessing").at("scan_fingerprint").get<std::string>());
+                        auto side=cachePath;side.replace_extension(".f32");fs::remove(cachePath);fs::remove(side);
                         ran=::s2p::run(rawSrc,opt,runDir,results,report,err,no);
                         const auto auto0=readOps(0);
+                        check("Auto restores a missing viewer cache from an existing Run",ran&&
+                            bytes(cachePath)==bytes(fs::u8path(measured0.at("motion_file").get<std::string>()))&&fs::exists(side),err);
                         check("motion Auto reuses the table measured with the same settings",ran&&
                             report.find("motion Auto: the saved table")!=std::string::npos&&report.find("motion correction measured")==std::string::npos&&
                             bytes(fs::u8path(auto0.value("motion_file",std::string())))==bytes(fs::u8path(measured0.value("motion_file",std::string())))&&
@@ -2920,6 +3208,7 @@ int main(int argc,char** argv){
             o.denoise=true;check("denoise + filter rejected",!runPipeline(members,o,dir/"bad",out,report,err,no));
             ::s2p::Source src;src.W=src.H=32;src.T=12;src.fs=30;src.rawMembers=std::make_shared<std::vector<Member>>(members);
             ::s2p::RunOptions so;so.rawMotion=::s2p::RunOptions::RawMotion::None;so.preprocessing=o.preprocessing;so.fs=30;so.threads=2;so.binSize=1;so.keepBinned=true;
+            so.detect.method=DetectMethod::Suite2p;  // raw noise floor is specific to the Suite2p pass
             std::vector<::s2p::PlaneResult> result;
             err.clear();check("s2p raw backend",::s2p::run(src,so,dir/"s2p",result,report,err,no,nullptr),err);
             so.preprocessing={};err.clear();

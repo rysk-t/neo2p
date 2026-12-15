@@ -319,7 +319,7 @@ private:
     // <name>_motion.json: read from _cached (or beside the recording, before 2026-10-29), written to _cached.
     fs::path motionFile() const;
     fs::path motionFileToWrite() const;
-    void loadMotion();
+    bool loadMotion(bool requested=false);
     struct MotionJob {
         std::thread th;
         std::atomic<bool> cancel{false}, done{false};

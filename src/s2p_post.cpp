@@ -4,6 +4,7 @@
 // The post-process window's traces (s2p_post.h).
 #include "s2p_post.h"
 #include "finite_bits.h"
+#include "linalg.h"
 
 #include <algorithm>
 #include <cmath>
@@ -353,36 +354,22 @@ static std::vector<int> clusterOrder(const float* x, int n, int T, unsigned seed
             for (int r = 0; r < rows; ++r) M[size_t(r) * cols + c] = nn > 0 ? M[size_t(r) * cols + c] / nn : 0;
         }
     };
-    auto zTimes = [&](const std::vector<double>& R, std::vector<double>& out) {  // out (n x k) = z (n x B) R (B x k)
+    auto zTimes = [&](const std::vector<double>& R, std::vector<double>& out, bool transpose) {
+        const int rows = transpose ? B : n, inner = transpose ? n : B;
 #ifdef NEO2P_POST_CBLAS
-        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n, k, B, 1.0, z.data(), B, R.data(), k, 0.0, out.data(), k);
+        cblas_dgemm(CblasRowMajor, transpose ? CblasTrans : CblasNoTrans, CblasNoTrans, rows, k, inner, 1.0,
+                    z.data(), B, R.data(), k, 0.0, out.data(), k);
 #else
-        std::fill(out.begin(), out.end(), 0.0);
-        for (int i = 0; i < n; ++i)
-            for (int b = 0; b < B; ++b) {
-                const double v = z[size_t(i) * B + b];
-                if (v == 0) continue;
-                for (int c = 0; c < k; ++c) out[size_t(i) * k + c] += v * R[size_t(b) * k + c];
-            }
+        neo2p::la::multiply(z.data(), R.data(), out.data(), rows, inner, k, transpose);
 #endif
     };
     orth(Z, B, k);
     for (int it = 0; it < 4; ++it) {
-        zTimes(Z, Y);
-#ifdef NEO2P_POST_CBLAS
-        cblas_dgemm(CblasRowMajor, CblasTrans, CblasNoTrans, B, k, n, 1.0, z.data(), B, Y.data(), k, 0.0, Z.data(), k);
-#else
-        std::fill(Z.begin(), Z.end(), 0.0);  // Z = z^T Y
-        for (int i = 0; i < n; ++i)
-            for (int b = 0; b < B; ++b) {
-                const double v = z[size_t(i) * B + b];
-                if (v == 0) continue;
-                for (int c = 0; c < k; ++c) Z[size_t(b) * k + c] += v * Y[size_t(i) * k + c];
-            }
-#endif
+        zTimes(Z, Y, false);
+        zTimes(Y, Z, true);
         orth(Z, B, k);
     }
-    zTimes(Z, Y);
+    zTimes(Z, Y, false);
     for (int i = 0; i < n; ++i) {  // unit vectors: k-means on them is on cosine (correlation-like)
         double nn = 0;
         for (int c = 0; c < k; ++c) nn += Y[size_t(i) * k + c] * Y[size_t(i) * k + c];
