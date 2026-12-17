@@ -358,8 +358,9 @@ void scaleCandidates() {
     require(std::count(d.stat[0].overlap.begin(), d.stat[0].overlap.end(), 1) == 0 &&
             d.stat[2].overlap[0] && d.stat[2].overlap[1] && !d.stat[2].overlap[2], "primary pixels lost");
     const std::vector<double> labels{1., .5, 0., .9, 1., .8};
-    require(::s2p::curation::inRange(d.stat, labels, ::s2p::curation::Prob, .4, 1., 3) == std::vector<int>({1, 2}),
-            "scale filter must retain accepted candidates");
+    require(::s2p::curation::inRange(d.stat, labels, ::s2p::curation::Scale, -15., -15., 0) == std::vector<int>({2}) &&
+            ::s2p::curation::inRange(d.stat, labels, ::s2p::curation::Scale, 15., 15., 1) == std::vector<int>({1}),
+            "scale offsets remain available in the ordinary Cell label groups");
     o.maxOverlap = .19;
     require(merge().stat.size() == 2, "aggregate overlap");
     o.maxOverlap = .5;
