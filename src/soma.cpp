@@ -209,6 +209,10 @@ bool noiseAndMean(const std::vector<float>& mov, SomaEvidence& e, std::vector<fl
             const size_t p = start + j;
             e.samples[p] = n[j];
             e.meanImg[p] = n[j] ? float(sum[j] / n[j]) : 0.f;
+            if (!e.deviation.empty() && n[j] > 1) {
+                const double mean = sum[j] / n[j];
+                e.deviation[p] = float(std::sqrt(std::max(0., square[j] / n[j] - mean * mean)));
+            }
             if (mad[j] > 0) {
                 noise[p] = noiseFromMad(mad[j]);
                 continue;
@@ -882,6 +886,7 @@ bool makeSomaEvidence(const std::vector<float>& mov, int nb, int h, int w, const
         return err = "NeoSoma: invalid diameter, decay or high-pass window", false;
     SomaEvidence e;
     e.height = h, e.width = w, e.bins = nb;
+    if (o.somaWand) e.deviation.resize(size_t(h) * w);
     e.radiusY = std::max(2.0, o.diameter[0] / 2), e.radiusX = std::max(2.0, o.diameter[1] / 2);
     e.decay = o.somaTauBins > 0 ? std::exp(-1 / o.somaTauBins) : 0;
     // At least several decay times in the baseline window, with a centred running mean

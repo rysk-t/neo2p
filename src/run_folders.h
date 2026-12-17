@@ -107,6 +107,12 @@ public:
                 if(kind!=neo2p::RunEntry::Missing||n=="data.bin"||n=="data.bin.new"||n==neo2p::kMovieOrigin||n=="binned.npy"){
                     // Never discard an unrelated directory named after a generated file.
                     if(!neo2p::checkRunFile(p.aside/n,err_))return false;
+                }else if(n=="mov.npy"){
+                    // An earlier run's movie is not this run's signal (as data.bin): not carried over. A folder of
+                    // that name is not the program's and is.
+                    neo2p::RunEntry old;
+                    if(!neo2p::inspectRunEntry(p.aside/n,old,err_))return false;
+                    if(old!=neo2p::RunEntry::File)p.carry.push_back(n);
                 }else p.carry.push_back(n);
             }
         }

@@ -57,6 +57,9 @@ PresetSettings jgcamp7fSettings();
 
 // suite2p's bin size (int(max(1, nframes // nbins, round(tau * fs)))), or given when > 0; at most T.
 int suite2pBinSize(int T, int nbins, double tau, double fs, int given);
+// The CNN was trained with one-second bins. Respect explicit bins and the run's bin budget.
+int detectionBinSize(DetectMethod method, int T, int nbins, double tau, double fs, int given);
+inline constexpr char cnnOptimizeError[] = "neoSoma CNN has fixed detection settings. Run without Auto-optimize.";
 // The bins of that size there are room for, at most nbins (at least 1).
 int binCount(int T, int nbins, int bin);
 

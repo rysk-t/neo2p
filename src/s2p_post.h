@@ -27,6 +27,8 @@ namespace s2p::post {
 
 // Shared by Post-process and headless verification; source supplies corrected,
 // unfiltered frames. Uses the GUI's weighted ROI / per-pixel Pearson statistic.
+// The planes the post-process window asks for at most (kMaxPlanes * kMaxChannels: every plane a recording can have).
+inline constexpr int kCorrelationPlanes = 64;
 bool correlationMap(const Source& src,const RoiStat& roi,int seedPlane,
     std::vector<std::vector<float>>& maps,int& frames,std::string& err,
     const std::atomic<bool>& cancel,Progress* progress=nullptr,int planeLimit=1024,int threads=0);
@@ -134,6 +136,7 @@ struct Table {
     std::vector<float> values;                // rows x T, the signal (scaled as asked)
     std::vector<std::pair<int, int>> groups;  // each set's first row and plane (-1: the planes mixed)
     int maxSet = 0;                           // the most rows ordered together
+    bool truncated = false;                   // rows were left out at Selection::maxRows
 };
 // The table of the planes' traces (planes: loaded results; o.fs is used; T the shortest plane's frames). The signal is
 // made before the plane means and the order, the scale last.

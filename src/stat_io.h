@@ -15,8 +15,14 @@
 
 namespace neo2p {
 
+// Detector settings are repeated at the top level and in ops.detect for replay.
+nlohmann::json detectJson(const DetectOptions& options);
+void addCnnMetadata(nlohmann::json& metadata, const DetectOptions& options, const DetectOutput& result);
+std::string cnnReport(const CnnRun& run);
+
 // Record the model even when another classifier supplies the initial Cell labels.
-void addSomaMetadata(nlohmann::json& metadata, SomaPolarity used, const std::vector<uint8_t>& frameRead = {});
+void addSomaMetadata(nlohmann::json& metadata, const DetectOptions& options, const DetectOutput& result,
+                     const std::vector<uint8_t>& frameRead = {});
 
 // Every ROI's roughness and solidity (RoiStat) from its pixels, the pixels umY x umX µm (1 x 1: unknown); only those
 // not computed yet unless all.

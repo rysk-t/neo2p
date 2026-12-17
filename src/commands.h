@@ -13,6 +13,12 @@
 //   --run PATH OUTDIR [options]   neo2p's pipeline (runCheck, pipeline.h): one read, then the cells
 //   --detect BINNED.npy OUTDIR [options]          the detection alone (detectCheck)
 //   --extract STAT.json MOVIE OUTDIR [options]    stage 3 from the ROIs on, over a registered movie (extractCheck)
+//   --info PATH [OUT.json] [options]              what a recording is, as JSON (infoCheck)
+//   --frames PATH OUT.npy [options]               a recording's frames as a .npy (framesCheck)
+//   --deconvolve F.npy FNEU.npy OUTDIR [options]  the spikes of traces (deconvolveCheck)
+//   --post-run RESULTS [SPEC.json] OUT            a finished run's post-process table (postCheck)
+//   --corr-map PATH OUT.npy --from RUNDIR --roi I a ROI's correlation map over a finished run's frames (corrMapCheck)
+//   --cluster-map TRACES.npy OUT.json [options]   traces' rows grouped, as the Cluster map groups them (clusterMapCheck)
 //   --scan-estimate PATH OUTDIR [--frames N] [--tiff-count N] [--uniform] [--z N] [--scan-kernel short|long]   experimental raw scan diagnostics only
 //   --denoise-test IN OUTDIR [--method none|wiener|mp-hard|optimal] [--image H,W] [--valid mask.npy]
 //       [--patch N] [--stride N] [--chunk N] [--overlap N] [--pairs N] [--threads N] [--bin N]
@@ -113,12 +119,16 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 //     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
 //     [--data-bin] [--rois FILE] [--threads N] [--no-cells] [--denoise|--no-denoise] [--high-pass N] [--diameter D] [--spatial-scale N] [--optimize]
 //     [--threshold S] [--connected] [--classifier FILE] [--preset rcamp3|jgcamp7f] [--min-size UM] [--auto] [--planes-by-frame N]
-//     [--detector suite2p|lccd|hybrid|neosoma] [--lccd-threshold Z] [--soma-threshold Z] [--soma-polarity auto|bright|dark|both]
+//     [--detector suite2p|lccd|hybrid|neosoma|neosoma-cnn] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--lccd-threshold Z] [--soma-threshold Z] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
 // neoSoma is the default. LCCD finds active somas in time blocks, and Hybrid adds distinct LCCD masks to the Suite2p results.
 // neoSoma uses anatomy, pooled activity and coherent rings. Auto switches to radial contours on dark-dominant images.
 // LCCD and neoSoma thresholds default to 3.5. neoSoma uses diameter (outer size) and tau/bin duration.
+// --classifier builtin:neosoma-cnn includes extra candidates for trace classification on CNN runs.
+// --[no-]soma-multiscale for --run and --detect: search +/-15% soma diameter for additional
+// review candidates with neoSoma or neoSoma CNN (on by default).
 // --classifier builtin:neosoma selects the default Neurofinder model for neoSoma detections.
-// --optimize searches the selected detector:
+// neoSoma CNN (Beta) refines near-circular masks by default. Auto tries OpenCL and falls back to CPU.
+// --optimize searches the selected detector (except neoSoma CNN):
 // --optimize-trials N (at most N trials per detector, the current settings first; 0, the default: all), --optimize-bins N
 // (at most N bins searched, 2 or more, a contiguous run from the middle; 1000 by default, 0: all).
 //     [--join PATH2 [--join PATH3 ...]] [--depth N]
@@ -130,6 +140,9 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 //     [--denoise-scope detect|extract|both|none (signal = both)] (--filter-scope alias; methods/explicit filters/PCA denoise are mutually exclusive)
 //     [--preprocess none|recommended] (phase-only auto + time Gaussian sigma=1, detect scope)
 //     [--extract-raw [adjoint|nearest|none]] (adjoint when specified alone; off by default)
+//     [--progress] for a program that drives neo2p (the Python package): the stage and its count as lines on stderr,
+//     @neo2p-progress {"done":N,"stage":"...","total":N} (total 0: not known), and the line "cancel" on stdin stops
+//     the run as the window's Cancel does (run.txt ends with Canceled, exit code 1)
 //     (; 2026-11-03 as the earlier viewer's --s2p; 2026-11-10 its sessions and data.bin): the recording PATH opens
 // to (--planes-by-frame: as --export's), its planes read once (neo2p::runPipeline). PATH a folder of recordings (not one
 // recording folder): those down to --depth N folders (1), in path order, joined into one session (session.h), as
@@ -143,25 +156,69 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 // when not given; --threshold, threshold_scaling 1; --high-pass; --denoise, PCA blocks of 64 px; --margins left out
 // besides the motion's crop; --detect-area, a polygon as fractions of the image, more than one: their union, ROIs looked
 // for inside it only), or the ROIs given (--rois, neo2p::loadRois), their F / Fneu from the recording read again,
-// spks (OASIS, tau), iscell (--classifier FILE, builtin:suite2p or builtin:neosoma).
+// spks (OASIS, tau), iscell (--classifier FILE, builtin:suite2p, builtin:neosoma or builtin:neosoma-cnn).
 // --preset rcamp3|jgcamp7f: the RCaMP3 or jGCaMP7f settings (rcamp3Preset, jgcamp7fPreset; later options override it);
 // --min-size UM: smaller ROIs made not cells (markSmall); --auto: diameter, spatial_scale and min_size from the cells'
 // size in the mean of 200 frames. OUTDIR/run.txt says what was done (or the error).
 int runCheck(const std::filesystem::path& path, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
 // --detect BINNED.npy OUTDIR [--image Ly,Lx] [--crop y0,x0] [--diameter D] [--spatial-scale N] [--threshold S]
-//     [--detector suite2p|neosoma] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-polarity auto|bright|dark|both]
+//     [--detector suite2p|neosoma|neosoma-cnn] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--cnn-extra-candidates] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
 // [--noise-reference RAW_BINNED.npy [--noise-floor R | --noise-floor-quantile Q]] [--noise-diagnostics 1]
 // [--threads N]: detection alone on a binned movie (nb x Lyc x Lxc float32, cropped at y0, x0 of an Ly x Lx
 // image): OUTDIR/stat.json, stat.npy, detect.json (sparsery's Vmax, ihop, Vsplit, the scale and its vote), run.txt.
 int detectCheck(const std::filesystem::path& binned, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
-// --extract STAT.json MOVIE OUTDIR --fs HZ --tau S [--image Ly,Lx] [--classifier FILE|builtin:suite2p|builtin:neosoma] [--threads N]
-// builtin:neosoma requires scored stat.json. Stage 3 from the
+// --extract STAT.json MOVIE OUTDIR --fs HZ --tau S [--image Ly,Lx] [--classifier FILE|builtin:suite2p|builtin:neosoma|builtin:neosoma-cnn] [--threads N]
+// The two neoSoma classifiers require the corresponding scores in stat.json. Stage 3 from the
 // ROIs on (cells.h) over a registered movie: a .npy (T x Ly x Lx, int16 or float32) or a raw int16 file (suite2p's
 // data.bin; --image needed): OUTDIR/F, Fneu, spks, iscell, stat (.npy; stat.json), run.txt.
 int extractCheck(const std::filesystem::path& statFile, const std::filesystem::path& movie, const std::filesystem::path& outDir,
                  int argc, wchar_t** argv, int first);
+// --extract STAT.json PATH OUTDIR --from RUNDIR [--plane K] [--join PATH ...] --fs HZ --tau S [--classifier ...] [--threads N]
+// The same from the frames a finished run read of its plane K (RUNDIR/plane<K>/), read again from PATH - the run's
+// recording(s) - as that run's own extraction read them (openResultSignal): the traces --run gives those ROIs. A movie
+// file (data.bin, mov.npy) holds a value at the pixels the motion correction brought in from outside the frame, which
+// --run leaves out, so that over such a file the ROIs near the frame's edge get another Fneu.
+int extractRunCheck(const std::filesystem::path& statFile, const std::filesystem::path& path, const std::filesystem::path& outDir,
+                    int argc, wchar_t** argv, int first);
+
+// For a program that reads a recording itself (the Python package; recording_read.h). Their errors go to stderr, a
+// line saying what was written to stdout; PATH is --run's (a recording, or a folder's recordings down to --depth N),
+// with --join PATH and --planes-by-frame N as --run's. One recording by itself may be a Z stack or a single image.
+//
+// --info PATH [OUT.json]: the recording's description as JSON, to OUT.json or stdout (recordingInfo: T, Z, H, W, the
+//     planes, the recordings joined, fs, the pixel size, value_shift, the filled blocks).
+int infoCheck(const std::filesystem::path& path, int argc, wchar_t** argv, int first);
+// --frames PATH OUT.npy [--plane K] [--z Z] [--t A:B[:STEP]] [--valid VALID.npy] [--from OUTDIR] [--progress]: the frames A up to B
+//     (all without --t; A or B left out: the start, the end) of plane K (--info's index; 0) at Z step Z (0) as int16,
+//     n x H x W: the values neo2p reads, not motion-corrected (writeFrames). A frame that is not there is zeros;
+//     --valid: a uint8 vector saying which are there. --progress as --run's (the stage is "Frames").
+//     --from OUTDIR: instead the frames a finished run read of its plane K (OUTDIR/plane<K>/), motion-corrected: read
+//     again from PATH - the run's recording(s), with --join as the run had them - with the scan correction, motion
+//     table, x binning and alignment the run kept, no filters (writeResultFrames): Ly x Lx, as mov.npy has them.
+int framesCheck(const std::filesystem::path& path, const std::filesystem::path& out, int argc, wchar_t** argv, int first);
+// --deconvolve F.npy FNEU.npy OUTDIR --fs HZ --tau S [--neucoeff C (0.7)] [--win-baseline S (60)] [--sig-baseline N (10)]
+//     [--threads N]: OUTDIR/spks.npy from traces (float32, ROIs x frames), as --run and --extract make it from theirs
+//     (deconvolveFiles).
+int deconvolveCheck(const std::filesystem::path& F, const std::filesystem::path& Fneu, const std::filesystem::path& outDir,
+                    int argc, wchar_t** argv, int first);
+// --post-run RESULTS [SPEC.json] OUT: the post-process table of the run in RESULTS (the folder holding plane<k>/), as
+//     neo2p-view --post-run and the post-process window's export make it (s2pview::postHeadless, the spec's keys:
+//     s2p::post::fromJson): OUT/traces.npy (float32, rows x frames), rows.csv, settings.json; "csv": true in the spec
+//     for traces.csv too. RESULTS is read only. In the spec "plane" is an index into the planes there in order, not
+//     a plane's number; settings.json says "rows_truncated": true when rows were left out at the table's limit.
+int postCheck(const std::filesystem::path& results, int argc, wchar_t** argv, int first);
+// --corr-map PATH OUT.npy --from RUNDIR --roi I [--plane K] [--stat STAT.json] [--info INFO.json] [--data-bin]
+//     [--join PATH]... [--depth N] [--threads N] [--progress]: the correlation map of ROI I of plane K (0) of the run in
+//     RUNDIR, every plane of the recording PATH (the run's) against the ROI's trace (writeCorrelationMap). The ROI is
+//     the I-th of STAT.json (the run's plane<K>/stat.json when not given). --data-bin: read the run's data.bin when the
+//     recording is not there. --progress as --frames'.
+int corrMapCheck(const std::filesystem::path& path, const std::filesystem::path& out, int argc, wchar_t** argv, int first);
+// --cluster-map TRACES.npy OUT.json [--method kmeans|rastermap] [--clusters K]: the rows of TRACES (float32, rows x
+//     frames) grouped as the post-process window's Cluster map groups them: OUT.json with each row's label and
+//     position (clusterMapFile).
+int clusterMapCheck(const std::filesystem::path& traces, const std::filesystem::path& out, int argc, wchar_t** argv, int first);
 
 // argv[1] one of the commands above: runs it, its exit code in code, true; else false (nothing done).
 bool runCommand(int argc, wchar_t** argv, const RigAxes& rigAxes, int& code);

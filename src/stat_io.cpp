@@ -2,6 +2,10 @@
 // Copyright (C) 2026 rysk-t. SPDX-License-Identifier: GPL-3.0-only (LICENSE; third parties: NOTICE.md).
 
 #include "stat_io.h"
+#include "extract.h"
+#include "cnn/fit.h"
+#include "cnn/cell_fit.h"
+#include "lccd.h"
 #include "finite_bits.h"
 #include "soma_model.h"
 #include "shape.h"
@@ -21,8 +25,82 @@ namespace neo2p {
 namespace fs = std::filesystem;
 using nlohmann::json;
 
-void addSomaMetadata(json& metadata, SomaPolarity used, const std::vector<uint8_t>& frameRead) {
-    metadata["soma_polarity_used"] = somaPolarityName(used);
+json detectJson(const DetectOptions& d) {
+    json result = {{"diameter", {d.diameter[0], d.diameter[1]}}, {"high_pass", d.highpassTime},     {"threshold_scaling", d.thresholdScaling},
+            {"max_rois", d.maxRois},                      {"spatial_hp_detect", d.highpassNeuropil}, {"spatial_scale", d.spatialScale},
+            {"max_overlap", d.maxOverlap},                {"soma_crop", d.somaCrop},             {"connected", d.connected},
+            {"npix_norm_min", d.npixNormMin},             {"npix_norm_max", d.npixNormMax}};
+    if (usesLccd(d.method)) {
+        result["detector"] = detectMethodName(d.method);
+        result["lccd_threshold"] = d.lccdThreshold;
+        result["lccd_radius"] = lccdRadiusPx(d);
+    }
+    if (supportsSomaScales(d.method)) result["soma_multiscale"] = d.somaMultiScale;
+    if (d.method == DetectMethod::NeoSoma) {
+        result["detector"] = detectMethodName(d.method);
+        result["soma_threshold"] = d.somaThreshold;
+        result["soma_polarity"] = neo2p::somaPolarityName(d.somaPolarity);
+        result["soma_dark_cores"] = d.somaPolarity == neo2p::SomaPolarity::Both;
+        result["soma_tau_bins"] = d.somaTauBins;
+        result["soma_wand"] = d.somaWand;
+        result["soma_wand_grow"] = d.somaWand && d.somaWandGrow;
+        result["soma_crop"] = false;
+    }
+    if (d.method == DetectMethod::NeoSomaCnn) {
+        result["detector"] = detectMethodName(d.method);
+        result["cnn_device"] = cnnDeviceName(d.cnnDevice);
+        result["cnn_wand"] = d.cnnWand;
+        result["cnn_extra_candidates"] = d.cnnExtraCandidates;
+        result["soma_crop"] = result["connected"] = false;
+    }
+    return result;
+}
+
+static void addScaleMetadata(json& metadata, const DetectOptions& options, const DetectOutput& result) {
+    metadata["soma_multiscale"] = options.somaMultiScale;
+    if (options.somaMultiScale)
+        metadata["soma_scale_candidates"] = {{"smaller", result.scaleCandidates[0]}, {"larger", result.scaleCandidates[1]}};
+}
+
+void addCnnMetadata(json& metadata, const DetectOptions& options, const DetectOutput& result) {
+    const auto& run = result.cnn;
+    addScaleMetadata(metadata, options, result);
+    if (!run.scaleBackends[0].empty()) metadata["cnn_scale_backends"] = run.scaleBackends;
+    metadata["detector"] = detectMethodName(options.method);
+    metadata["cnn_device"] = cnnDeviceName(options.cnnDevice);
+    metadata["cnn_backend"] = run.backend;
+    metadata["cnn_wand"] = options.cnnWand;
+    metadata["cnn_wand_changed"] = run.refined;
+    metadata["cnn_extra_candidates"] = options.cnnExtraCandidates;
+    if (result.scaleCandidates[0] + result.scaleCandidates[1] > 0 &&
+        metadata.contains("classifier") && metadata.value("classifier", std::string{}).empty())
+        metadata["cnn_review_model"] = cnn::cell_fit::id;
+    if (metadata.value("classifier", std::string{}) == kCnnClassifier) {
+        metadata["cnn_classifier_model"] = cnn::cell_fit::id;
+        metadata["cnn_classifier_cut"] = cnn::cell_fit::threshold;
+    }
+    metadata["cnn_model"] = cnn::fit::id;
+    metadata["cnn_peak_count"] = run.peaks;
+    metadata["cnn_peak_limit_reached"] = false;  // Legacy field for readers of capped results.
+    metadata["cnn_counts"] = run.counts;
+    if (!run.fallback.empty()) metadata["cnn_fallback"] = run.fallback;
+}
+
+std::string cnnReport(const CnnRun& run) {
+    std::string text = "neoSoma CNN (Beta), " + run.backend;
+    if (!run.fallback.empty()) text += " (GPU unavailable: " + run.fallback + ")";
+    if (run.refined) text += ", Wand refined " + std::to_string(run.refined) + " masks";
+    text += ", " + std::to_string(run.peaks) + " candidate peaks";
+    return text;
+}
+
+void addSomaMetadata(json& metadata, const DetectOptions& options, const DetectOutput& result,
+                     const std::vector<uint8_t>& frameRead) {
+    addScaleMetadata(metadata, options, result);
+    metadata["soma_polarity_used"] = somaPolarityName(result.somaPolarityUsed);
+    metadata["soma_wand"] = options.somaWand;
+    metadata["soma_wand_grow"] = options.somaWand && options.somaWandGrow;
+    metadata["soma_wand_changed"] = result.somaRefined;
     metadata["soma_score_model"] = soma_model::identifier;
     metadata["soma_score_default_cut"] = soma_model::threshold;
     // A joint read may fail because a different plane is missing. An empty array explicitly
@@ -200,7 +278,9 @@ bool writeStatJson(const fs::path& file, const std::vector<RoiStat>& stat, std::
                      {"solidity", s.solidity},
                      {"manual", s.manual}});
         if (!s.type.empty()) a.back()["type"] = s.type;  // 
+        if (s.somaDiameterOffset) a.back()["soma_diameter_offset_pct"] = s.somaDiameterOffset;
         if (!s.somaOutlineExtra.empty()) a.back()["soma_outline_extra"] = s.somaOutlineExtra;
+        if (core::finiteBits(s.cnnScore) && s.cnnScore >= 0 && s.cnnScore <= 1) a.back()["cnn_score"] = s.cnnScore;
         if (core::finiteBits(s.somaScore) && s.somaScore >= 0 && s.somaScore <= 1) a.back()["soma_score"] = s.somaScore;
         if (core::finiteBits(s.somaMotionR2) && s.somaMotionR2 >= 0 && s.somaMotionR2 <= 1)
             a.back()["soma_motion_r2"] = s.somaMotionR2;
@@ -238,7 +318,13 @@ bool readStatJson(const fs::path& file, std::vector<RoiStat>& stat, std::string&
             s.npixNorm = float(num("npix_norm", 0.0)), s.npixNormNoCrop = float(num("npix_norm_no_crop", 0.0));
             s.snr = float(num("snr", 0.0)), s.skew = float(num("skew", 0.0)), s.std = float(num("std", 0.0));
             s.manual = q.value("manual", false);
+            if (!s.manual && q.contains("soma_diameter_offset_pct")) {
+                const auto& pct = q.at("soma_diameter_offset_pct");
+                if (pct != 0 && pct != -15 && pct != 15) return err = "stat: invalid soma_diameter_offset_pct", false;
+                s.somaDiameterOffset = pct.get<int>();
+            }
             if (q.contains("soma_outline_extra")) q.at("soma_outline_extra").get_to(s.somaOutlineExtra);
+            s.cnnScore = num("cnn_score", std::numeric_limits<double>::quiet_NaN());
             s.somaScore = num("soma_score", std::numeric_limits<double>::quiet_NaN());
             s.somaMotionR2 = num("soma_motion_r2", std::numeric_limits<double>::quiet_NaN());
             if (q.contains("type") && q["type"].is_string()) s.type = q["type"].get<std::string>();

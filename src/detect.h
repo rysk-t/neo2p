@@ -40,6 +40,8 @@ struct RoiStat {
     // neoSoma's geometric outline can extend beyond the fluorescence mask. Only ypix/xpix/lam
     // enter stats, neuropil exclusion, extraction and Suite2p's stat.npy. Extras are (y,x).
     std::vector<std::array<int, 2>> somaOutlineExtra;
+    double cnnScore = std::numeric_limits<double>::quiet_NaN();   // score for ranking accepted CNN ROIs
+    int somaDiameterOffset = 0;  // percent, -15/+15 for a supplemental ROI, zero for a primary or hand-drawn mask
     double somaScore = std::numeric_limits<double>::quiet_NaN();  // built-in neoSoma, stat.json
     double somaMotionR2 = std::numeric_limits<double>::quiet_NaN();  // review only, stat.json
     double somaReview = std::numeric_limits<double>::quiet_NaN();  // within-plane rank, recomputed on load
@@ -85,7 +87,26 @@ struct RoiStat {
     std::string type;
 };
 
-enum class DetectMethod { Suite2p, Lccd, Hybrid, NeoSoma };
+enum class DetectMethod { Suite2p, Lccd, Hybrid, NeoSoma, NeoSomaCnn };
+
+enum class CnnDevice { Auto, Cpu, Gpu };
+inline const char* cnnDeviceName(CnnDevice device) {
+    switch (device) {
+    case CnnDevice::Auto: return "auto";
+    case CnnDevice::Cpu: return "cpu";
+    case CnnDevice::Gpu: return "gpu";
+    }
+    return "unknown";
+}
+inline bool parseCnnDevice(const std::string& value, CnnDevice& device) {
+    for (const auto mode : {CnnDevice::Auto, CnnDevice::Cpu, CnnDevice::Gpu}) {
+        if (cnnDeviceName(mode) == value) {
+            device = mode;
+            return true;
+        }
+    }
+    return false;
+}
 
 enum class SomaPolarity { Auto, Bright, Dark, Both };
 
@@ -116,6 +137,9 @@ inline bool parseSomaPolarity(const std::string& name, SomaPolarity& mode) {
 
 inline bool usesSuite2p(DetectMethod method) {
     return method == DetectMethod::Suite2p || method == DetectMethod::Hybrid;
+}
+inline bool supportsSomaScales(DetectMethod method) {
+    return method == DetectMethod::NeoSoma || method == DetectMethod::NeoSomaCnn;
 }
 inline bool usesLccd(DetectMethod method) {
     return method == DetectMethod::Lccd || method == DetectMethod::Hybrid;
@@ -157,10 +181,16 @@ struct DetectOptions {
     // Both by default: bright and active cells, then dark contours. Auto (bright unless dark rings dominate) skips the
     // bright branch when it switches, so a field with vessels and shadows can lose almost every cell (v0.9.5).
     SomaPolarity somaPolarity = SomaPolarity::Both;
+    bool somaWand = true;  // refine near-circular neoSoma masks before scoring and extraction
+    bool somaWandGrow = false;  // allow an image-supported outward contour to add extraction pixels
+    bool somaMultiScale = true;  // search both sides of the nominal soma diameter for review candidates
     // The detection's area inside the movie given (DetectRegion::mask: Lyc x Lxc, 1 inside), or null: all of it. Set by
     // the runners from the run's DetectArea, never saved. sparsery takes its movie as 0 outside from the start (no
     // candidate, no ROI pixel there); for every method detectWithMethod drops a ROI whose middle is outside.
     std::shared_ptr<const std::vector<uint8_t>> area;
+    CnnDevice cnnDevice = CnnDevice::Auto;
+    bool cnnExtraCandidates = false;  // derived from the classifier in --run; explicit in --detect
+    bool cnnWand = true;  // refine near-circular CNN masks before fluorescence extraction
     bool somaCovarianceSeeds = false;  // Activity centers from off-scan-line and lag-one covariance.
 };
 
@@ -189,7 +219,18 @@ inline bool inDetectArea(const DetectOptions& o, int y, int x, int ch, int cw) {
     return !o.area || (o.area->size() == size_t(ch) * size_t(cw) && y >= 0 && x >= 0 && y < ch && x < cw && (*o.area)[size_t(y) * size_t(cw) + size_t(x)]);
 }
 
+struct CnnRun {
+    std::string backend, fallback;
+    std::array<std::string, 2> scaleBackends;
+    std::array<int, 8> counts{};
+    int peaks = 0;
+    int refined = 0;  // modified candidates before the shared ROI filters
+};
+
 struct DetectOutput {
+    CnnRun cnn;
+    std::array<int, 2> scaleCandidates{};  // additional ROIs at smaller / larger diameter
+    int somaRefined = 0;  // neoSoma masks changed by Magic wand before final ROI filtering
     SomaPolarity somaPolarityUsed = SomaPolarity::Auto;  // resolved by neoSoma
     std::vector<RoiStat> stat;
     std::vector<float> Vmax, Vsplit;  // per ROI found by sparsery (before roi_stats)

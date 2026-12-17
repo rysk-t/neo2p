@@ -44,6 +44,9 @@ bool isRecording(const std::filesystem::path& path);
 // joined.
 bool openSession(const std::vector<std::filesystem::path>& paths, int planesByFrame, std::vector<Member>& out, std::string& err,
                  bool footersLater = false);  // footersLater: each recording's (Recording::footersLater: the window's)
+// One recording opened by itself to read what is in it (--info, --frames): a Z stack or a single image too, which a
+// session does not take; not a tiling. planesByFrame as openSession's.
+bool openOne(const std::filesystem::path& path, int planesByFrame, Member& out, std::string& err);
 // A recording's frame rate: its frame times (<name>_Timestamp.csv), else the acquisition's session.json volume_rate_hz;
 // 0 if neither. from: which.
 double frameRate(const neo2p::core::vproc::Recording& r, const std::string& name, std::string& from);

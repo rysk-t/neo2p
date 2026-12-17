@@ -38,14 +38,15 @@ static bool hasPlanes(const fs::path& dir) {
     return false;
 }
 
-bool resolveResults(const fs::path& given, fs::path& results, fs::path& folder, std::string& name, std::string& err) {
+bool resolveResults(const fs::path& given, fs::path& results, fs::path& folder, std::string& name, std::string& err,
+                    bool importSuite2p) {
     std::error_code ec;
     fs::path path = given;
     // A suite2p project (suite2p_project.h): its folder, a plane folder of it or a file of one. neo2p's
     // files are put beside suite2p's (made again where suite2p changed its own since), then it is a results folder.
     const auto suite2pProject = [&](const fs::path& p, fs::path& root) {
         std::string report;
-        return neo2p::suite2p::findProject(p, root) && neo2p::suite2p::refresh(root, report, err);
+        return importSuite2p && neo2p::suite2p::findProject(p, root) && neo2p::suite2p::refresh(root, report, err);
     };
     if (fs::path root; suite2pProject(given, root)) path = root;
     else if (!err.empty()) return false;
@@ -138,7 +139,7 @@ bool writePostTable(const fs::path& dir, const s2p::post::Table& t, const std::v
             const s2p::post::TableRow& w = t.rows[size_t(r)];
             const auto& st = planes[size_t(w.plane)].d.stat;
             const std::string type = w.roi >= 0 && w.roi < int(st.size()) ? st[size_t(w.roi)].type : std::string();
-            f << r << "," << planeNo(w.plane) << "," << planes[size_t(w.plane)].d.name << "," << w.roi << "," << (w.cell ? 1 : 0) << ","
+            f << r << "," << planeNo(w.plane) << "," << quoted(planes[size_t(w.plane)].d.name) << "," << w.roi << "," << (w.cell ? 1 : 0) << ","
               << w.n << "," << w.cluster << "," << w.floored << "," << quoted(type) << ",";
             if (std::isfinite(w.coupling)) f << w.coupling;
             f << "\n";
@@ -172,6 +173,7 @@ json postSettings(const s2p::post::Options& o, const s2p::post::Selection& s, co
     j["format"] = "neo2p post-process 2";
     j["results"] = results.u8string();
     j["fs"] = o.fs, j["frames"] = t.T, j["rows"] = t.rows.size();
+    if (t.truncated) j["rows_truncated"] = true;  // (more rows chosen than Selection::maxRows: the rest are not in the table)
     json planesJ = json::array(), groups = json::array(), ev = json::array();
     for (const LoadedPlane& p : planes) planesJ.push_back({{"index", int(&p - planes.data())}, {"plane", p.number}, {"name", p.d.name}, {"rois", p.d.stat.size()}});
     for (const auto& [row, pi] : t.groups) groups.push_back({{"first_row", row}, {"plane", pi >= 0 ? planes[size_t(pi)].number : -1}});
@@ -209,10 +211,10 @@ int fail(const fs::path& out, const std::string& err) {
 }
 }  // namespace
 
-int postHeadless(const fs::path& path, const fs::path& specFile, const fs::path& out) {
+int postHeadless(const fs::path& path, const fs::path& specFile, const fs::path& out, bool readOnly) {
     fs::path results, folder;
     std::string name, err;
-    if (!resolveResults(path, results, folder, name, err)) return fail(out, err);
+    if (!resolveResults(path, results, folder, name, err, !readOnly)) return fail(out, err);
     std::vector<LoadedPlane> planes;
     // any plane that cannot be read fails the table (the window shows the rest; here a plane would go missing unseen)
     if (!loadResults(results, planes, err) || !err.empty()) return fail(out, err);
@@ -235,8 +237,14 @@ int postHeadless(const fs::path& path, const fs::path& specFile, const fs::path&
     SessionAxis axis;
     const bool session = sessionAxis(results, o.fs, axis);  // a session: every recording's events on the joined axis
     const json settings = postSettings(o, s, t, planes, axis.events, results, session ? &axis : nullptr);
-    std::ofstream(out / "settings.json", std::ios::binary) << settings.dump(2) << "\n";
-    std::printf("%zu rows, %d frames -> %s\n", t.rows.size(), t.T, out.u8string().c_str());
+    {  // (checked: one left from an earlier table would be read with this table's traces)
+        std::ofstream f(out / "settings.json", std::ios::binary);
+        f << settings.dump(2) << "\n";
+        f.close();
+        if (!f) return fail(out, "Cannot write: " + (out / "settings.json").u8string());
+    }
+    std::printf("%zu rows, %d frames -> %s%s\n", t.rows.size(), t.T, out.u8string().c_str(),
+                t.truncated ? " (more rows were chosen: the rest left out)" : "");
     return 0;
 }
 

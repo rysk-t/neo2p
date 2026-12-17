@@ -140,12 +140,14 @@ bool sessionAxis(const std::filesystem::path& results, double fs, SessionAxis& o
 // Planes by frame chosen for each of these recordings (n planes, 1 = none): written to each one's _cached as the view's
 // window writes it, so that every later open (the view, the extraction, its results) splits them the same.
 bool setPlanesByFrame(const std::vector<std::filesystem::path>& paths, int n, std::string& err);
+// runSplit >= 1: the Planes by frame of the run whose result is replayed (1: not split), whatever the recording's own
+// choice says now (a run of the command line with --planes-by-frame leaves none beside it); 0: its own choice.
 bool prepare(const std::filesystem::path& path, const Motion& m, s2p::Source& src, std::string& report, std::string& err,
-             const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr);
+             const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr, int runSplit = 0);
 // The same for a session (one path: prepare). The correction is measured over every recording's frames against one
 // reference and kept as _cached\<first>-<last>_<n>_<digest>_session_motion.json beside the first (their own files untouched).
 bool prepareSession(const std::vector<std::filesystem::path>& paths, const Motion& m, s2p::Source& src, std::string& report, std::string& err,
-                    const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr);
+                    const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin = 1, bool* motionFileError = nullptr, int runSplit = 0);
 // Read-only replay of a result's corrected, unfiltered movie. When the recording is offline,
 // correlation requires contiguous planes while playback needs only the selected plane.
 enum class ResultView { Correlation, Movie };
@@ -165,8 +167,9 @@ int runWindow(void* inst, const std::filesystem::path& path, const std::vector<s
 // The extraction results of path: the results folder itself (a plane<k>\ops.json in it), or a recording's Info.outName
 // (else the same in suite2pf..., the name before 2026-11-30; else suite2p when that is neo2p), else the newest session result it was joined into (in the folder of
 // its fellow recordings); folder the recording's folder, name the recording's name (for <name>_frames.csv and events.log).
+// importSuite2p false: a suite2p project is not read in (nothing is written into it: neo2p --post-run, which only reads).
 bool resolveResults(const std::filesystem::path& path, std::filesystem::path& results, std::filesystem::path& folder, std::string& name,
-                    std::string& err);
+                    std::string& err, bool importSuite2p = true);
 struct LoadedPlane {
     std::filesystem::path dir;
     int number = 0;  // its plane<k>
@@ -188,7 +191,9 @@ nlohmann::json postSettings(const s2p::post::Options& o, const s2p::post::Select
                             const std::filesystem::path& results, const SessionAxis* session = nullptr);
 // neo2p-view --post-run PATH SPEC.json OUT: the table as the post-process window makes it, from the spec (s2p::post::fromJson;
 // "csv": true for traces.csv too), into OUT (traces.npy, rows.csv, settings.json; error.txt and exit 1 on failure).
-int postHeadless(const std::filesystem::path& path, const std::filesystem::path& spec, const std::filesystem::path& out);
+// readOnly: nothing is written into the results (a suite2p project among them is read as it was last read in).
+int postHeadless(const std::filesystem::path& path, const std::filesystem::path& spec, const std::filesystem::path& out,
+                 bool readOnly = false);
 // neo2p-view --curate PATH SPEC.json [REPORT.json]: the curation's changes, in order: {"ops": [{"op": "label", "plane": K,
 // "rois": [...], "cell": true|false}, {"op": "remove", "plane": K, "rois": [...]}, {"op": "stats", "plane": K}]}
 // (label: iscell.npy; remove: out of every file, the run's files kept in plane<k>\detected\ the first time, later ROI

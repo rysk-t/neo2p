@@ -14,7 +14,7 @@ std::array<BlockPoolWeights,2> blockPoolingSparse(int nx,int ny){
     const int nb=nx*ny;
     // exp(-28^2) rounds to zero in double. Skip only those zero terms,
     // preserving the old column sum's increasing row/column order exactly.
-    constexpr int radius=27,side=2*radius+1;
+    static constexpr int radius=27,side=2*radius+1;
     static const auto gaussian=[] {
         std::array<double,side*side> values;
         for(int y=-radius;y<=radius;++y)for(int x=-radius;x<=radius;++x)

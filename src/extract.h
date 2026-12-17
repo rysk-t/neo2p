@@ -75,6 +75,8 @@ std::vector<float> oasis(const std::vector<float>& F, int n, int T, double tau, 
 // Classifier::load when given this name instead of a file; defaultClassifier gives it when no file is found.
 inline constexpr const char* kBuiltinClassifier = "builtin:suite2p";
 inline constexpr const char* kSomaClassifier = "builtin:neosoma";
+// This head also needs F and Fneu. cellsAndSave dispatches it after trace extraction.
+inline constexpr const char* kCnnClassifier = "builtin:neosoma-cnn";
 
 // The neoSoma score is a ranking score learned with a balanced class prior, not an
 // absolute probability that a biological cell exists. The decision threshold is fixed.

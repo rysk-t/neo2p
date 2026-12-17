@@ -214,7 +214,8 @@ void refine(const std::vector<float>& movie, const SomaEvidence& e, const Field&
 
 // A second pass gives undersized native ROIs an outline for display and geometric
 // matching only. This growth is never added to the fluorescence or neuropil masks.
-void expand(const Field& f, const DetectOptions& o, size_t nativeCount, std::vector<RoiStat>& rows, Stop cancel) {
+void expand(const Field& f, const DetectOptions& o, size_t nativeCount, std::vector<RoiStat>& rows, Stop cancel,
+            const std::vector<uint8_t>& refined) {
     std::vector<uint8_t> used(f.size());
     for (const auto& r : rows)
         for (auto p : pixels(r, f))
@@ -222,7 +223,7 @@ void expand(const Field& f, const DetectOptions& o, size_t nativeCount, std::vec
     for (size_t i = 0; i < nativeCount; ++i) {
         if (stopped(cancel)) return;
         auto& r = rows[i];
-        if (r.ypix.size() >= f.area(.8)) continue;
+        if ((!refined.empty() && refined[i]) || r.ypix.size() >= f.area(.8)) continue;
         const auto center = centroid(r);
         const double cy = center[0], cx = center[1];
         auto queue = pixels(r, f);

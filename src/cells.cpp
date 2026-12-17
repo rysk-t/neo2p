@@ -3,8 +3,11 @@
 // Writes the files suite2p 1.1 writes (F.npy, stat.npy, ...); the computations are the suite2p port in detect.* and extract.*.
 
 #include "cells.h"
+#include "cnn/classifier.h"
+#include "cnn/cell_fit.h"
 #include "finite_bits.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "npy.h"
@@ -24,7 +27,10 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
     for(const auto* f:{L"F.npy",L"Fneu.npy",L"spks.npy",L"stat.npy",L"stat.json",L"iscell.npy"})
         if(!checkRunFile(outDir/f,err))return false;
     Classifier cls;
-    if (!classifier.empty() && !cls.load(classifier, err, false)) return false;
+    const bool cnnCells = classifier == kCnnClassifier;
+    if (cnnCells) {
+        if (!cnn::validCandidates(stat, err)) return false;
+    } else if (!classifier.empty() && !cls.load(classifier, err, false)) return false;
     if (cls.usesSoma)
         for (const auto& roi : stat)
             if (!core::finiteBits(roi.somaScore) || roi.somaScore < 0 || roi.somaScore > 1)
@@ -39,7 +45,34 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
     const int n = int(stat.size());
     out.spks = deconvolveTraces(out.F, out.Fneu, T, o, stat);
     const auto t2 = std::chrono::steady_clock::now();
-    if (!classifier.empty()) out.iscell = cls.run(stat);
+    if (cnnCells) {
+        if (!cnn::classifyCells(stat, out.F, out.Fneu, T, out.iscell, err)) return false;
+        report += fmt("neoSoma CNN classifier %s, cut %.2f\n", cnn::cell_fit::id, cnn::cell_fit::threshold);
+    } else if (!classifier.empty()) out.iscell = cls.run(stat);
+    const auto extra = std::count_if(stat.begin(), stat.end(), [](const RoiStat& r) { return r.somaDiameterOffset != 0; });
+    if (extra) {
+        // A new diameter is a suggestion for review. Give it a priority, but
+        // never promote it just because a classifier exceeds its usual cut.
+        if (out.iscell.empty()) {
+            const double unknown = std::numeric_limits<double>::quiet_NaN();
+            out.iscell.assign(2 * stat.size(), unknown);
+            std::string unused;
+            if (cnn::validCandidates(stat, unused)) {
+                if (!cnn::classifyCells(stat, out.F, out.Fneu, T, out.iscell, err)) return false;
+                report += fmt("neoSoma CNN review scores %s for additional diameters only\n", cnn::cell_fit::id);
+            } else {
+                for (size_t i = 0; i < stat.size(); ++i) out.iscell[2 * i + 1] = stat[i].somaScore;
+            }
+            for (size_t i = 0; i < stat.size(); ++i) {
+                if (stat[i].somaDiameterOffset) continue;
+                out.iscell[2 * i] = 1.;
+                out.iscell[2 * i + 1] = unknown;
+            }
+        }
+        for (size_t i = 0; i < stat.size(); ++i)
+            if (stat[i].somaDiameterOffset) out.iscell[2 * i] = 0.;
+        report += fmt("Additional soma diameter candidates: %d (initially Not a cell)\n", int(extra));
+    }
     out.extractSeconds = std::chrono::duration<double>(t1 - t0).count(), out.deconvSeconds = std::chrono::duration<double>(t2 - t1).count();
     std::error_code ec;
     fs::create_directories(ioPath(outDir,48), ec);

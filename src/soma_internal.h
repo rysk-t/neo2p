@@ -111,6 +111,10 @@ inline RoiStat uniform(const Field& f, const std::vector<size_t>& mask) {
 }
 void refine(const std::vector<float>& movie, const SomaEvidence& e, const Field& f, const DetectOptions& o,
             const std::vector<SomaDetectionSeed>& seeds, std::vector<RoiStat>& rows, ThreadPool& pool, Stop cancel);
-void expand(const Field& f, const DetectOptions& o, size_t nativeCount, std::vector<RoiStat>& rows, Stop cancel);
+// Crop-relative masks. The change flags also keep display-only growth from undoing a refined edge.
+int refineWand(const SomaEvidence& e, const Field& f, const DetectOptions& o, std::vector<RoiStat>& rows,
+               std::vector<uint8_t>& changed, ThreadPool& pool, Stop cancel);
+void expand(const Field& f, const DetectOptions& o, size_t nativeCount, std::vector<RoiStat>& rows, Stop cancel,
+            const std::vector<uint8_t>& refined = {});
 
 } // namespace neo2p::soma

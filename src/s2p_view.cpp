@@ -117,13 +117,13 @@ std::string fmt(const char* f, ...) {
 
 std::string u8(const fs::path& p) { return p.u8string(); }
 
-bool openForS2p(const fs::path& path, Recording& r, Entry& e, std::string& err) {
+bool openForS2p(const fs::path& path, Recording& r, Entry& e, std::string& err, int planesByFrame = 0) {
     std::vector<Entry> list;
     int pick = 0;
     if (!openRecording(path, list, pick, err)) return false;
     e = list[size_t(pick)];
     if (e.mosaic) return err = "Cannot use on mosaic/tiling recordings", false;
-    if (!openEntry(r, e, err)) return false;
+    if (!openEntry(r, e, err, planesByFrame)) return false;
     if (r.T < 2 || r.Z != 1) return err = "Only time-lapse recordings (Z = 1, >= 2 frames) are supported", false;
     return true;
 }
@@ -524,12 +524,13 @@ std::mutex g_keptLock;
 std::map<std::pair<std::wstring, int>, Kept> g_kept;
 
 // path as opened (split 0: with its own choice; n > 1: without one of its own, split into n), from those kept or opened now.
-bool memberOf(const fs::path& path, int split, Member& m, std::string& err) {
+// given: the recording opened with `split` (>= 1) whatever its own choice says (a result's run, replayed).
+bool memberOf(const fs::path& path, int split, Member& m, std::string& err, bool given = false) {
     std::error_code ec;
     const bool file = fs::is_regular_file(path, ec) && isCameraFile(path);
     const uintmax_t size = file ? fs::file_size(path, ec) : 0;
     const fs::file_time_type time = file ? fs::last_write_time(path, ec) : fs::file_time_type{};
-    const std::pair<std::wstring, int> key{path.wstring(), split};
+    const std::pair<std::wstring, int> key{path.wstring(), given ? -split : split};
     if (file) {
         std::lock_guard<std::mutex> g(g_keptLock);
         const auto it = g_kept.find(key);
@@ -545,9 +546,9 @@ bool memberOf(const fs::path& path, int split, Member& m, std::string& err) {
         }
     }
     m.r = std::make_shared<Recording>();
-    if (!openForS2p(path, *m.r, m.e, err)) return false;
+    if (!openForS2p(path, *m.r, m.e, err, given ? split : 0)) return false;
     m.name = sessionName(m.e);
-    if (split > 1) {
+    if (split > 1 && !given) {
         if (m.r->framesPerCycle > 1) return err = m.name + ": Planes by frame changed mid-way", false;  // (chosen since it was looked at)
         std::string e2;
         if (!m.r->splitFrames(split, e2)) return err = m.name + ": " + e2, false;
@@ -573,14 +574,16 @@ void keepOnlyKept(const std::vector<fs::path>& paths) {
 }
 
 // The members opened, each checked against the first (a session joins only what can be one movie).
-bool openMembers(const std::vector<fs::path>& paths, std::vector<Member>& out, std::string& err) {
+// runSplit >= 1: the Planes by frame of the run whose result is replayed (1: not split), for every recording whatever
+// its own choice says now; 0: each recording's own choice.
+bool openMembers(const std::vector<fs::path>& paths, std::vector<Member>& out, std::string& err, int runSplit = 0) {
     out.clear();
     if (paths.empty()) return err = "No recordings", false;
     std::vector<Member> opened;
     int split = 1;  // the first Planes by frame choice among them
     for (const fs::path& p : paths) {
         Member m;
-        if (!memberOf(p, 0, m, err)) return err = (paths.size() > 1 ? u8(p) + ": " : std::string()) + err, false;
+        if (!memberOf(p, std::max(0, runSplit), m, err, runSplit >= 1)) return err = (paths.size() > 1 ? u8(p) + ": " : std::string()) + err, false;
         if (split <= 1) split = m.r->framesPerCycle;
         opened.push_back(std::move(m));
     }
@@ -594,7 +597,7 @@ bool openMembers(const std::vector<fs::path>& paths, std::vector<Member>& out, s
         // A recording whose choice is written down as 1 (chosen and taken back in the window) has chosen: it is not
         // split for the others; the check below says the two differ.
         std::error_code ec2;
-        const bool chose = m.r->framesPerCycle > 1 || fs::exists(planesByFrameFile(*m.r, m.e), ec2);
+        const bool chose = runSplit >= 1 || m.r->framesPerCycle > 1 || fs::exists(planesByFrameFile(*m.r, m.e), ec2);
         if (split > 1 && !chose && !memberOf(paths[i], split, m, err)) return false;
         m.t0 = t0;
         t0 += m.r->T;
@@ -677,11 +680,11 @@ std::vector<std::pair<fs::path, std::vector<fs::path>>> sessionResultsIn(const f
 }  // namespace
 
 bool prepare(const fs::path& path, const Motion& mc, s2p::Source& src, std::string& report, std::string& err, const std::atomic<bool>& cancel,
-             s2p::Progress* progress, int xbin, bool* motionFileError) {
+             s2p::Progress* progress, int xbin, bool* motionFileError, int runSplit) {
     if (motionFileError) *motionFileError = false;
     if (progress) progress->set("Opening the recording", 0);  // (said while it is read: slow from a file server)
     std::vector<Member> members;
-    if (!openMembers({path}, members, err)) return false;
+    if (!openMembers({path}, members, err, runSplit)) return false;
     const Member& m = members[0];
     const fs::path from = mc.mode == Motion::kFile && !mc.file.empty() ? mc.file : motionCacheFile(*m.r,m.e.name);
     return prepareMembers(members, from, motionCacheFile(*m.r,m.e.name,{},true), mc, src, report, err, cancel, progress, xbin,
@@ -689,15 +692,15 @@ bool prepare(const fs::path& path, const Motion& mc, s2p::Source& src, std::stri
 }
 
 bool prepareSession(const std::vector<fs::path>& paths, const Motion& mc, s2p::Source& src, std::string& report, std::string& err,
-                    const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin, bool* motionFileError) {
+                    const std::atomic<bool>& cancel, s2p::Progress* progress, int xbin, bool* motionFileError, int runSplit) {
     if (motionFileError) *motionFileError = false;
     if (progress) progress->set("Opening the recording", 0);  // (said while it is read: slow from a file server)
     // A failure on the way (memory for the frames, which the motion pass's workers now pass on: review 2026-11-26) as
     // this job's error, not the end of the viewer.
     try {
-        if (paths.size() == 1) return prepare(paths[0], mc, src, report, err, cancel, progress, xbin, motionFileError);
+        if (paths.size() == 1) return prepare(paths[0], mc, src, report, err, cancel, progress, xbin, motionFileError, runSplit);
         std::vector<Member> members;
-        if (!openMembers(paths, members, err)) return false;
+        if (!openMembers(paths, members, err, runSplit)) return false;
         // The session's correction in the first recording's _cached (each recording's own _motion.json is not touched)
         const auto stem=sessionStem(members)+"_session";
         const fs::path file = motionCacheFile(*members[0].r,stem);
@@ -755,7 +758,7 @@ bool prepareCorrelationSource(const std::vector<fs::path>& paths,const fs::path&
             }
             if(seedPlane>=int(bins.size()))return why=selected?"no data.bin for the selected plane":"no data.bin of this Run for every plane from plane0",false;
             src={};
-            src.W=W;src.H=H;src.T=T;src.fs=ops.value("fs",0.);src.planes.resize(bins.size());
+            src.W=W;src.H=H;src.T=T;src.fs=ops.value("fs",0.);src.planes.resize(bins.size());src.resultBinary=true;
             if(ops.contains("frames_per_file")&&ops.at("frames_per_file").is_array()){
                 int remaining=T;
                 for(const auto& n:ops.at("frames_per_file")){
@@ -824,7 +827,10 @@ static bool replayResultSource(const std::vector<fs::path>& paths,const fs::path
         auto members=std::make_shared<std::vector<neo2p::Member>>();
         // openMembers uses the same joined-recording layout as prepareSession;
         // it does not publish caches or measure new motion.
-        std::vector<Member> opened;if(!openMembers(paths,opened,err))return unavailable=true,false;
+        // (split as the run was: --planes-by-frame of the command line leaves no choice beside the recording, and a
+        // choice there can be changed after the run)
+        const int runSplit=neo2p::resultPlanesByFrame(results,ops);
+        std::vector<Member> opened;if(!openMembers(paths,opened,err,runSplit))return unavailable=true,false;
         for(const auto& m:opened)members->push_back({m.r,m.e,m.name,memberFile(m.e),m.t0});
         if(!neo2p::resultRecordingMatches(*members,results,ops,err))return false;
         const auto& r=*members->front().r;const auto specs=neo2p::planeSpecs(r);
@@ -847,7 +853,7 @@ static bool replayResultSource(const std::vector<fs::path>& paths,const fs::path
             if(!ops.contains("motion_file") && motionFile.empty())
                 return err="This older result has no saved motion information. Run extraction again to replay it.",false;
             Motion mc{motionFile.empty()?Motion::kNone:Motion::kFile,true,128,{seed.path},motionFile,false,interpolation};
-            if(!prepareSession(paths,mc,src,report,err,cancel,progress,xb))return false;
+            if(!prepareSession(paths,mc,src,report,err,cancel,progress,xb,nullptr,runSplit))return false;
             report+="Correlation source: legacy corrected movie (no filters)\n";return true;
         }
         if(xb<1)return err="Scan/alignment result requires positive xbin",false;

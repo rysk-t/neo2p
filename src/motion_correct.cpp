@@ -3029,7 +3029,7 @@ void applyShiftsFloat(int W, int H, const float* src, const Result& r, float* ds
         const int first=band*16,end=std::min(H,first+16);
         if(field){
             // A one-pointer visitor also avoids the old MinGW over-aligned capture bug.
-            struct Visit {Context* c;bool cubic;decltype(linearAxis)* axis;};
+            struct Visit {Context* c;bool cubic;decltype(&linearAxis) axis;};
             Visit state{&context,cubic,&linearAxis};
             visitShiftsFloat(W,H,r,[&state](size_t p,float x,float y){
                 auto& c=*state.c;

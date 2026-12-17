@@ -9,9 +9,27 @@
 #include <cctype>
 
 namespace neo2p {
-// The neoSoma classifier requires a neoSoma score. Preserve explicit alternatives, including Off.
+// Detector-specific classifiers require the corresponding scores. Preserve explicit alternatives, including Off.
+inline bool detectorClassifier(const std::string& selected) {
+    return selected == kSomaClassifier || selected == kCnnClassifier;
+}
+
 inline std::string compatibleClassifier(DetectMethod method, const std::string& selected, const std::string& beforeSoma) {
-    return method != DetectMethod::NeoSoma && selected == kSomaClassifier ? beforeSoma : selected;
+    if (!detectorClassifier(selected) || (selected == kSomaClassifier && method == DetectMethod::NeoSoma) ||
+        (selected == kCnnClassifier && method == DetectMethod::NeoSomaCnn)) return selected;
+    if (method == DetectMethod::NeoSomaCnn || detectorClassifier(beforeSoma)) return {};
+    return beforeSoma;
+}
+
+// A detector switch selects the matching default. Reapplying a detector keeps explicit user choices.
+inline std::string switchedClassifier(DetectMethod previous, DetectMethod next, const std::string& selected,
+                                      const std::string& beforeSoma) {
+    if (previous != next) {
+        if (next == DetectMethod::NeoSomaCnn) return {};  // already ranked and selected by the CNN
+        if (next == DetectMethod::NeoSoma) return kSomaClassifier;
+        if (previous == DetectMethod::NeoSomaCnn && selected.empty() && !detectorClassifier(beforeSoma)) return beforeSoma;
+    }
+    return compatibleClassifier(next, selected, beforeSoma);
 }
 
 inline nlohmann::json portableSignalSettings(nlohmann::json j,bool known,double ux,double uy,
@@ -76,6 +94,13 @@ inline nlohmann::json detectionSettings(const DetectOptions& o){
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
     FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
     j["somaPolarity"]=somaPolarityName(o.somaPolarity);
+    if (o.method == DetectMethod::NeoSomaCnn || o.cnnDevice != CnnDevice::Auto)
+        j["cnnDevice"] = cnnDeviceName(o.cnnDevice);
+    if (o.method == DetectMethod::NeoSoma || o.somaWand != DetectOptions{}.somaWand) j["somaWand"] = o.somaWand;
+    if (o.method == DetectMethod::NeoSoma || o.somaWandGrow) j["somaWandGrow"] = o.somaWandGrow;
+    if (supportsSomaScales(o.method) || o.somaMultiScale != DetectOptions{}.somaMultiScale)
+        j["somaMultiScale"] = o.somaMultiScale;
+    if (o.method == DetectMethod::NeoSomaCnn || o.cnnWand != DetectOptions{}.cnnWand) j["cnnWand"] = o.cnnWand;
 #undef FIELD
     j["method"]=int(o.method);return j;
 }
@@ -90,7 +115,15 @@ inline void readDetectionSettings(const nlohmann::json& j,DetectOptions& o){
     // Preserve the explicitly requested dark-core pass in earlier presets; otherwise the current default.
     const auto polarity = j.value("somaPolarity", std::string(j.value("somaDarkCores", false) ? "both" : somaPolarityName(DetectOptions{}.somaPolarity)));
     if (!parseSomaPolarity(polarity, o.somaPolarity)) throw std::runtime_error("Invalid neoSoma polarity");
-    int method=j.value("method",int(o.method));if(method<0||method>3)throw std::runtime_error("Invalid detector");o.method=DetectMethod(method);
+    if (!parseCnnDevice(j.value("cnnDevice", std::string("auto")), o.cnnDevice))
+        throw std::runtime_error("Invalid neoSoma CNN device");
+    o.somaWand = j.value("somaWand", DetectOptions{}.somaWand);
+    o.somaWandGrow = j.value("somaWandGrow", DetectOptions{}.somaWandGrow);
+    o.somaMultiScale = j.value("somaMultiScale", DetectOptions{}.somaMultiScale);
+    o.cnnWand = j.value("cnnWand", DetectOptions{}.cnnWand);
+    int method = j.value("method", int(o.method));
+    if (method < 0 || method > int(DetectMethod::NeoSomaCnn)) throw std::runtime_error("Invalid detector");
+    o.method = DetectMethod(method);
 }
 inline nlohmann::json extractionSettings(const ExtractOptions& o){
     nlohmann::json j;

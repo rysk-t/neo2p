@@ -105,10 +105,11 @@ bool SomaSearch::detect(const std::vector<float>& movie, int y0, int x0, int h, 
     DetectOutput pending;
     auto& rows = pending.stat;
     soma::ThreadPool pool(o.threads);
+    std::vector<SomaDetectionSeed> seeds;
+    size_t nativeCount = 0;
     if (!m.extended) {
         if (!detectSomaFromEvidence(movie, e, 0, 0, f.h, f.w, o, m.mode, pending, err, cancel)) return false;
     } else {
-        size_t nativeCount = 0;
         if (m.mode != SomaPolarity::Dark) {
             const double d = std::sqrt(f.dy * f.dx);
             const auto budget = pooled::activityBudget(m.energy, e, d, o.somaThreshold / 3.5);
@@ -116,7 +117,6 @@ bool SomaSearch::detect(const std::vector<float>& movie, int y0, int x0, int h, 
             plan.limit = budget.maxActivity;
             for (const auto& p : pooled::candidates(m.energy, e, d, budget.minimum))
                 plan.points.push_back({p.y, p.x, float(p.value)});
-            std::vector<SomaDetectionSeed> seeds;
             if (!detectSomaFromEvidence(movie, e, 0, 0, f.h, f.w, o, SomaPolarity::Bright, pending, err, cancel, &seeds, &plan))
                 return false;
             if (seeds.size() != rows.size()) return err = "neoSoma: inconsistent seed count", false;
@@ -125,16 +125,9 @@ bool SomaSearch::detect(const std::vector<float>& movie, int y0, int x0, int h, 
             if (soma::stopped(cancel)) return err = "Canceled", false;
             soma::addRings(movie, m.amplitude, f, o, m.maxPeaks, m.meanPeaks, rows, pool, cancel);
             if (soma::stopped(cancel)) return err = "Canceled", false;
-            // Motion is a review cue only. Run it once for the final detection, on the
-            // weighted masks before geometry-only growth, never during threshold search.
-            if (output == Output::Full) {
+            if (output == Output::Full)
                 for (size_t j = nativeCount; j < rows.size(); ++j)
                     seeds.push_back({rows[j].med[0], rows[j].med[1], 0, SomaSource::Activity});
-                std::vector<SomaMotionReview> scores;
-                if (!scoreSomaMotion(movie, e.bins, f.h, f.w, 0, 0, d, rows, seeds, scores, err, cancel)) return false;
-                for (size_t j = 0; j < rows.size(); ++j)
-                    rows[j].somaMotionR2 = scores[j].r2;
-            }
         } else {
             pending.meanImg = e.meanImg;
             pending.Vcorr = e.vcorr;
@@ -144,11 +137,36 @@ bool SomaSearch::detect(const std::vector<float>& movie, int y0, int x0, int h, 
         if (soma::stopped(cancel)) return err = "Canceled", false;
         if (m.mode != SomaPolarity::Bright) soma::addDark(m.radial, f, o, rows, cancel);
         if (soma::stopped(cancel)) return err = "Canceled", false;
-        soma::expand(f, o, nativeCount, rows, cancel);
+    }
+    // Fit the final batch in crop coordinates. Every neighbour, including dark
+    // cells and the supplemental rings, participates in the overlap check.
+    std::vector<uint8_t> refined;
+    pending.somaRefined = soma::refineWand(e, f, o, rows, refined, pool, cancel);
+    if (pending.somaRefined < 0) return err = "Canceled", false;
+    if (m.extended) {
+        // Review only the final weighted masks, never threshold trials.
+        if (output == Output::Full && !seeds.empty()) {
+            seeds.resize(rows.size(), {0, 0, 0, SomaSource::Dark});
+            std::vector<SomaMotionReview> scores;
+            if (!scoreSomaMotion(movie, e.bins, f.h, f.w, 0, 0, std::sqrt(f.dy * f.dx), rows, seeds, scores, err, cancel))
+                return false;
+            for (size_t j = 0; j < rows.size(); ++j)
+                rows[j].somaMotionR2 = scores[j].r2;
+        }
+        soma::expand(f, o, nativeCount, rows, cancel, refined);
         if (soma::stopped(cancel)) return err = "Canceled", false;
         pending.found = int(rows.size());
         pending.limitReached = pending.limitReached || (o.maxRois > 0 && pending.found >= o.maxRois);
+    }
+    if (m.extended || pending.somaRefined) {
         auto stats = o;
+        if (!m.extended) {
+            // The base detector already filtered these masks by size.
+            stats.diameter[0] = 2 * e.radiusY;
+            stats.diameter[1] = 2 * e.radiusX;
+            stats.npixNormMin = 0;
+            stats.npixNormMax = std::numeric_limits<double>::max();
+        }
         stats.somaCrop = false;
         stats.maxOverlap = std::min(.5, o.maxOverlap);
         roiStats(rows, f.h, f.w, stats);

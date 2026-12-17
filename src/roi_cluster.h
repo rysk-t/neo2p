@@ -18,6 +18,9 @@
 
 namespace neo2p::cluster {
 
+// The clusters the post-process window starts with: k-means, Rastermap-style.
+inline constexpr int kDefaultClusters = 6, kDefaultLineClusters = 30;
+
 struct Result {
     std::vector<int> label;       // a row's cluster, 0 .. clusters - 1 (-1: the row was left out: no finite value)
     std::vector<float> position;  // Rastermap-style: the cluster's place on the line, 0 .. 1 (k-means: label / (clusters - 1))

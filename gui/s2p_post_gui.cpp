@@ -30,6 +30,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -606,17 +607,21 @@ private:
             "平滑化のやり方。Savitzky-Golay は窓の中を多項式で最小二乗にあてはめた値 (山の高さと形を保ちやすい)。\n"
             "端は最初 / 最後の窓にあてはめた多項式 (scipy の savgol_filter の mode interp と同じ)");
         dirty_ |= drag("Window [s]##smooth", o_.smoothS, 0.01f, 0, 60, "%.2f");
-        tip(fmt("Smoothing window width (0 = off; currently %d frames%s)", int(std::nearbyint(o_.smoothS * fs())),
+        const int requestedWindow = int(std::clamp(std::nearbyint(o_.smoothS * fs()), 0.0,
+                                                   double(std::numeric_limits<int>::max() - 2)));
+        tip(fmt("Smoothing window width (0 = off; currently %d frames%s)", requestedWindow,
                 o_.smoothMethod == 1 ? ", rounded to odd >= order + 2" : ""),
-            fmt("平滑化の窓の幅。0 でなし (いまは %d フレーム%s)", int(std::nearbyint(o_.smoothS * fs())),
+            fmt("平滑化の窓の幅。0 でなし (いまは %d フレーム%s)", requestedWindow,
                 o_.smoothMethod == 1 ? "、奇数にし、次数 + 2 以上にする" : ""));
+        const int smoothW = smoothWindowButtons(requestedWindow);
         if (o_.smoothMethod == 1) {
             ImGui::SetNextItemWidth(120 * scale_);
             if (ImGui::DragInt("Order", &o_.sgOrder, 0.05f, 0, 6, "%d", ImGuiSliderFlags_AlwaysClamp)) dirty_ = true;
             tip("Savitzky-Golay polynomial order (typically 2 or 3)", "Savitzky-Golay の多項式の次数 (2 か 3 がふつう)");
+            const int step = stepButtons("smoothingOrder", o_.sgOrder > 0, o_.sgOrder < 6);
+            if (step != 0) o_.sgOrder += step, dirty_ = true;
         }
         // A window too short for the method leaves the traces as they are: said, not hidden 
-        const int smoothW = int(std::nearbyint(o_.smoothS * fs()));
         if (o_.smoothS > 0 && T_ > 0) {
             const char* s = smoothW == 1 ? "" : "s";
             const int order = std::clamp(o_.sgOrder, 0, 10);  // as the smoothing takes it
@@ -749,6 +754,48 @@ private:
         if (!ImGui::DragFloat(label, &x, speed, float(lo), float(hi), f, ImGuiSliderFlags_AlwaysClamp)) return false;
         v = x;
         return true;
+    }
+    int stepButtons(const char* id, bool canDecrease, bool canIncrease) {
+        ImGui::PushID(id);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canDecrease);
+        const bool decrease = ImGui::SmallButton("-");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canIncrease);
+        const bool increase = ImGui::SmallButton("+");
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        return int(increase) - int(decrease);
+    }
+    int smoothWindowButtons(int requested) {
+        const double rate = fs();
+        const int maxFrames = int(std::min(std::floor(60 * rate), double(std::numeric_limits<int>::max() - 2)));
+        const bool savgol = o_.smoothMethod == 1;
+        const int order = std::clamp(o_.sgOrder, 0, 10);
+        int previous = std::clamp(requested - 1, 0, maxFrames);
+        int next = requested < maxFrames ? requested + 1 : requested;
+        if (savgol) {
+            // Step between distinct valid windows, including off. Even requests
+            // round up in the filter, so a one-frame step can repeat the same fit.
+            const int first = (order + 2) | 1;
+            const int limit = std::min(maxFrames, T_);
+            const int last = limit % 2 ? limit : limit - 1;
+            const int rounded = requested | 1;
+            previous = rounded > first && last >= first ? std::min(last, rounded - 2) : 0;
+            const int candidate = requested <= order + 1 ? first : rounded + 2;
+            next = candidate <= last ? candidate : requested;
+        }
+        const int step = stepButtons("smoothingWindow", previous < requested || (previous == 0 && o_.smoothS > 0),
+                                     next > requested);
+        if (step != 0) {
+            o_.smoothS = (step < 0 ? previous : next) / rate;
+            dirty_ = true;
+        }
+        const int frames = step < 0 ? previous : step > 0 ? next : requested;
+        ImGui::SameLine();
+        ImGui::TextDisabled("%d fr", savgol ? s2p::post::savitzkyGolayWindow(T_, frames, order) : frames);
+        return frames;
     }
 
     // ------------------------------------------------------------------ the view

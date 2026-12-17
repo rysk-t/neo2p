@@ -62,6 +62,27 @@ void writeJson(const fs::path& path, const json& data) {
     require(bool(out), "Cannot write " + path.u8string());
 }
 
+void testScaleColumn() {
+    std::vector<s2p::RoiStat> stat(5);
+    stat[1].somaDiameterOffset = stat[3].somaDiameterOffset = -15;
+    stat[2].somaDiameterOffset = stat[4].somaDiameterOffset = 15;
+    stat[0].manual = true;
+    const std::vector<double> labels = {1, .99, 0, .2, 1, .8, 0, .8, 0, std::numeric_limits<double>::quiet_NaN()};
+    auto list = [&](int group) {
+        std::vector<int> rows;
+        for (int i = 0; i < int(stat.size()); ++i)
+            if (cur::inGroup(labels[2 * i] > .5, group)) rows.push_back(i);
+        cur::sortRows(rows, stat, labels, cur::Scale, true);
+        return rows;
+    };
+    require(list(0) == std::vector<int>({0, 2}) && list(1) == std::vector<int>({1, 3, 4}) &&
+            list(2) == std::vector<int>({1, 3, 0, 2, 4}), "Sort diameter offsets within the ordinary Cell label groups");
+    auto all = list(2);
+    cur::sortRows(all, stat, labels, cur::Scale, false);
+    require(all == std::vector<int>({2, 4, 0, 1, 3}) && cur::value(stat, labels, 0, cur::Scale) == 0.,
+            "Descending Scale order keeps ties in ROI order and manual ROIs at zero");
+}
+
 void testReviewRanking() {
     std::vector<neo2p::RoiStat> rows(4);
     for (int i = 0; i < 4; ++i) {
@@ -720,7 +741,7 @@ void testAdvancedMeasures() {
     t.fs=0;s2p::roiMeasures(t,nullptr,true);
     require(t.stat[0].timeAsym==asym&&std::isnan(t.stat[0].tauMatchZ)&&std::isnan(t.stat[0].secondPeakZ),
             "TimeAsym survives missing fs while tau-based features become unavailable");
-    for(int c=cur::MeanRingZ;c<cur::ColumnCount;++c) {
+    for(int c=cur::MeanRingZ;c<cur::Scale;++c) {
         require(!cur::columnVisible(c,false)&&cur::columnVisible(c,true)&&cur::columnByName(cur::columnName(c))==c&&
                 *cur::columnTip(c,false)&&*cur::columnTip(c,true),"Each new advanced column has stable lookup, visibility and bilingual definitions");
         require(!(cur::coreFeatures()&cur::featureBit(cur::Column(c))),"No advanced feature enters the default mask");
@@ -746,9 +767,10 @@ void testAdvancedMeasures() {
     require(!stopped.stat.back().measured&&!pending.stat.back().measured,"Cancellation neither calculates pending ROIs nor changes the source");
     const auto basic = cur::tableColumns(false, true), extra = cur::tableColumns(true, true);
     require(basic == cur::tableColumns(false, false) && basic.back() == cur::MeanImg &&
-            cur::tableColumns(true, false).back() == cur::DiamRatio, "Unscored and basic tables keep the existing layout");
+            basic[2] == cur::Scale && cur::tableColumns(true, false)[2] == cur::Scale &&
+            cur::tableColumns(true, false).back() == cur::DiamRatio, "Scale is visible in basic and advanced tables");
     require(extra.size() == cur::ColumnCount && extra[0] == cur::Id && extra[1] == cur::Cell &&
-            extra[2] == cur::SomaScore && extra[3] == cur::SomaReview && extra[4] == cur::SomaMotionR2 &&
+            extra[2] == cur::Scale && extra[3] == cur::SomaScore && extra[4] == cur::SomaReview && extra[5] == cur::SomaMotionR2 &&
             !(cur::advancedFeatures() & cur::featureBit(cur::SomaScore)), "Show model outputs early and never feed scores back into training");
     for (int col : extra)
         require(cur::columnFromTableId(cur::columnTableId(col)) == col && std::count(extra.begin(), extra.end(), col) == 1,
@@ -1237,6 +1259,7 @@ int main(int argc, char** argv) {
             const TempFolder temp;
             testBinning();
             testReviewRanking();
+            testScaleColumn();
             testPackedNaNMask();
             testMaskedExtraction(temp.path / "cells");
             testExactNeuropil();

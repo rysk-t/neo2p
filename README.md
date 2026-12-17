@@ -53,7 +53,7 @@ To reuse the main viewer's shifts without measuring again, choose `Registration`
 Workflow helpers in `Signal Extraction`:
 
 - **Quick config...**: Choose the recordings to join (with **Select all**), place the target-diameter circle on the maximum/mean projection, choose an indicator timescale, frame rate, target structure (soma, dendrite, axon boutons, or 1p — detection tuning only, not a 1p registration pipeline) and detector, review the exact parameter diff, and click **Use this configuration** (optionally saving it as a preset). Before `Run` can start, every recording checked is checked for its scan direction and the correction calibrated; while that runs, the line under `Run` says what it is waiting for (or why it cannot start).
-  - For `normal (soma)`, switching to neoSoma selects its classifier. Adjusting the ROI diameter with the same detector preserves the current classifier, including Off.
+  - For `normal (soma)`, switching to neoSoma selects its classifier. Adjusting the ROI diameter with the same detector preserves the current classifier, including Off. Choose **neoSoma CNN (Beta)** for learned soma masks and optional GPU inference.
 - **Define area** (between Registration and Detection): `Draw area...` opens the image (the current result's mean/max image, or a 100-frame mean) to draw polygons or rectangles on. ROIs are then looked for only inside them, from the start of the detection; the `margins [px]` of Detection are shown on the same image. No area: the whole image.
 - **Presets (`Save preset...`)**: Store Main / Registration / Detection / Extraction / Deconvolution / Classification settings in `~/.neo2p/presets/<name>.json` (omitting frame rate, output path, and recording-specific files; geometry is saved in µm when pixel size is known). Right-click a custom preset button to overwrite or delete it.
 - **Run history**: Every completed run saves its settings and lightweight results (excluding large movies such as `data.bin`, `binned.npy`, `mov.npy`) to `detection_history/<UTC>/`. Pick an entry from the top-left drop-down to inspect read-only, copy settings to **New run** (**Use these settings**), or restore it (**Restore this result**, automatically backing up the current state as `before-restore`).
@@ -141,14 +141,42 @@ The [Neurofinder benchmark](docs/benchmark.md#cell-detection-under-added-pmt-noi
 
 **Signal Extraction → Detection** and **Quick config** default to **neoSoma (beta)** for new runs. Set **diameter** to the outer soma diameter in pixels. Start with **neoSoma threshold** at `3.5`. Higher thresholds favor stronger candidates. **Soma polarity** is **Both** by default: it searches for bright somata and coherent activity, then adds radial contours of dark somata. The bright search also checks rings in the mean and maximum-minus-mean images for simultaneous signals on opposite sides. **Auto** uses the bright search alone unless dark somata dominate the field, where it switches to radial contour detection alone. In a field with many vessels or shadows, that switch can miss most cells. Choose **Bright** or **Dark** to force one branch. The base detector handles movies with fewer than four bins and cases where either diameter is below 5 px or exceeds half the corresponding crop dimension.
 
-Selecting neoSoma also selects its own classifier. **Use neoSoma classifier (beta)** and **Classification → neoSoma (Neurofinder, beta)** control the same model; turn it off there to use another classifier. It uses the ROI shape, local contrast and binned activity to set the initial Cell label at a score of `0.30` or above. The score measures similarity to Neurofinder annotations. Its scale depends on the training set and imaging conditions. Classification preserves every candidate and its fluorescence weights. A lower cutoff recovers more candidates. Check the results on your own recordings. Selecting a different detector restores the previous classifier.
+Selecting neoSoma also selects its own classifier. **Use neoSoma classifier (beta)** and **Classification → neoSoma (Neurofinder, beta)** control the same model; turn it off there to use another classifier. It uses the ROI shape, local contrast and binned activity to set the initial Cell label at a score of `0.30` or above. The score measures similarity to Neurofinder annotations. Its scale depends on the training set and imaging conditions. Classification preserves every candidate and its fluorescence weights. A lower cutoff recovers more candidates. Check the results on your own recordings. Switching back to Suite2p, LCCD or Hybrid restores the previous classifier.
 
 - ROIs drawn with an ellipse or **Magic wand** start as Cell regardless of score. The editor saves a center pixel (`med`) inside the mask and the selected built-in classifier's **Prob** in column 2 of `iscell.npy`. For neoSoma, the editor reconstructs local detection bins during trace extraction and saves `soma_score` in `stat.json`. If the original detection conditions cannot be reproduced, for example with detection-only filters or a mask crossing the detection crop, the score stays unavailable. Prob also stays unavailable with an external classifier or no classifier. Existing ROIs keep their stored values.
   - `soma_excluded_frames` in `ops.json` records the frames excluded from detection during joint reads. Manual scoring skips those frames while the trace retains all available samples for its own plane. Older results whose original frame selection is unknown have no manual neoSoma score.
 - **Apply neoSoma** changes labels for all scored ROIs in this plane, including manual label edits. It preserves the original Prob column and skips unscored ROIs. Use **Show advanced features** to inspect SomaScore, within-plane review priority (SomaReview) and motion-related activity (MotionR2). NeoProb remains a separate review tool.
 - `stat.json` retains `soma_score`, optional `soma_motion_r2` and any `soma_outline_extra` pixels as full-image `[y,x]` pairs. The display shows additional pixels faintly. Fluorescence, neuropil and `stat.npy` use only the weighted `ypix`, `xpix`, `lam` mask.
 - The results panel and the run report (`run.txt`) show the polarity used on each plane, as `auto -> dark` when Auto chose it. `ops.json` and `detect.json` record `soma_polarity_used`, the model ID in `soma_score_model` and its initial threshold in `soma_score_default_cut`.
+- **Refine contours with Magic wand** is on by default. It fits near-circular masks to the mean and temporal standard deviation of the bins with smoothness 0.25, keeping the center and area while avoiding new overlaps. The refined pixels enter both scoring and fluorescence extraction, so Cell labels and traces can change. Clear the checkbox or pass `--no-soma-wand` to keep the original masks. In `ops.json` and `detect.json`, `soma_wand` records the setting and `soma_wand_changed` counts changes before final filtering. This option leaves manual ROIs alone.
+- Enable **Expand undersized ROI masks** or pass `--soma-wand-grow` to let neoSoma's Wand add extraction pixels when the images support a wider outer edge. It keeps the original pixels and rejects growth into other masks or outside the detection area. The option is saved as `soma_wand_grow`.
 - `--run` and `--detect` default to neoSoma. Use `--detector suite2p` for the previous detector or `--soma-polarity auto|bright|dark` to change neoSoma’s default polarity (`both`). `--run` with neoSoma uses `--classifier builtin:neosoma` unless another classifier is given; `--extract` takes it with a scored neoSoma `stat.json`. The model is built in and runs on the CPU.
+
+### Review candidates at nearby diameters
+
+**Search +/-15% soma diameter** is on by default for neoSoma and neoSoma CNN. A new detection runs the primary search first and then looks for smaller and larger cell bodies. This adds two passes. Clear the checkbox or pass `--no-soma-multiscale` for the primary search alone. Existing results stay as they are. Run detection again in a new output folder to get candidates.
+
+- neoSoma uses 0.85 and 1.15 times the selected diameter. CNN uses its training scale as reference, resamples the projected images by 1.18 and 0.87 and maps the masks back to the original pixels. The offset describes the search setting, not the measured size.
+- The primary ROIs keep their order, masks, neuropil and initial labels. The two passes share the remaining **max_iterations** budget. Duplicate centers and substantially overlapping masks are discarded. Additional candidates start in **Not a cell**, even at high **Prob**. After extraction, review scores are available even with the classifier off.
+- The **Scale** column shows the detection diameter offset (**-15%**, **0%**, or **+15%**). Click the heading to sort by offset. Manually added ROIs show **0%**. Select a candidate in **Not cells** and press **G** to move it to **Cells**. `stat.json` records `soma_diameter_offset_pct` (-15 or 15) on added rows only. `ops.json` and `detect.json` record counts under `soma_scale_candidates` when the search is enabled.
+
+### neoSoma CNN (Beta)
+
+Choose **neoSoma CNN (Beta)** in **Signal Extraction → Detection** or **Quick config**. For `--run` or `--detect`, use `--detector neosoma-cnn`. The model is built into neo2p. It runs locally on a CPU without a GPU, Python, or a separate model download.
+
+```sh
+neo2p --run movie.tif OUTDIR --fs 30 --detector neosoma-cnn --cnn-device auto
+```
+
+- Set `--fs` to the frame rate per plane. The detector normally averages about one second per bin, independent of `tau`. It needs at least two bins. `--detect` takes an already binned movie. For a new bin size, rerun from the original recording.
+- **CNN device** defaults to **Auto (GPU / CPU)**. It tries an OpenCL GPU for the CNN and retries on the CPU if the GPU is unavailable or inference fails. **CPU** skips GPU discovery. **GPU (OpenCL)** reports an error if it cannot run on the GPU. The log reports the device used. `ops.json` stores the device (`cnn_backend`) and model ID (`cnn_model`).
+- The model learned soma centers and outlines from Neurofinder and Allen recordings. The primary pass processes the image at the supplied pixel scale and predicts a 25 × 25 pixel mask per center. Review masks on your recording, especially if soma sizes differ from the training images. The CNN uses **diameter** only for ROI statistics. Auto-optimize is unavailable for this detector.
+- CNN ranks candidates across the entire plane. The log and `cnn_peak_count` report the number of center peaks before selection. The model estimates how many ROIs to keep. **max_iterations** (`--max-iterations`, default 20,000) limits the selected ROIs before size and overlap filtering. If an older result has `cnn_peak_limit_reached: true`, rerun detection to include peaks beyond the former 2,200 limit.
+- **Refine contours with Magic wand** is also on by default for neoSoma CNN, with smoothness 0.25. Use `--no-cnn-wand` to keep the original masks. The refinement combines CNN pixel scores with the mean and temporal standard deviation of the bins to fit near-circular boundaries. It keeps the area and center, and skips changes that create holes, disconnected masks or new overlaps. This changes the pixels used to extract fluorescence. Check the result against the image. `cnn_wand_changed` counts modified candidates before the common ROI filters.
+- The default is **Classifier → Off**. Primary ROIs start as Cell with a blank **Prob**. **CNN score** (`cnn_score` in `stat.json`) ranks candidates within a plane.
+- For **normal (soma)**, enable **Use CNN classifier** (`--classifier builtin:neosoma-cnn`) to review roughly 1.5 times as many primary candidates, subject to the ROI limit and overlap filters. After extraction the classifier combines the CNN score, mask shape and fluorescence traces. **Prob** is a relative score for agreement with the annotations. The initial cutoff for primary candidates is 0.30. Lower scores remain in **Not a cell**. A minimum size filter can also change labels. Expanding the primary shortlist can change the masks used to extract cell and neuropil traces.
+- **Apply CNN Prob** saves new labels at your chosen cutoff for all scored ROIs on this plane, including edited labels. Hand-drawn ROIs and the scores stay unchanged. You can use Magic wand and the classifier independently.
+- For separate steps, use `--detect ... --detector neosoma-cnn --cnn-extra-candidates`, then `--extract` with the resulting `stat.json` and `--classifier builtin:neosoma-cnn`. The classifier needs `cnn_score`.
 
 ### Output files (`OUTDIR/`)
 
@@ -175,12 +203,16 @@ Main `--run` options (defaults in brackets):
 | `--mc-block-um` | Make nonrigid blocks roughly square in µm using pixel size |
 | `--tau S`, `--fs HZ` | Indicator decay time [1 s]; frame rate [from frame timestamps] |
 | `--preset rcamp3`, `--preset jgcamp7f` | Indicator presets (resets earlier options) |
-| `--bin N`, `--nbins N` | Detection bin length [max(T / nbins, tau × fs)], up to [5000] bins |
+| `--bin N`, `--nbins N` | Detection bin length [max(T / nbins, tau × fs)], up to [5000] bins. CNN defaults to about 1 second. |
 | `--diameter D`, `--spatial-scale N`, `--threshold S` | Detection settings [12 px, estimated, 1]; for NeoSoma, `D` is outer soma diameter |
-| `--detector suite2p\|lccd\|hybrid\|neosoma` | Detector [neosoma]. `hybrid` adds non-overlapping LCCD ROIs. `neosoma` prioritizes somata. |
+| `--detector suite2p\|lccd\|hybrid\|neosoma\|neosoma-cnn` | Detector [neosoma]. `hybrid` adds non-overlapping LCCD ROIs. `neosoma` prioritizes somata. `neosoma-cnn` selects the built-in CNN (Beta). |
+| `--soma-wand`, `--no-soma-wand` | Refine near-circular neoSoma masks before scoring and extraction [on]. |
+| `--soma-multiscale`, `--no-soma-multiscale` | Also search ±15% for review candidates with either neoSoma detector [on]. |
+| `--cnn-wand`, `--no-cnn-wand` | Refine near-circular CNN masks before extraction [on]. |
+| `--cnn-device auto\|cpu\|gpu` | CNN inference [auto]. Auto can fall back to CPU. |
 | `--lccd-threshold Z`, `--soma-threshold Z` | Candidate thresholds for LCCD and neoSoma [3.5] |
 | `--soma-polarity auto\|bright\|dark\|both` | neoSoma polarity [both]. The older `--soma-dark-cores` selects `both`. |
-| `--optimize`, `--optimize-trials N`, `--optimize-bins N` | Tune detection on one plane before running [off; all trials; up to 1000 bins] |
+| `--optimize`, `--optimize-trials N`, `--optimize-bins N` | Tune detection on one plane before running [off, all trials, up to 1000 bins]. Unavailable for CNN. |
 | `--denoise` | suite2p PCA denoising before detection [off] (Suite2p and Hybrid Suite2p pass only) |
 | `--high-pass N` | Temporal high-pass window for detection, in bins [100] |
 | `--margins T,B,L,R` | Excluded border margins, in px |
@@ -188,17 +220,31 @@ Main `--run` options (defaults in brackets):
 | `--xbin N` | Average every N columns along x after motion correction |
 | `--auto` | Estimate cell size from the mean image and set diameter, spatial scale, `spatial_hp_detect`, and minimum ROI size |
 | `--min-size UM` | Mark ROIs smaller than this diameter as non-cells |
-| `--classifier FILE\|builtin:suite2p\|builtin:neosoma` | Classifier [neoSoma: `builtin:neosoma`; otherwise `neo2p_classifier.json` beside exe, else `~/.neo2p`, else built-in suite2p default] |
+| `--classifier FILE\|builtin:suite2p\|builtin:neosoma\|builtin:neosoma-cnn` | Defaults to `builtin:neosoma` for neoSoma and off for CNN. Other detectors use `neo2p_classifier.json` beside the executable or in `~/.neo2p`, then the built-in Suite2p classifier. |
 | `--rois FILE` | Extract traces for given ROIs instead of running detection |
 | `--join PATH2`, `--depth N` | Process multiple recordings as one session |
 | `--data-bin` | Also write a suite2p `data.bin` registered binary |
 | `--movie`, `--keep-binned` | Retain the corrected or binned movie (otherwise temporary in `<cache>/_temp` or system TEMP) |
 | `--no-cells` | Stop after summary images |
 | `--threads N` | Worker threads [all] |
+| `--progress` | For a program that drives neo2p (the Python package uses it): progress as `@neo2p-progress {"stage": ..., "done": N, "total": N}` lines on stderr; the line `cancel` on stdin stops the run cleanly |
 
-Other commands: `--export` (TIFF export), `--align` (cross-day alignment), `--roi` (traces for given ROIs), `--detect` (detection from a binned movie), `--extract` (extraction from given ROIs and a registered movie such as `data.bin`), and `--version`. See `src/commands.h` for all options.
+Other commands: `--export` (TIFF export), `--align` (cross-day alignment), `--roi` (traces for given ROIs), `--detect` (detection from a binned movie), `--extract` (extraction from given ROIs and a registered movie such as `data.bin`; with `--from RUNDIR`, from a finished run's frames as that run extracted them), `--info` (what a recording is, as JSON), `--frames` (a recording's frames as a `.npy`; with `--from OUTDIR`, a finished run's motion-corrected frames), `--deconvolve` (spikes from `F.npy` / `Fneu.npy`), `--post-run` (a finished run's post-process table, as `neo2p-view --post-run`), `--corr-map` (a ROI's correlation map over a finished run's frames, as the post-process window's), `--cluster-map` (traces' rows grouped, as the post-process window's Cluster map), and `--version`. See `src/commands.h` for all options.
 
 </details>
+
+## Python: `import neo2p`
+
+The `neo2p` package in [python/](python/README.md) runs the command-line program from Python and reads the results (needs `numpy`; the program is found on `PATH` or through `NEO2P_EXE`):
+
+```python
+import neo2p
+res = neo2p.run("recording.tif", "out", tau=0.7, detector="suite2p")   # neo2p --run ... --tau 0.7 --detector suite2p
+plane = res.planes[0]
+plane.F, plane.spks, plane.iscell, plane.stat, plane.ops, plane.meanImg
+```
+
+Settings are the options above with `_` for `-`; `neo2p.load("out")` opens earlier results, `neo2p.detect` / `neo2p.extract` run single stages, and `neo2p.settings_from_suite2p` converts suite2p settings. Install with `pip install ./python` (not on PyPI yet); details in [python/README.md](python/README.md), with a [tutorial](python/docs/tutorial.md), [every setting](python/docs/settings.md) and an [API reference](python/docs/api.md).
 
 ## Cell classifier
 
@@ -270,6 +316,7 @@ Manual CMake build:
 
 - `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, then `cmake --build build` (add `-G Ninja -DCMAKE_CXX_COMPILER=icx` for `icx`).
 - `-DNEO2P_USE_INTEL_LIBS=OFF`: build without Intel MKL (uses built-in FFT/linear algebra, about as fast: motion measured in 23.3 s instead of 20.6 s and in 6.4 s instead of 9.1 s on the two recordings of [docs/benchmark.md](docs/benchmark.md); `g++` builds never use MKL).
+- `-DNEO2P_ENABLE_OPENCL=OFF` builds the CNN detector for CPU only. The default build loads OpenCL at runtime if available.
 - `-DNEO2P_REQUIRE_AVX2=OFF` (`build.bat noavx2` / `./build.sh noavx2`): target older x86-64 CPUs without AVX2/FMA (slower).
 - `-DNEO2P_MAC_VDSP=OFF` (macOS): use built-in FFT instead of Accelerate vDSP (~4× slower motion correction on Apple M2).
 - `-DNEO2P_BUILD_GUI=OFF`: CLI and library only (default outside Windows and macOS).
@@ -294,7 +341,7 @@ neo2p is an independent C++ codebase; only functional detection and downstream e
 
 If you use neo2p in your research, please cite this repository (`CITATION.cff`):
 
-- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.5). https://github.com/rysk-t/neo2p (2026).
+- **neo2p**: Takeuchi RF. neo2p: offline processing of two-photon calcium imaging recordings (version 0.9.6). https://github.com/rysk-t/neo2p (2026).
 
 We also recommend citing the methods used in your pipeline:
 

@@ -3,6 +3,7 @@
 // Block-wise filtering and thresholding after Ito et al., Neuroscience Research 179: 39-50 (2022), https://doi.org/10.1016/j.neures.2022.02.008.
 
 #include "lccd.h"
+#include "cnn/detector.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include "motion_correct.h"
 #include "finite_bits.h"
 #include "soma_search.h"
+#include "soma_scales.h"
 
 namespace neo2p {
 namespace {
@@ -313,6 +315,7 @@ void updateMergedStats(std::vector<RoiStat>& stat, int w, const std::vector<int>
 }  // namespace
 
 const char* detectMethodName(DetectMethod method) {
+    if (method == DetectMethod::NeoSomaCnn) return "neosoma-cnn";
     return method == DetectMethod::NeoSoma ? "neosoma" : method == DetectMethod::Lccd ? "lccd" : method == DetectMethod::Hybrid ? "hybrid" : "suite2p";
 }
 
@@ -581,10 +584,34 @@ bool detectWithMethod(std::vector<float>& mov, int nb, int ch, int cw, int y0, i
         return true;
     }
     if (o.method == DetectMethod::Lccd) return detectLccd(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
+    if (o.method == DetectMethod::NeoSomaCnn)
+        return cnn::detect(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
     if (o.method == DetectMethod::NeoSoma) {
-        SomaSearch search;
-        return search.prepare(mov, nb, ch, cw, o, err, cancel) &&
-               search.detect(mov, y0, x0, h, w, o.somaThreshold, out, err, cancel);
+        // Release each set of evidence maps before preparing the next diameter.
+        const auto run = [&](const DetectOptions& opts, DetectOutput& result) {
+            SomaSearch search;
+            return search.prepare(mov, nb, ch, cw, opts, err, cancel) &&
+                   search.detect(mov, y0, x0, h, w, opts.somaThreshold, result, err, cancel);
+        };
+        if (!run(o, pending)) return false;
+        if (o.somaMultiScale && !pending.limitReached) {
+            soma::ScalePasses passes;
+            for (size_t k = 0; k < passes.size(); ++k) {
+                DetectOptions scaled = o;
+                // Charge the shared limit in appendScales after removing duplicates.
+                scaled.maxRois = std::numeric_limits<int>::max();
+                const double factor = 1. + soma::diameterOffsets[k] / 100.;
+                for (auto& d : scaled.diameter) d *= factor;
+                if (scaled.diameter[0] > 200 || scaled.diameter[1] > 200) continue;
+                DetectOutput side;
+                if (!run(scaled, side)) return false;
+                passes[k] = std::move(side.stat);
+            }
+            if (!soma::appendScales(pending, passes, ch, cw, y0, x0, o, err, cancel)) return false;
+        }
+        if (canceled(cancel)) return err = "Canceled", false;
+        out = std::move(pending);
+        return true;
     }
     LccdBlocks blocks;
     DetectOptions hybrid = o;

@@ -19,7 +19,7 @@ namespace neo2p {
 
 struct CellsOutput {
     std::vector<float> F, Fneu, spks;
-    std::vector<double> iscell;  // n x 2 (empty without a classifier)
+    std::vector<double> iscell;  // n x 2 (empty without a classifier or supplemental candidates)
     double extractSeconds = 0, deconvSeconds = 0;
 };
 // Optional trace provider for a raw-coordinate extraction; all downstream
@@ -27,7 +27,7 @@ struct CellsOutput {
 using TraceExtractor=std::function<bool(const Masks&,std::vector<float>&,std::vector<float>&,std::string&)>;
 
 // stat (Ly x Lx image; roi_stats done) through to the files in outDir. classifier: tools/suite2p_classifier.py's json
-// ("": iscell.npy not written). report gets a line.
+// ("": iscell.npy written only if there are review candidates). report gets a line.
 // cancel (may be null): looked at once the traces are read (the frame source should give none when it is set);
 // set, it returns false with err "Canceled" before anything is written.
 bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const FrameSource& frame, const ExtractOptions& o,

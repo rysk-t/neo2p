@@ -104,25 +104,34 @@ double frameRate(const Recording& r, const std::string& name, std::string& from)
     return from = "unknown", 0.0;
 }
 
+// One recording opened: with the Planes by frame given (n >= 1), or its own choice (0: its <name>_planes_by_frame.json).
+// timeSeries: one Z step and 2 frames or more, as a session's recordings are; else a Z stack or one image too.
+static bool openMember(const fs::path& p, int n, const std::string& who, bool footersLater, bool timeSeries, Member& m, std::string& err) {
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return err = "not found: " + u8(p), false;  // (openRecording would take another of its folder)
+    std::vector<Entry> list;
+    int pick = 0;
+    if (!openRecording(p, list, pick, err)) return err = who + err, false;
+    m.e = list[size_t(pick)];
+    if (m.e.mosaic) return err = who + (timeSeries ? "a tiling: time series only" : "a tiling: not one recording"), false;
+    m.r = std::make_shared<Recording>();
+    m.r->footersLater = footersLater;
+    if (!openEntry(*m.r, m.e, err, n)) return err = who + err, false;
+    if (timeSeries && (m.r->T < 2 || m.r->Z != 1)) return err = who + fmt("time series only (one Z step, 2 frames or more; this has %d Z steps, %d frames)", m.r->Z, m.r->T), false;
+    m.name = sessionName(m.e), m.file = memberFile(m.e);
+    return true;
+}
+
+bool openOne(const fs::path& path, int planesByFrame, Member& out, std::string& err) {
+    out = Member();
+    return openMember(path, planesByFrame, std::string(), false, false, out, err);
+}
+
 bool openSession(const std::vector<fs::path>& paths, int planesByFrame, std::vector<Member>& out, std::string& err, bool footersLater) {
     out.clear();
     if (paths.empty()) return err = "no recording", false;
-    // One opened: with the Planes by frame given (n >= 1), or its own choice (0: its <name>_planes_by_frame.json).
     auto open = [&](const fs::path& p, int n, Member& m) {
-        const std::string who = paths.size() > 1 ? u8(p) + ": " : std::string();
-        std::error_code ec;
-        if (!fs::exists(p, ec)) return err = "not found: " + u8(p), false;  // (openRecording would take another of its folder)
-        std::vector<Entry> list;
-        int pick = 0;
-        if (!openRecording(p, list, pick, err)) return err = who + err, false;
-        m.e = list[size_t(pick)];
-        if (m.e.mosaic) return err = who + "a tiling: time series only", false;
-        m.r = std::make_shared<Recording>();
-        m.r->footersLater = footersLater;
-        if (!openEntry(*m.r, m.e, err, n)) return err = who + err, false;
-        if (m.r->T < 2 || m.r->Z != 1) return err = who + fmt("time series only (one Z step, 2 frames or more; this has %d Z steps, %d frames)", m.r->Z, m.r->T), false;
-        m.name = sessionName(m.e), m.file = memberFile(m.e);
-        return true;
+        return openMember(p, n, paths.size() > 1 ? u8(p) + ": " : std::string(), footersLater, true, m, err);
     };
     std::vector<Member> opened;
     int split = 1;  // the first Planes by frame choice among them

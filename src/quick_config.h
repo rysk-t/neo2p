@@ -40,22 +40,32 @@ inline nlohmann::json settings(const nlohmann::json& base,double diameter,bool p
         throw std::runtime_error("Enter a positive diameter, tau and frame rate.");
     auto j=base;const auto a=autoSettings(diameter,physical?uy:1.,physical?ux:1.);
     const auto& rule=targets().at(size_t(target));auto& d=j["detection"];
-    const bool wasSoma=d.value("method",int(DetectMethod::Suite2p))==int(DetectMethod::NeoSoma);
+    const auto previous = DetectMethod(d.value("method", int(DetectMethod::Suite2p)));
     d["method"]=int(method);d["diameter"]={a.diameterPx[0],a.diameterPx[1]};
-    d["spatialScale"]=a.spatialScale;d["highpassNeuropil"]=a.spatialHpDetect;
-    d["connected"]=rule.connected;d["somaCrop"]=rule.somaCrop;d["highpassTime"]=rule.highpass;
+    if (method != DetectMethod::NeoSomaCnn) {
+        d["spatialScale"]=a.spatialScale;d["highpassNeuropil"]=a.spatialHpDetect;
+        d["connected"]=rule.connected;d["somaCrop"]=rule.somaCrop;d["highpassTime"]=rule.highpass;
+    }
     j["minDiameterUm"]=physical&&(target==Target::Normal||target==Target::OneP)?a.minDiameterUm:0.;
     j["tau"]=tau;j["fs"]=fs;
-    if(!rule.classifier)j["classifier"]="";
-    else if(!wasSoma&&method==DetectMethod::NeoSoma)j["classifier"]=kSomaClassifier;
-    else if(j.contains("classifier"))j["classifier"]=compatibleClassifier(method,j.at("classifier"),classifierBeforeSoma);
+    if (method == DetectMethod::NeoSoma && !d.contains("somaWand")) d["somaWand"] = DetectOptions{}.somaWand;
+    if (supportsSomaScales(method) && !d.contains("somaMultiScale")) d["somaMultiScale"] = DetectOptions{}.somaMultiScale;
+    if (method == DetectMethod::NeoSomaCnn && !d.contains("cnnDevice")) d["cnnDevice"] = "auto";
+    if (method == DetectMethod::NeoSomaCnn && !d.contains("cnnWand")) d["cnnWand"] = DetectOptions{}.cnnWand;
+    if (!rule.classifier) j["classifier"] = "";
+    else if (j.contains("classifier") || method != previous)
+        j["classifier"] = switchedClassifier(previous, method, j.value("classifier", std::string()), classifierBeforeSoma);
     return j;
 }
 inline std::string fieldLabel(const std::string& path){
     static const std::map<std::string,std::string> names={
         {"/tau","tau [s]"},{"/fs","fs [Hz]"},{"/nbinned","Maximum detection bins"},{"/binSize","Frames per bin (0: auto)"},
         {"/classifier","Classifier (empty: off)"},{"/minDiameterUm","Minimum diameter [um]"},
-        {"/detection/method","Detector (0 Suite2p, 1 LCCD, 2 Hybrid, 3 neoSoma)"},{"/detection/diameter/0","Diameter Y [px]"},{"/detection/diameter/1","Diameter X [px]"},
+        {"/detection/method","Detector (0 Suite2p, 1 LCCD, 2 Hybrid, 3 neoSoma, 4 neoSoma CNN)"},
+        {"/detection/somaWand","Refine neoSoma contours with Magic wand"},
+        {"/detection/somaMultiScale","Review candidates at +/-15% soma diameter"},
+        {"/detection/cnnDevice","CNN device"},{"/detection/cnnWand","Refine CNN contours with Magic wand"},
+        {"/detection/diameter/0","Diameter Y [px]"},{"/detection/diameter/1","Diameter X [px]"},
         {"/detection/spatialScale","spatial_scale"},{"/detection/highpassNeuropil","spatial_hp_detect"},{"/detection/highpassTime","high_pass"},
         {"/detection/connected","Connected masks"},{"/detection/somaCrop","Soma crop"}
     };const auto it=names.find(path);return it==names.end()?path:it->second;

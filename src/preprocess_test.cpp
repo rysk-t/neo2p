@@ -602,6 +602,48 @@ static void quickConfigTests(const fs::path& dir){
     }
     check("Quick config target table and physical size match the existing estimator",targets&&base==original);
     const auto soma=quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::NeoSoma);
+    {
+        check("Quick config enables neoSoma contours on switching detectors", soma.at("detection").at("somaWand") == true);
+        auto saved = soma;
+        saved["detection"]["somaWand"] = false;
+        auto selected = quick::settings(saved,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::NeoSomaCnn);
+        selected = quick::settings(selected,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::NeoSoma);
+        DetectOptions restored;
+        readDetectionSettings(selected.at("detection"), restored);
+        check("The two Magic wand options are independent", !restored.somaWand && restored.cnnWand &&
+              detectionSettings(restored).at("somaWand") == false);
+        saved["detection"].erase("somaWand");
+        readDetectionSettings(saved.at("detection"), restored);
+        check("Earlier presets get the new default", restored.somaWand);
+    }
+    {
+        const auto cnn = DetectMethod::NeoSomaCnn;
+        auto selected = quick::settings(soma,12,true,.5,1.,.7,30,quick::Target::Normal,cnn);
+        check("Quick config enables contours and leaves classification off on switching to CNN",
+              selected["detection"]["method"] == int(cnn) && selected["detection"]["cnnDevice"] == "auto" &&
+              selected["detection"]["cnnWand"] == true && selected["classifier"] == "" &&
+              compatibleClassifier(cnn, kSomaClassifier, "custom.json").empty());
+        const auto back = quick::settings(selected,12,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::Suite2p,"custom.json");
+        check("Leaving CNN restores a previous classifier", back["classifier"] == "custom.json" &&
+              switchedClassifier(cnn, DetectMethod::NeoSoma, "", "custom.json") == kSomaClassifier);
+        selected["classifier"] = kBuiltinClassifier;
+        selected["detection"]["cnnDevice"] = "cpu";
+        auto resized = quick::settings(selected,14,true,.5,1.,.7,30,quick::Target::Normal,cnn);
+        ::s2p::RunOptions applied;
+        int xbin=1;
+        readSignalSettings(resized,applied,xbin);
+        check("Keeping CNN preserves the device and explicit classifier", applied.detect.method == cnn &&
+              applied.detect.cnnDevice == CnnDevice::Cpu && applied.classifier == kBuiltinClassifier);
+        selected["classifier"] = kCnnClassifier;
+        selected["detection"]["cnnWand"] = false;
+        resized = quick::settings(selected,14,true,.5,1.,.7,30,quick::Target::Normal,cnn);
+        readSignalSettings(resized,applied,xbin);
+        check("Quick config preserves explicit CNN review settings only on a compatible target",
+              !applied.detect.cnnWand && applied.classifier == kCnnClassifier &&
+              quick::settings(selected,14,true,.5,1.,.7,30,quick::Target::Axon,cnn)["classifier"] == "" &&
+              quick::settings(selected,14,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::Suite2p,"custom.json")
+                  ["classifier"] == "custom.json");
+    }
     const auto somaDendrite=quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Dendrite,DetectMethod::NeoSoma);
     check("Quick config detector: neoSoma with its classifier, none for non-soma targets",
           soma["detection"]["method"]==int(DetectMethod::NeoSoma)&&soma["classifier"]==kSomaClassifier&&
@@ -964,6 +1006,34 @@ static void movieRerunTests(const fs::path& root,const std::vector<Member>& ms){
     check("A loaded legacy result cannot write into a plane missing its ops",reopened&&
           !::s2p::saveIscell(current,err)&&err.find("Reopen")!=std::string::npos&&intact(),err);
 }
+// A re-run that writes no mov.npy does not leave the earlier run's beside its own results (as data.bin).
+static void staleMovieTests(const fs::path& root,const std::vector<Member>& ms){
+    const auto plane=root/"plane0",mov=plane/"mov.npy";
+    std::atomic<bool> stop{false};std::string err,report;std::vector<PlaneOutput> result;
+    RunOptions opt;opt.fs=30;opt.threads=2;opt.motion=RunOptions::kNone;opt.cells=false;
+    auto run=[&](bool movie,bool bin){err.clear();opt.movie=movie;opt.dataBin=bin;return runPipeline(ms,opt,root,result,report,err,stop);};
+    bool ok=run(true,false)&&fs::is_regular_file(mov);
+    check("Stale movie fixture: a run with a movie",ok,err);if(!ok)return;
+    std::ofstream(plane/"notes.txt")<<"keep";
+    const auto first=bytes(mov);
+    check("A re-run with a movie replaces it",run(true,false)&&bytes(mov)==first,err);
+    // written in place (no data.bin)
+    ok=run(false,false);
+    check("A re-run in place without a movie removes the earlier mov.npy",ok&&!fs::exists(mov)&&fs::exists(plane/"meanImg.npy")&&
+          bytes(plane/"notes.txt")=="keep",err);
+    // the folder set aside (data.bin)
+    ok=run(true,true)&&fs::is_regular_file(mov)&&run(false,true);
+    check("A re-run with data.bin and without a movie does not carry the earlier mov.npy over",ok&&!fs::exists(mov)&&
+          fs::exists(plane/"data.bin")&&bytes(plane/"notes.txt")=="keep"&&!fs::exists(root/"plane0.before-run"),err);
+    // a folder of that name is not the program's
+    fs::create_directory(mov);
+    std::ofstream(mov/"note")<<"original";
+    ok=run(false,false);
+    check("A folder named mov.npy stays through a re-run in place",ok&&bytes(mov/"note")=="original",err);
+    ok=run(false,true);
+    check("A folder named mov.npy stays through a re-run with data.bin",ok&&bytes(mov/"note")=="original"&&
+          !fs::exists(root/"plane0.before-run"),err);
+}
 static void correlationReplayTests(const fs::path& dir){
     const auto a=dir/"corr-a.tif",b=dir/"corr-b.tif",root=dir/"corr-run";
     std::atomic<bool> no{false};std::string err,report;std::vector<Member> ms;
@@ -1069,6 +1139,7 @@ static void correlationReplayTests(const fs::path& dir){
     }
     check("Correlation replay leaves frozen correction artifacts unchanged",calBefore==bytes(cal)&&motionBefore==bytes(fs::u8path(ops.at("motion_file").get<std::string>())));
     movieRerunTests(dir/"movie-rerun",ms);
+    staleMovieTests(dir/"stale-movie",ms);
 }
 static void correlationIdentityTests(const fs::path& dir){
     const auto first=dir/"day-one"/"recording",second=dir/"day-two"/"recording";

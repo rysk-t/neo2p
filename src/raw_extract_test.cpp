@@ -3,6 +3,7 @@
 #include "raw_extract.h"
 #include "pipeline.h"
 #include "plain_tiff.h"
+#include "s2p_run.h"
 #include "npy.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <random>
@@ -117,6 +119,76 @@ static void testPipeline(){
     o.preprocessing.filters.scope=preprocess::FilterScope::None;
     require(runPipeline(members,o,dir/"unused-filter",out,report,e,no),"raw extraction accepts unused filter");
     std::puts("PASS  --run raw extraction and default identity, incompatible filters rejected");
+}
+
+// The diagnostics are a row a ROI as F.npy: an edit that moves ROIs between the plane and its junk moves their rows.
+static void testRoiEdit(){
+    const fs::path dir=fs::temp_directory_path()/fs::u8path("neo2p_raw_edit_test_"+std::to_string(Clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);struct Clean{fs::path p;~Clean(){std::error_code e;fs::remove_all(p,e);}} clean{dir};
+    PlainTiffWriter writer;PlainTiffWriter::Layout l;l.width=l.height=32;l.frames=14;std::string e,report;
+    const auto tif=dir/"a.tif";require(writer.open(tif,l,e),"synthetic TIFF open");
+    std::vector<uint16_t> a(1024);
+    for(int t=0;t<14;++t){for(size_t i=0;i<a.size();++i)a[i]=uint16_t(1000+i%32+2*(i/32)+t*t);require(writer.writePage(t,a.data(),e),"write TIFF");}
+    require(writer.close(1,e),"close TIFF");auto r=std::make_shared<core::vproc::Recording>();require(r->openTiff({tif},{},fs::path(),e),"read TIFF");
+    Member m;m.r=r;m.file=tif;m.name=m.e.name="a";std::vector<Member> members{m};
+    RunOptions o;o.motion=RunOptions::kNone;o.fs=30;o.threads=2;o.xbin=2;o.extract.rawMode=RawExtractMode::Adjoint;
+    RoiInput r0,r1,r2;r0.plane=r1.plane=r2.plane=0;
+    r0.xpix={6,7,6,7,6,7};r0.ypix={9,9,10,10,11,11};
+    r1.xpix={2,3,2,3};r1.ypix={20,20,21,21};
+    r2.xpix={10,11,12,10,11,12,10,11,12};r2.ypix={3,3,3,4,4,4,5,5,5};
+    o.rois={r0,r1,r2};std::vector<PlaneOutput> out;
+    require(runPipeline(members,o,dir/"run",out,report,e,no),e.c_str());
+    const auto plane=dir/"run/plane0";
+    const std::vector<std::string> files={"F_weight_sq.npy","Fneu_weight_sq.npy","F_weight_mass.npy","Fneu_weight_mass.npy"};
+    const size_t T=14;
+    const float unknown=std::numeric_limits<float>::quiet_NaN();
+    auto read=[&](const fs::path& f){
+        std::vector<float> v;std::vector<int64_t> sh;
+        require(readNpyAs(f,"<f4",sh,v)&&sh.size()==2&&sh[1]==int64_t(T)&&v.size()==size_t(sh[0])*T,"read a diagnostic");return v;
+    };
+    std::vector<std::vector<float>> first;
+    for(const auto& f:files)first.push_back(read(plane/f));
+    require(first[0].size()==3*T&&!std::equal(first[0].begin(),first[0].begin()+T,first[0].begin()+T)&&
+            !std::equal(first[0].begin()+T,first[0].begin()+2*T,first[0].begin()+2*T),"the run's rows differ between the ROIs");
+    // (-1: a row that is not a number)
+    auto holds=[&](const fs::path& d,const std::vector<int>& want){
+        for(size_t k=0;k<files.size();++k){
+            const auto v=read(d/files[k]);
+            if(v.size()!=want.size()*T)return false;
+            for(size_t j=0;j<want.size();++j)for(size_t t=0;t<T;++t){
+                const float x=v[j*T+t];
+                if(want[j]<0?!std::isnan(x):std::memcmp(&x,&first[k][size_t(want[j])*T+t],sizeof x)!=0)return false;
+            }
+        }
+        return true;
+    };
+    auto rowsOf=[&](const fs::path& f){std::vector<float> v;std::vector<int64_t> sh;require(readNpyAs(f,"<f4",sh,v)&&sh.size()==2,"read traces");return sh[0];};
+    ::s2p::PlaneData p;require(::s2p::loadPlane(plane,p,e),e.c_str());
+    require(::s2p::removeRois(p,{0},e),e.c_str());
+    require(rowsOf(plane/"F.npy")==2&&holds(plane,{1,2})&&holds(plane/"junk",{0})&&holds(plane/"detected",{0,1,2}),"a removed ROI's rows go to the junk");
+    // a publication that fails leaves every file as it was
+    ::s2p::RoiEditTestHooks fail;fail.failPublishAfter=1;
+    require(!::s2p::removeRois(p,{1},e,&fail)&&p.stat.size()==2&&rowsOf(plane/"F.npy")==2&&holds(plane,{1,2})&&holds(plane/"junk",{0}),"a failed edit moves no row");
+    require(::s2p::removeRois(p,{1},e),e.c_str());
+    require(rowsOf(plane/"F.npy")==1&&holds(plane,{1})&&holds(plane/"junk",{0,2})&&holds(plane/"detected",{0,1,2}),"a second removal adds to the junk's rows");
+    require(::s2p::restoreJunk(p,{0},e),e.c_str());
+    require(rowsOf(plane/"F.npy")==2&&holds(plane,{1,0})&&holds(plane/"junk",{2}),"a restored ROI's rows come back at the end");
+    require(::s2p::restoreJunk(p,{0},e),e.c_str());
+    require(rowsOf(plane/"F.npy")==3&&holds(plane,{1,0,2})&&!fs::exists(plane/"junk"),"the last restored ROI leaves no junk");
+    // a reopened plane edits the same
+    ::s2p::PlaneData again;require(::s2p::loadPlane(plane,again,e),e.c_str());
+    require(::s2p::removeRois(again,{0,2},e)&&holds(plane,{0})&&holds(plane/"junk",{1,2}),"two ROIs removed at once");
+    // a junk made without the rows (an earlier version's edit): what is not known is not a number
+    for(const auto& f:files)fs::remove(plane/"junk"/f);
+    require(::s2p::removeRois(again,{0},e),e.c_str());
+    require(rowsOf(plane/"F.npy")==0&&holds(plane,{})&&holds(plane/"junk",{-1,-1,0}),"unknown junk rows are not a number");
+    require(::s2p::restoreJunk(again,{1,2},e)&&holds(plane,{-1,0})&&holds(plane/"junk",{-1}),"unknown rows restored as not a number");
+    // a file that is not a row a ROI (an earlier version removed ROIs and left it) is left as it is
+    const auto stale=read(plane/"F_weight_sq.npy");
+    require(writeNpy(plane/"F_weight_sq.npy","<f4",{3,int64_t(T)},first[0]),"write a stale diagnostic");
+    require(::s2p::removeRois(again,{0},e),e.c_str());
+    require(read(plane/"F_weight_sq.npy")==first[0]&&read(plane/"Fneu_weight_sq.npy").size()==T&&stale.size()==2*T,"a mismatched file is not touched");
+    std::puts("PASS  ROI edits move the raw extraction diagnostics' rows with their ROIs");
 }
 
 // Adaptation of the fixed-cell synthetic generator from denoise-llr commit
@@ -293,6 +365,6 @@ static void benchmark(const fs::path& out,int W,int T,int threads){
 int main(int argc,char** argv){
     try{
         if(argc>=3&&std::string(argv[1])=="--benchmark"){benchmark(fs::u8path(argv[2]),argc>3?std::stoi(argv[3]):192,argc>4?std::stoi(argv[4]):2200,argc>5?std::stoi(argv[5]):4);return 0;}
-        testWeights();testComposition();testWhiteNoise();testPipeline();return 0;
+        testWeights();testComposition();testWhiteNoise();testPipeline();testRoiEdit();return 0;
     }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

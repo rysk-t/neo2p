@@ -21,18 +21,19 @@ namespace s2p::curation {
 enum Column { Id, Cell, Prob, NeoProb, Skew, Snr, Compact, Npix, Std, Aspect, Radius, Roughness, Solidity, PeakZ, FRatio,
               MaxF, NeuCorr, Asym, ImgCorr, Overlap, SpksZ, MaxFExZ, VcorrRing, MaxPRing, MeanImg,
               MeanRingZ, CoreShell, AngularSupport, TimeAsym, TauMatchZ, SecondPeakZ, NeuRegPeakZ, NeuSlope,
-              ImgCorrMean, ImgCorrAct, LamEffFrac, DiamRatio, SomaScore, SomaReview, SomaMotionR2, ColumnCount };
+              ImgCorrMean, ImgCorrAct, LamEffFrac, DiamRatio, SomaScore, SomaReview, SomaMotionR2, Scale, ColumnCount };
 constexpr int FirstAdvanced = MaxF;
 constexpr bool columnVisible(int c, bool advanced, bool soma = true) {
-    return (advanced && (soma || c < SomaScore)) || c < FirstAdvanced || c == MeanImg;
+    return (advanced && (soma || c < SomaScore)) || c < FirstAdvanced || c == MeanImg || c == Scale;
 }
 // Keep the stored column IDs stable while bringing the model scores into view beside Cell and Type.
 inline std::vector<int> tableColumns(bool advanced, bool soma) {
     std::vector<int> columns;
     columns.reserve(ColumnCount);
-    for (int c = 0; c < ColumnCount; ++c)
+    for (int c = 0; c < Scale; ++c)
         if (columnVisible(c, advanced, soma)) columns.push_back(c);
     if (advanced && soma) std::rotate(columns.begin() + Prob, columns.begin() + SomaScore, columns.end());
+    columns.insert(columns.begin() + Prob, Scale);
     return columns;
 }
 // Persisted ImGui user IDs: 24 already belongs to Type. Keep old settings valid when appending measures.
@@ -45,7 +46,7 @@ inline const char* columnName(int c) {
                                   "Solidity", "PeakZ", "F/Fneu", "MaxF", "NeuCorr", "Asym", "ImgCorr", "Overlap", "SpksZ", "MaxFExZ",
                                   "VcorrRing", "MaxPRing", "MeanImg", "MeanRingZ", "CoreShell", "AngularSupport", "TimeAsym",
                                   "TauMatchZ", "SecondPeakZ", "NeuRegPeakZ", "NeuSlope", "ImgCorrMean", "ImgCorrAct", "LamEffFrac", "DiamRatio",
-                                  "SomaScore", "SomaReview", "MotionR2"};
+                                  "SomaScore", "SomaReview", "MotionR2", "Scale"};
     return c >= 0 && c < ColumnCount ? names[c] : "";
 }
 
@@ -84,6 +85,8 @@ inline const char* columnTip(int c, bool japanese) {
          "この面の中での確認用スコア。構造の順位を 75%、活動の順位を 25% として合わせます。"},
         {"Fraction of activity explained by residual motion on held-out bins. Review at 0.25 or above.",
          "別の時間区間で残留運動から説明できた活動の割合。0.25 以上は確認を推奨します。"},
+        {"Diameter used for detection relative to the reference. 0% also marks manually added ROIs.",
+         "基準径に対する検出時の直径の差。手動追加の ROI も 0% です。"},
     };
     return c>=MeanImg && c<ColumnCount ? text[c-MeanImg][japanese?1:0] : "";
 }
@@ -130,6 +133,7 @@ inline double value(const std::vector<RoiStat>& stat, const std::vector<double>&
         case SomaScore: return s.somaScore;
         case SomaReview: return s.somaReview;
         case SomaMotionR2: return s.somaMotionR2;
+        case Scale: return s.somaDiameterOffset;
         default: return i;
     }
 }
@@ -146,14 +150,18 @@ inline void sortRows(std::vector<int>& rows, const std::vector<RoiStat>& stat, c
     });
 }
 
-// The ROIs whose `col` is within [lo, hi] ("choose a range on the histogram to select ROIs"), among the cells
-// (among 0), the not cells (1) or all (2), in ROI order; unknown values (NaN) never.
+// The image, ROI list, scatter and histogram use the same Cell label.
+inline bool inGroup(bool cell, int among) {
+    return among == 2 || (among == 0) == cell;
+}
+
+// The ROIs whose column falls within [lo, hi] in ROI order. Unknown values are excluded.
 inline std::vector<int> inRange(const std::vector<RoiStat>& stat, const std::vector<double>& iscell, Column col, double lo, double hi, int among) {
     std::vector<int> out;
     if (lo > hi) std::swap(lo, hi);
     for (int i = 0; i < int(stat.size()) && size_t(2 * i) < iscell.size(); ++i) {
         const bool cell = iscell[size_t(2 * i)] > 0.5;
-        if (among != 2 && (among == 0) != cell) continue;
+        if (!inGroup(cell, among)) continue;
         const double x = value(stat, iscell, i, col);
         if (std::isfinite(x) && x >= lo && x <= hi) out.push_back(i);
     }

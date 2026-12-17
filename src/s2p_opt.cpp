@@ -729,6 +729,7 @@ bool optimizeDetectBinned(const std::vector<float>& input, int nb, int h, int w,
                           const std::atomic<bool>& cancel, Progress* progress) {
     out = {};
     if (cancel) return err = "Canceled", false;
+    if (base.detect.method == neo2p::DetectMethod::NeoSomaCnn) return err = neo2p::cnnOptimizeError, false;
     if (h < 16 || w < 16 || nb < 2 || input.size() != size_t(nb) * h * w)
         return err = "Auto-optimize: invalid binned movie", false;
     if (base.maxBins > 0 && base.vmultBins == 0) {
@@ -796,6 +797,7 @@ bool optimizeDetect(const Source& src, int planeIndex, const RunOptions& base, O
                     const std::atomic<bool>& cancel, Progress* progress) {
     out = {};
     if (cancel) return err = "Canceled", false;
+    if (base.detect.method == neo2p::DetectMethod::NeoSomaCnn) return err = neo2p::cnnOptimizeError, false;
     if ((!src.frame && !src.frameEx) || src.W < 16 || src.H < 16 || planeIndex < 0 || planeIndex >= int(src.planes.size()))
         return err = "Auto-optimize: invalid source plane", false;
     const double fps = base.fs > 0 ? base.fs : src.fs;

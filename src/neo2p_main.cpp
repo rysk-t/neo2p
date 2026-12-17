@@ -11,6 +11,12 @@
 //                                          movie in one read; the cells (detection, F / Fneu, spks, iscell)
 //   neo2p --detect BINNED.npy OUTDIR [options]          the detection alone
 //   neo2p --extract STAT.json MOVIE OUTDIR [options]    the cells' traces from given ROIs on a registered movie
+//   neo2p --info PATH [OUT.json]            what a recording is, as JSON
+//   neo2p --frames PATH OUT.npy [options]   its frames as a .npy
+//   neo2p --deconvolve F.npy FNEU.npy OUTDIR --fs HZ --tau S    the spikes of traces
+//   neo2p --post-run RESULTS [SPEC.json] OUT    a finished run's post-process table
+//   neo2p --corr-map PATH OUT.npy --from RUNDIR --roi I    a ROI's correlation map over a finished run's frames
+//   neo2p --cluster-map TRACES.npy OUT.json [options]       traces' rows grouped, as the post-process window's Cluster map
 //
 // Results and errors go to OUT.txt (--run: OUTDIR/run.txt); the exit code is 0 on success.
 #include <cstdio>
@@ -55,9 +61,24 @@ static int neo2pMain(int argc, wchar_t** argv) {
                "       --run preprocessing: [--scan none|auto|file] [--scan-kernel short|long] [--preprocess none|recommended|file SETTINGS.json] [--denoise-method none|wiener|mp-hard|optimal|xy-gaussian|xy-median|time-gaussian|time-median|gat-<method>|deepcad-rt] [--denoise-scope detect|extract|both|none (signal = both)] [--deepcad-profile eval|official] [--deepcad-model DIR] [--deepcad-device cuda|cpu]\n"
                "       CPU requires allow_cpu: true in neo2p_deepcad.yaml beside the child; CPU training is extremely slow, no fallback.\n"
                "       --run DeepCAD training: [--deepcad-patch-t N] [--deepcad-patch-xy N] [--deepcad-batch-size N] [--deepcad-epochs N] [--deepcad-steps-per-epoch N] [--deepcad-val-frac R] [--deepcad-val-batches N] [--deepcad-lr R] [--deepcad-seed N] [--deepcad-ram-gb GiB] [--deepcad-checkpoint last|best]\n"
+               "       --run: [--progress] (for a program driving neo2p: progress lines on stderr; the line cancel on stdin stops the run)\n"
                "       --run / --detect: [--max-iterations N] (default 20000)\n"
-               "       --run / --detect: [--detector neosoma|suite2p] (default neoSoma, beta) [--soma-threshold Z] [--soma-polarity auto|bright|dark|both]\n"
-               "       --run / --extract: --classifier FILE|builtin:suite2p|builtin:neosoma (requires scored neoSoma ROIs; --run neoSoma's default)\n"
+               "       --run / --detect: [--detector neosoma|suite2p|neosoma-cnn] (default neoSoma, beta) [--soma-threshold Z] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand] (wand on by default)\n"
+               "       --run / --detect: [--soma-wand-grow] (neoSoma only, allow Magic wand to expand masks at supported outer edges)\n"
+               "       --run / --detect: neoSoma CNN (Beta) [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] (wand on by default, auto tries OpenCL then CPU)\n"
+               "       --run / --detect: [--soma-multiscale|--no-soma-multiscale] (neoSoma and CNN, on by default, review candidates at +/-15% diameter)\n"
+               "       --run / --extract: --classifier FILE|builtin:suite2p|builtin:neosoma|builtin:neosoma-cnn\n"
+               "       --detect: --cnn-extra-candidates keeps a wider set for --extract --classifier builtin:neosoma-cnn\n"
+               "     | --info PATH [OUT.json] | --frames PATH OUT.npy [--plane K] [--z Z] [--t A:B[:STEP]] [--valid VALID.npy] [--from OUTDIR] [--progress]\n"
+               "       --info / --frames: [--join PATH]... [--depth N] [--planes-by-frame N] (as --run's); the frames as neo2p reads them (int16), not motion-corrected\n"
+               "       --frames --from OUTDIR: a finished run's frames of its plane K instead, motion-corrected as that run read them (PATH: its recording)\n"
+               "       --extract STAT.json PATH OUTDIR --from RUNDIR [--plane K] [--join PATH]: the traces over a finished run's frames, as --run extracts them (PATH: its recording)\n"
+               "     | --deconvolve F.npy FNEU.npy OUTDIR --fs HZ --tau S [--neucoeff C] [--win-baseline S] [--sig-baseline N] [--threads N]\n"
+               "     | --post-run RESULTS [SPEC.json] OUT (a finished run's post-process table: OUT/traces.npy, rows.csv, settings.json)\n"
+               "     | --corr-map PATH OUT.npy --from RUNDIR --roi I [--plane K] [--stat STAT.json] [--info INFO.json] [--data-bin] [--join PATH]... [--threads N] [--progress]\n"
+               "       (a ROI's correlation map over a finished run's frames, every plane of its recording PATH; --data-bin: the run's data.bin when PATH is not there)\n"
+               "     | --cluster-map TRACES.npy OUT.json [--method kmeans|rastermap] [--clusters K]\n"
+               "       (the rows of TRACES (float32, rows x frames) grouped as the post-process window's Cluster map: each row's label and position in OUT.json)\n"
                "     | --scan-estimate PATH OUTDIR [--frames N] [--tiff-count N] [--uniform] [--z N] [--first-scan-ordinal N]\n"
                "       [--scan-bidirectional [auto|no] [--scan-forward even|odd] [--scan-fill F|auto]] [--scan-kernel short|long] [--phase-only] [--suite2p-bidiphase N]\n"
                "     | --denoise-test IN OUTDIR [--method none|wiener|mp-hard|optimal] [--image H,W] [--patch N] [--chunk N] [--overlap N] [--valid mask.npy]\n"

@@ -6,16 +6,23 @@
 #include "run_path.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cwchar>
 #include <fstream>
 #include <limits>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -25,6 +32,8 @@
 #include "npy.h"
 #include "pipeline.h"
 #include "preprocess_preview.h"
+#include "recording_read.h"
+#include "s2p_view.h"
 #include "plain_tiff.h"
 #include "stat_io.h"
 #include "text.h"
@@ -464,6 +473,95 @@ int roiCheck(const fs::path& path, const fs::path& out, const std::vector<std::a
     return 0;
 }
 
+namespace {
+
+bool parseDetector(const std::wstring& name, bool fullRun, DetectMethod& method) {
+    if (name == L"neosoma-cnn") method = DetectMethod::NeoSomaCnn;
+    else if (name == L"neosoma" || name == L"soma") method = DetectMethod::NeoSoma;
+    else if (name == L"suite2p") method = DetectMethod::Suite2p;
+    else if (fullRun && name == L"lccd") method = DetectMethod::Lccd;
+    else if (fullRun && name == L"hybrid") method = DetectMethod::Hybrid;
+    else return false;
+    return true;
+}
+
+bool fixedByCnn(const std::wstring& arg) {
+    return arg == L"--soma-threshold" || arg == L"--soma-tau-bins" || arg == L"--lccd-threshold" ||
+           arg == L"--threshold" || arg == L"--high-pass" || arg == L"--spatial-scale" || arg == L"--connected";
+}
+
+// --run's --progress, for a program that drives neo2p (the Python package): the stage and its count as lines on stderr,
+//
+//   @neo2p-progress {"done":120,"stage":"Motion correction","total":400}
+//
+// when a stage begins and, while its count moves, five times a second (total 0: not known; the stages and counts are
+// RunOptions::stage's, as the window shows them).
+struct ProgressLines {
+    std::mutex mu;
+    std::string stage;
+    int total = 0, last = -1;
+    std::atomic<int> done{0};
+    std::condition_variable wake;  // the ticker's wait, ended at once when the command is done (--frames: a short read)
+    bool stop = false;             // mu held
+    std::thread ticker;
+
+    void print(int n) {  // mu held
+        const nlohmann::json line = {{"stage", stage}, {"done", n}, {"total", total}};
+        std::fputs(("@neo2p-progress " + line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n").c_str(), stderr);
+        std::fflush(stderr);
+        last = n;
+    }
+    void begin(const std::string& s, int n, int initial) {
+        std::lock_guard<std::mutex> lk(mu);
+        stage = s, total = n, done = initial;
+        print(initial);
+    }
+    // The lines while the count moves; none once `cancel` is set (the reader may have stopped reading).
+    void start(const std::atomic<bool>& cancel) {
+        ticker = std::thread([this, &cancel] {
+            std::unique_lock<std::mutex> lk(mu);
+            while (!wake.wait_for(lk, std::chrono::milliseconds(200), [this] { return stop; })) {
+                const int n = done;
+                if (n != last && !stage.empty() && !cancel) print(n);
+            }
+        });
+    }
+    ~ProgressLines() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        wake.notify_all();
+        if (ticker.joinable()) ticker.join();
+    }
+};
+
+// With --progress: the line "cancel" on stdin sets `cancel`, and the run stops as the window's Cancel stops it. Read
+// with the system's own calls: a thread waiting in stdio holds the stream's lock, which exit() waits for. The thread is
+// left to itself (it ends with stdin, or the process), so `cancel` must outlive the caller.
+void cancelOnInput(std::atomic<bool>& cancel) {
+    std::thread([&cancel] {
+        std::string line;
+        for (;;) {
+            char c = 0;
+#ifdef _WIN32
+            DWORD n = 0;
+            if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), &c, 1, &n, nullptr) || n != 1) return;
+#else
+            if (::read(0, &c, 1) != 1) return;
+#endif
+            if (c == '\n') {
+                if (line == "cancel") { cancel = true; return; }
+                line.clear();
+            } else if (c != '\r' && line.size() < 16) {
+                line += c;
+            }
+        }
+    }).detach();
+}
+
+}  // namespace
+
 int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** argv, int first) {
     const auto outDir=neo2p::ioPath(output,48);
     std::string safeReason;
@@ -488,9 +586,13 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     int planesByFrame = 0;  // --planes-by-frame: openEntry's
     std::vector<fs::path> joins;  // a session: the recordings after PATH (--join), or a folder's (--depth)
     int depth = 1;
+    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false;
+    std::wstring fixedOption;
     bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
+    bool driven = false;  // --progress: progress lines on stderr, "cancel" on stdin (ProgressLines, cancelOnInput)
     for (int i = first; i < argc; ++i) {
         const std::wstring a = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (fixedByCnn(a)) fixedOption = a;
         explicitPreprocess|=a==L"--scan"||a==L"--scan-file"||a==L"--scan-kernel"||a==L"--scan-bidirectional"||
             a==L"--scan-forward"||a==L"--scan-fill"||a==L"--scan-frames"||a==L"--first-scan-ordinal"||
             a==L"--denoise"||a==L"--denoise-method"||a==L"--denoise-scope"||a==L"--filter-scope"||
@@ -504,7 +606,19 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         };
         double d = 0;
         bool ok = true, flag = false;
-        if (a == L"--keep-binned") ro.keepBinned = true, flag = true;
+        if (a == L"--soma-multiscale" || a == L"--no-soma-multiscale") {
+            ro.detect.somaMultiScale = a == L"--soma-multiscale";
+            scalesGiven = flag = true;
+        } else if (a == L"--soma-wand" || a == L"--no-soma-wand") {
+            ro.detect.somaWand = a == L"--soma-wand";
+            somaWandGiven = flag = true;
+        } else if (a == L"--soma-wand-grow") {
+            ro.detect.somaWandGrow = flag = true;
+        } else if (a == L"--cnn-wand" || a == L"--no-cnn-wand") {
+            ro.detect.cnnWand = a == L"--cnn-wand";
+            cnnWandGiven = flag = true;
+        } else if (a == L"--keep-binned") ro.keepBinned = true, flag = true;
+        else if (a == L"--progress") driven = true, flag = true;
         else if (a == L"--mc-block-um") ro.mc.blockUm = true, flag = true;  // the blocks about square on the sample (as --export)
         else if (a == L"--movie") ro.movie = true, flag = true;
         else if (a == L"--data-bin") ro.dataBin = true, flag = true;  // the earlier viewer's --bin (neo2p's --bin N: the bin)
@@ -646,6 +760,11 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         } else if (a == L"--preset") {  // the RCaMP3 or jGCaMP7f settings: the options before it reset
             ok = v == L"rcamp3" || v == L"jgcamp7f";
             if (ok) v == L"rcamp3" ? neo2p::rcamp3Preset(ro) : neo2p::jgcamp7fPreset(ro);
+            fixedOption.clear();
+            cnnDeviceGiven = cnnWandGiven = somaWandGiven = scalesGiven = false;
+            ro.detect.somaMultiScale = DetectOptions{}.somaMultiScale;
+            ro.detect.somaWand = DetectOptions{}.somaWand;
+            ro.detect.cnnWand = DetectOptions{}.cnnWand;
         } else if (a == L"--mc-block") {
             ok = number(8, 1024, d), ro.mc.block = int(d);
         } else if (a == L"--mc-method") {
@@ -675,11 +794,10 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         } else if (a == L"--diameter") {
             ok = number(2, 200, d), ro.detect.diameter[0] = ro.detect.diameter[1] = d;
         } else if (a == L"--detector") {
-            ok = v == L"suite2p" || v == L"lccd" || v == L"hybrid" || v == L"neosoma" || v == L"soma";
-            if (v == L"lccd") ro.detect.method = neo2p::DetectMethod::Lccd;
-            else if (v == L"hybrid") ro.detect.method = neo2p::DetectMethod::Hybrid;
-            else if (v == L"neosoma" || v == L"soma") ro.detect.method = neo2p::DetectMethod::NeoSoma;
-            else ro.detect.method = neo2p::DetectMethod::Suite2p;
+            ok = parseDetector(v, true, ro.detect.method);
+        } else if (a == L"--cnn-device") {
+            ok = parseCnnDevice(u8(fs::path(v)), ro.detect.cnnDevice);
+            cnnDeviceGiven = true;
         } else if (a == L"--lccd-threshold") {
             ok = number(0, std::numeric_limits<double>::max(), d) && d > 0;
             ro.detect.lccdThreshold = d;
@@ -707,8 +825,22 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         if (!ok) return fail("bad option " + u8(fs::path(a)) + (flag || v.empty() ? "" : " " + u8(fs::path(v))));
         if (!flag) ++i;
     }
+    if (scalesGiven && (!neo2p::supportsSomaScales(ro.detect.method) || !ro.rois.empty() || !ro.cells))
+        return fail("--soma-multiscale / --no-soma-multiscale requires --detector neosoma or neosoma-cnn without --rois or --no-cells");
+    if (somaWandGiven && (ro.detect.method != DetectMethod::NeoSoma || !ro.rois.empty() || !ro.cells))
+        return fail("--soma-wand / --no-soma-wand requires --detector neosoma without --rois or --no-cells");
+    if (ro.detect.somaWandGrow && (ro.detect.method != DetectMethod::NeoSoma || !ro.detect.somaWand || !ro.rois.empty() || !ro.cells))
+        return fail("--soma-wand-grow requires --detector neosoma with Magic wand on and without --rois or --no-cells");
+    if (cnnWandGiven && (ro.detect.method != DetectMethod::NeoSomaCnn || !ro.rois.empty() || !ro.cells))
+        return fail("--cnn-wand / --no-cnn-wand requires --detector neosoma-cnn without --rois or --no-cells");
+    if (cnnDeviceGiven && ro.detect.method != DetectMethod::NeoSomaCnn)
+        return fail("--cnn-device requires --detector neosoma-cnn");
+    if (ro.detect.method == DetectMethod::NeoSomaCnn && !fixedOption.empty())
+        return fail(u8(fs::path(fixedOption)) + " does not apply to neoSoma CNN");
     if (polarityGiven && ro.detect.method != neo2p::DetectMethod::NeoSoma)
         return fail("--soma-polarity / --soma-dark-cores requires --detector neosoma");
+    if (ro.classifier == neo2p::kCnnClassifier && (!ro.cells || !ro.rois.empty() || ro.detect.method != DetectMethod::NeoSomaCnn))
+        return fail("builtin:neosoma-cnn requires --detector neosoma-cnn without --no-cells or --rois");
     if (ro.classifier == neo2p::kSomaClassifier && ro.detect.method != neo2p::DetectMethod::NeoSoma && ro.rois.empty())
         return fail("builtin:neosoma requires --detector neosoma");
     if (ro.optimize && (!ro.cells || !ro.rois.empty()))
@@ -742,7 +874,8 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     if(!ro.preprocessing.alignFile.empty()&&!ro.preprocessing.alignReference.empty())return fail("--align-file and --align-ref are mutually exclusive");
     if (ro.cells && ro.classifier.empty() && ro.detect.method == neo2p::DetectMethod::NeoSoma && ro.rois.empty())
         ro.classifier = neo2p::kSomaClassifier;  // neoSoma's own classifier by default (v0.9.5)
-    if (ro.cells && ro.classifier.empty()) {  // the default: neo2p_classifier.json beside the exe (tools/suite2p_classifier.py)
+    // The CNN has already selected its masks. Only apply a second classifier if explicitly requested.
+    if (ro.cells && ro.classifier.empty() && (ro.detect.method != DetectMethod::NeoSomaCnn || !ro.rois.empty())) {
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         const fs::path c = neo2p::defaultClassifier(fs::path(exe).parent_path());  // neo2p_classifier.json first
@@ -773,11 +906,16 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     ro.preprocessing.emitScanWarnings=true;
     const std::string label = session.size() == 1 ? session[0].e.label
                                                    : fmt("%zu recordings: %s - %s", session.size(), session.front().name.c_str(), session.back().name.c_str());
-    std::atomic<bool> cancel{false};
-    std::atomic<int> done{0};
+    static std::atomic<bool> cancel{false};  // static: cancelOnInput's thread can outlive this call
+    ProgressLines lines;
+    if (driven) {
+        ro.stage = [&lines](const std::string& stage, int total, int initial) { lines.begin(stage, total, initial); };
+        lines.start(cancel);
+        cancelOnInput(cancel);
+    }
     std::vector<neo2p::PlaneOutput> res;
     std::string report;
-    if (!neo2p::runPipeline(session, ro, outDir, res, report, err, cancel, &done)) { o << label << "\n" << report; return fail(err); }
+    if (!neo2p::runPipeline(session, ro, outDir, res, report, err, cancel, &lines.done)) { o << label << "\n" << report; return fail(err); }
     o << label << "\n" << report;
     return 0;
 }
@@ -796,11 +934,37 @@ struct CellArgs {
 };
 CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = false) {
     CellArgs c;
+    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false;
+    std::wstring fixedOption;
     bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
     for (int i = first; i < argc && c.bad.empty(); ++i) {
         const std::wstring a = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (fixedByCnn(a)) fixedOption = a;
         double p = 0, q = 0;
         bool ok = !v.empty();
+        if (detecting && (a == L"--soma-multiscale" || a == L"--no-soma-multiscale")) {
+            c.det.somaMultiScale = a == L"--soma-multiscale";
+            scalesGiven = true;
+            continue;
+        }
+        if (detecting && a == L"--cnn-extra-candidates") {
+            c.det.cnnExtraCandidates = true;
+            continue;
+        }
+        if (detecting && (a == L"--soma-wand" || a == L"--no-soma-wand")) {
+            c.det.somaWand = a == L"--soma-wand";
+            somaWandGiven = true;
+            continue;
+        }
+        if (detecting && a == L"--soma-wand-grow") {
+            c.det.somaWandGrow = true;
+            continue;
+        }
+        if (detecting && (a == L"--cnn-wand" || a == L"--no-cnn-wand")) {
+            c.det.cnnWand = a == L"--cnn-wand";
+            cnnWandGiven = true;
+            continue;
+        }
         if (detecting && a == L"--soma-dark-cores") {
             c.det.somaPolarity = neo2p::SomaPolarity::Both, polarityGiven = true;
             continue;
@@ -813,8 +977,10 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         } else if (detecting && a == L"--soma-polarity") {
             ok = neo2p::parseSomaPolarity(fs::path(v).u8string(), c.det.somaPolarity), polarityGiven = true;
         } else if (detecting && a == L"--detector") {
-            ok = v == L"suite2p" || v == L"neosoma" || v == L"soma";
-            c.det.method = (v == L"neosoma" || v == L"soma") ? neo2p::DetectMethod::NeoSoma : neo2p::DetectMethod::Suite2p;
+            ok = parseDetector(v, false, c.det.method);
+        } else if (detecting && a == L"--cnn-device") {
+            ok = parseCnnDevice(fs::path(v).u8string(), c.det.cnnDevice);
+            cnnDeviceGiven = true;
         } else if (a == L"--valid") {
             c.valid = v;
         } else if (a == L"--noise-reference") {
@@ -841,6 +1007,22 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         if (!ok) c.bad = "bad option " + fs::path(a).u8string() + (v.empty() ? "" : " " + fs::path(v).u8string());
         ++i;
     }
+    if (c.bad.empty() && scalesGiven && !neo2p::supportsSomaScales(c.det.method))
+        c.bad = "--soma-multiscale / --no-soma-multiscale requires --detector neosoma or neosoma-cnn";
+    if (c.bad.empty() && c.det.cnnExtraCandidates && c.det.method != DetectMethod::NeoSomaCnn)
+        c.bad = "--cnn-extra-candidates requires --detector neosoma-cnn";
+    if (c.bad.empty() && detecting && c.classifier == neo2p::kCnnClassifier)
+        c.bad = "Use --cnn-extra-candidates for --detect, then --extract with --classifier builtin:neosoma-cnn";
+    if (c.bad.empty() && somaWandGiven && c.det.method != DetectMethod::NeoSoma)
+        c.bad = "--soma-wand / --no-soma-wand requires --detector neosoma";
+    if (c.bad.empty() && c.det.somaWandGrow && (c.det.method != DetectMethod::NeoSoma || !c.det.somaWand))
+        c.bad = "--soma-wand-grow requires --detector neosoma with Magic wand on";
+    if (c.bad.empty() && cnnWandGiven && c.det.method != DetectMethod::NeoSomaCnn)
+        c.bad = "--cnn-wand / --no-cnn-wand requires --detector neosoma-cnn";
+    if (c.bad.empty() && cnnDeviceGiven && c.det.method != DetectMethod::NeoSomaCnn)
+        c.bad = "--cnn-device requires --detector neosoma-cnn";
+    if (c.bad.empty() && c.det.method == DetectMethod::NeoSomaCnn && !fixedOption.empty())
+        c.bad = fs::path(fixedOption).u8string() + " does not apply to neoSoma CNN";
     if (c.bad.empty() && polarityGiven && c.det.method != neo2p::DetectMethod::NeoSoma)
         c.bad = "--soma-polarity / --soma-dark-cores requires --detector neosoma";
     return c;
@@ -934,11 +1116,15 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
             (!rawNoise.empty() && !neo2p::writeNpy(outDir / L"noise_raw.npy", "<f4", shape, rawNoise)))
             return o << "cannot write detection noise maps\n", 1;
     }
+    if (c.det.method == DetectMethod::NeoSomaCnn) {
+        addCnnMetadata(j, c.det, d);
+        o << cnnReport(d.cnn) << "\n";
+    }
     if (c.det.method == neo2p::DetectMethod::NeoSoma) {
         j.update({{"detector", "neosoma"}, {"soma_threshold", c.det.somaThreshold}, {"soma_tau_bins", c.det.somaTauBins},
                   {"soma_polarity", neo2p::somaPolarityName(c.det.somaPolarity)},
                   {"soma_dark_cores", c.det.somaPolarity == neo2p::SomaPolarity::Both}});
-        neo2p::addSomaMetadata(j, d.somaPolarityUsed);
+        neo2p::addSomaMetadata(j, c.det, d);
     }
     std::ofstream(outDir / L"detect.json") << j.dump() << "\n";
     o << fmt("%d bins of %d x %d (at %d, %d of %d x %d): %d ROIs found, %zu after roi_stats, scale %d px%s%s, %.1f s\n", nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, d.found,
@@ -1009,6 +1195,295 @@ int extractCheck(const fs::path& statFile, const fs::path& movie, const fs::path
     return 0;
 }
 
+namespace {
+
+// What --info and --frames read: PATH (a recording, or a folder's recordings down to --depth, as --run takes it), then
+// those of --join; --planes-by-frame as --run's.
+struct ReadArgs {
+    int planesByFrame = 0, depth = 1;
+    std::vector<fs::path> joins;
+};
+
+bool wholeNumber(const std::wstring& v, long lo, long hi, int& out) {
+    wchar_t* end = nullptr;
+    const long n = std::wcstol(v.c_str(), &end, 10);
+    if (v.empty() || *end != 0 || n < lo || n > hi) return false;
+    return out = int(n), true;
+}
+
+// argv[i] one of ReadArgs' options with a good value: taken (i on its value), true.
+bool readArg(int argc, wchar_t** argv, int& i, ReadArgs& a) {
+    const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+    if (k == L"--join" && !v.empty()) a.joins.push_back(fs::path(v));
+    else if (k == L"--planes-by-frame" && wholeNumber(v, 1, 64, a.planesByFrame)) {}
+    else if (k == L"--depth" && wholeNumber(v, 1, 64, a.depth)) {}
+    else return false;
+    return ++i, true;
+}
+
+bool readPaths(const fs::path& path, const ReadArgs& a, std::vector<fs::path>& paths, std::string& err) {
+    paths.clear();
+    if (!neo2p::isRecording(path)) {
+        for (const neo2p::Found& f : neo2p::findRecordings(path, a.depth)) paths.push_back(f.path);
+        if (paths.empty()) return err = "no recordings in " + u8(path), false;
+    } else {
+        paths.push_back(path);
+    }
+    paths.insert(paths.end(), a.joins.begin(), a.joins.end());
+    return true;
+}
+
+bool openRead(const fs::path& path, const ReadArgs& a, std::vector<neo2p::Member>& session, std::string& err) {
+    std::vector<fs::path> paths;
+    return readPaths(path, a, paths, err) && neo2p::openToRead(paths, a.planesByFrame, session, err);
+}
+
+int badOption(const char* command, const wchar_t* arg) {
+    std::cerr << command << ": unknown option, or a value it cannot take: " << u8(fs::path(arg)) << "\n";
+    return 1;
+}
+
+}  // namespace
+
+int infoCheck(const fs::path& path, int argc, wchar_t** argv, int first) {
+    int i = first;
+    fs::path out;
+    if (i < argc && std::wstring(argv[i]).rfind(L"--", 0) != 0) out = argv[i++];
+    ReadArgs a;
+    for (; i < argc; ++i)
+        if (!readArg(argc, argv, i, a)) return badOption("--info", argv[i]);
+    std::vector<neo2p::Member> session;
+    std::string err;
+    if (!openRead(path, a, session, err)) return std::cerr << err << "\n", 1;
+    const std::string text = neo2p::recordingInfo(session).dump(1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+    if (out.empty()) return std::fputs(text.c_str(), stdout), 0;
+    std::string safe;
+    if (!neo2p::checkRunFile(out, safe)) return std::cerr << safe << "\n", 1;
+    std::ofstream o(neo2p::ioPath(out), std::ios::binary);
+    o << text;
+    o.close();
+    if (!o) return std::cerr << "Cannot write: " << u8(out) << "\n", 1;
+    return 0;
+}
+
+int postCheck(const fs::path& results, int argc, wchar_t** argv, int first) {
+    const int n = argc - first;
+    if (n < 1 || n > 2) return std::cerr << "--post-run RESULTS [SPEC.json] OUT\n", 1;
+    const fs::path spec = n == 2 ? fs::path(argv[first]) : fs::path(), out = argv[argc - 1];
+    // The results folder itself, and read only: given another path postHeadless looks for a recording's results, and
+    // without readOnly it reads a suite2p project in (files written beside suite2p's).
+    std::error_code ec;
+    bool planes = false;
+    for (int k = 0; k < 64 && !planes; ++k)
+        planes = fs::exists(neo2p::ioPath(results / fs::u8path("plane" + std::to_string(k)) / "ops.json"), ec);
+    if (!planes) return std::cerr << "no extraction results in " << u8(results) << " (a folder holding plane<k>/ops.json)\n", 1;
+    try {
+        return s2pview::postHeadless(results, spec, neo2p::ioPath(out, 48), true);
+    } catch (const std::exception& e) {
+        return std::cerr << "--post-run: " << e.what() << "\n", 1;
+    }
+}
+
+int framesCheck(const fs::path& path, const fs::path& out, int argc, wchar_t** argv, int first) {
+    ReadArgs a;
+    neo2p::FrameSlice s;
+    fs::path validOut, from;  // --from OUTDIR: a finished run's frames (writeResultFrames)
+    bool driven = false;  // --progress, as --run's
+    bool zGiven = false;
+    for (int i = first; i < argc; ++i) {
+        const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (k == L"--progress") driven = true;
+        else if (k == L"--plane" && wholeNumber(v, 0, 4096, s.plane)) ++i;
+        else if (k == L"--z" && wholeNumber(v, 0, 1 << 24, s.z)) zGiven = true, ++i;
+        else if (k == L"--valid" && !v.empty()) validOut = v, ++i;
+        else if (k == L"--from" && !v.empty()) from = v, ++i;
+        else if (k == L"--t") {  // A:B or A:B:STEP, A and B may be left out (the start, the end)
+            std::vector<std::wstring> part(1);
+            for (wchar_t c : v)
+                if (c == L':') part.emplace_back();
+                else part.back() += c;
+            const int top = std::numeric_limits<int>::max();
+            bool ok = part.size() == 2 || part.size() == 3;
+            ok = ok && (part[0].empty() || wholeNumber(part[0], 0, top, s.start));
+            ok = ok && (part[1].empty() || wholeNumber(part[1], 0, top, s.stop));
+            ok = ok && (part.size() < 3 || wholeNumber(part[2], 1, top, s.step));
+            if (!ok) return badOption("--frames", argv[i]);
+            ++i;
+        } else if (!readArg(argc, argv, i, a)) return badOption("--frames", argv[i]);
+    }
+    std::vector<neo2p::Member> session;
+    std::vector<fs::path> paths;
+    std::string err, report;
+    if (!from.empty()) {  // the run's own way of opening them: the planes its frames were split into are its, not an option
+        if (zGiven || a.planesByFrame > 0) return std::cerr << "--frames --from: --z and --planes-by-frame are not for a run's frames\n", 1;
+        if (!readPaths(path, a, paths, err)) return std::cerr << err << "\n", 1;
+    } else if (!openRead(path, a, session, err)) {
+        return std::cerr << err << "\n", 1;
+    }
+    static std::atomic<bool> cancel{false};  // static: cancelOnInput's thread can outlive this call
+    ProgressLines lines;
+    if (driven) {
+        int T = from.empty() ? 0 : neo2p::resultFrames(from, s.plane);
+        for (const neo2p::Member& m : session) T += m.r->T;
+        lines.begin("Frames", neo2p::frameCount(s, T), 0);
+        lines.start(cancel);
+        cancelOnInput(cancel);
+    }
+    const bool ok = from.empty() ? neo2p::writeFrames(session, s, out, validOut, report, err, cancel, &lines.done)
+                                 : neo2p::writeResultFrames(paths, from, s, out, validOut, report, err, cancel, &lines.done);
+    if (!ok) return std::cerr << err << "\n", 1;
+    std::fputs(report.c_str(), stdout);
+    return 0;
+}
+
+int extractRunCheck(const fs::path& statFile, const fs::path& path, const fs::path& givenOut, int argc, wchar_t** argv, int first) {
+    // the run's plane and recordings here; what is left is --extract's own
+    ReadArgs a;
+    fs::path from;
+    int plane = 0;
+    std::vector<wchar_t*> rest(argv, argv + first);
+    for (int i = first; i < argc; ++i) {
+        const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (k == L"--from" && !v.empty()) from = v, ++i;
+        else if (k == L"--plane" && wholeNumber(v, 0, 4096, plane)) ++i;
+        else if (!readArg(argc, argv, i, a)) rest.push_back(argv[i]);
+    }
+    const auto outDir = neo2p::ioPath(givenOut, 64);
+    std::error_code ec;
+    if (from.empty()) return std::cerr << "--from RUNDIR needed\n", 1;
+    // (before anything is written: OUTDIR's run.txt is this command's, the run's plane folder has the run's files)
+    for (int k = 0; k < 64; ++k) {
+        const fs::path planeDir = neo2p::ioPath(from / fs::u8path(fmt("plane%d", k)), 64);
+        if (fs::exists(planeDir, ec) && fs::exists(outDir, ec) && fs::equivalent(outDir, planeDir, ec))
+            return std::cerr << "--extract --from: OUTDIR is the run's own plane folder (its files would be written over): " << u8(givenOut) << "\n", 1;
+    }
+    std::string safe;
+    for (const auto* f : {L"run.txt", L"F.npy", L"Fneu.npy", L"spks.npy", L"stat.npy", L"stat.json", L"iscell.npy"})
+        if (!neo2p::checkRunFile(outDir / f, safe)) return std::cerr << safe << "\n", 1;
+    fs::create_directories(outDir, ec);
+    std::ofstream o(outDir / L"run.txt");
+    if (ec || !o) return std::cerr << "Cannot create extraction output: " << givenOut.u8string() << "\n", 1;
+    CellArgs c = parseCellArgs(int(rest.size()), rest.data(), first);
+    if (!c.bad.empty()) return o << c.bad << "\n", 1;
+    if (!c.noiseReference.empty() || c.det.rawNoiseFloorRatio > 0 || c.det.rawNoiseFloorQuantile >= 0 || c.det.retainNoiseMaps || c.rawSelectedScale)
+        return o << "--noise-reference/--noise-floor/--noise-floor-quantile/--noise-diagnostics/--raw-selected-scale are for --detect only\n", 1;
+    if (c.Ly || c.Lx || !c.valid.empty() || a.planesByFrame > 0)
+        return o << "--extract --from: --image, --valid and --planes-by-frame are not for a run's frames\n", 1;
+    std::vector<neo2p::RoiStat> stat;
+    std::string err, how, report;
+    if (!neo2p::readStatJson(statFile, stat, err)) return o << err << "\n", 1;
+    std::vector<fs::path> paths;
+    if (!readPaths(path, a, paths, err)) return o << err << "\n", 1;
+    static std::atomic<bool> cancel{false};
+    neo2p::ResultSignal sig;
+    if (!neo2p::openResultSignal(paths, from, plane, sig, how, err, cancel)) return o << err << "\n", 1;
+    for (const neo2p::RoiStat& s : stat)
+        for (size_t i = 0; i < s.ypix.size(); ++i)
+            if (s.ypix[i] < 0 || s.ypix[i] >= sig.H || s.xpix[i] < 0 || s.xpix[i] >= sig.W) return o << "a ROI is outside the image\n", 1;
+    neo2p::CellsOutput co;
+    if (!neo2p::cellsAndSave(stat, sig.H, sig.W, sig.T, sig.frame, c.ext, c.classifier, outDir, co, report, err)) return o << err << "\n", 1;
+    o << fmt("plane %d of the run in %s: %d frames of %d x %d, fs %.3f, tau %.3f\n", plane, u8(from).c_str(), sig.T, sig.H, sig.W, c.ext.fs,
+             c.ext.tau)
+      << how << report;
+    return 0;
+}
+
+int deconvolveCheck(const fs::path& F, const fs::path& Fneu, const fs::path& outDir, int argc, wchar_t** argv, int first) {
+    neo2p::ExtractOptions o;
+    o.fs = 0, o.tau = 0;  // both to be given
+    for (int i = first; i < argc; ++i) {
+        const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        wchar_t* end = nullptr;
+        const double d = std::wcstod(v.c_str(), &end);
+        const bool number = !v.empty() && *end == 0 && std::isfinite(d);
+        if (k == L"--fs" && number) o.fs = d;
+        else if (k == L"--tau" && number) o.tau = d;
+        else if (k == L"--neucoeff" && number) o.neuropilCoefficient = d;
+        else if (k == L"--win-baseline" && number) o.winBaseline = d;
+        else if (k == L"--sig-baseline" && number) o.sigBaseline = d;
+        else if (k == L"--threads" && wholeNumber(v, 0, 4096, o.threads)) {}
+        else return badOption("--deconvolve", argv[i]);
+        ++i;
+    }
+    std::string err, report;
+    if (!neo2p::deconvolveFiles(F, Fneu, outDir, o, report, err)) return std::cerr << err << "\n", 1;
+    std::fputs(report.c_str(), stdout);
+    return 0;
+}
+
+int corrMapCheck(const fs::path& path, const fs::path& out, int argc, wchar_t** argv, int first) {
+    ReadArgs a;
+    fs::path from, statFile, infoOut;
+    int plane = 0, roi = -1, threads = 0;
+    bool driven = false, dataBin = false;
+    for (int i = first; i < argc; ++i) {
+        const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (k == L"--progress") driven = true;
+        else if (k == L"--data-bin") dataBin = true;
+        else if (k == L"--from" && !v.empty()) from = v, ++i;
+        else if (k == L"--plane" && wholeNumber(v, 0, 4096, plane)) ++i;
+        else if (k == L"--roi" && wholeNumber(v, 0, std::numeric_limits<int>::max(), roi)) ++i;
+        else if (k == L"--stat" && !v.empty()) statFile = v, ++i;
+        else if (k == L"--info" && !v.empty()) infoOut = v, ++i;
+        else if (k == L"--threads" && wholeNumber(v, 0, 1024, threads)) ++i;
+        else if (!readArg(argc, argv, i, a)) return badOption("--corr-map", argv[i]);
+    }
+    if (from.empty()) return std::cerr << "--from RUNDIR needed\n", 1;
+    if (roi < 0) return std::cerr << "--roi I needed\n", 1;
+    if (a.planesByFrame > 0) return std::cerr << "--corr-map: --planes-by-frame is not for a run's frames\n", 1;
+    std::string err, report;
+    std::vector<neo2p::RoiStat> stat;
+    if (statFile.empty()) statFile = from / fs::u8path(fmt("plane%d", plane)) / L"stat.json";
+    if (!neo2p::readStatJson(statFile, stat, err)) return std::cerr << err << "\n", 1;
+    if (roi >= int(stat.size())) return std::cerr << fmt("--roi %d: %s has %zu ROIs\n", roi, u8(statFile).c_str(), stat.size()), 1;
+    std::vector<fs::path> paths;
+    if (!readPaths(path, a, paths, err)) {
+        if (!dataBin) return std::cerr << err << "\n", 1;
+        paths = {path};  // (not there: writeCorrelationMap says so, or reads the run's data.bin)
+        paths.insert(paths.end(), a.joins.begin(), a.joins.end());
+    }
+    static std::atomic<bool> cancel{false};  // static: cancelOnInput's thread can outlive this call
+    ::s2p::Progress progress;
+    ProgressLines lines;
+    std::atomic<bool> over{false};
+    std::thread stages;
+    if (driven) {  // (the stages the map goes through, as lines: opening the recording, reading its frames)
+        lines.start(cancel);
+        cancelOnInput(cancel);
+        stages = std::thread([&] {
+            std::string last;
+            for (bool more = true; more;) {  // (once more when the map is done: a short one's stage is still said)
+                more = !over;
+                const auto now = progress.snapshot();
+                if (now.stage != last) lines.begin(last = now.stage, now.total, now.done);
+                else lines.done = now.done;
+                if (more) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+    }
+    const bool ok = neo2p::writeCorrelationMap(paths, from, plane, stat[size_t(roi)], dataBin, threads, out, infoOut, report, err, cancel, &progress);
+    over = true;
+    if (stages.joinable()) stages.join();
+    if (!ok) return std::cerr << err << "\n", 1;
+    std::fputs(report.c_str(), stdout);
+    return 0;
+}
+
+int clusterMapCheck(const fs::path& traces, const fs::path& out, int argc, wchar_t** argv, int first) {
+    std::string method = "kmeans";
+    int clusters = 0;
+    for (int i = first; i < argc; ++i) {
+        const std::wstring k = argv[i], v = i + 1 < argc ? argv[i + 1] : L"";
+        if (k == L"--method" && (v == L"kmeans" || v == L"rastermap")) method = u8(v), ++i;
+        else if (k == L"--clusters" && wholeNumber(v, 2, 1000000, clusters)) ++i;
+        else return badOption("--cluster-map", argv[i]);
+    }
+    std::string err, report;
+    if (!neo2p::clusterMapFile(traces, out, method, clusters, report, err)) return std::cerr << err << "\n", 1;
+    std::fputs(report.c_str(), stdout);
+    return 0;
+}
+
 bool runCommand(int argc, wchar_t** argv, const RigAxes& rigAxes, int& code) {
     if (argc > 1 && std::wstring(argv[1]) == L"--denoise-test") {
         if (argc < 4) {
@@ -1029,11 +1504,37 @@ bool runCommand(int argc, wchar_t** argv, const RigAxes& rigAxes, int& code) {
         return true;
     }
     if (argc > 4 && std::wstring(argv[1]) == L"--extract") {
-        code = extractCheck(argv[2], argv[3], argv[4], argc, argv, 5);
+        bool ofRun = false;  // --from RUNDIR: a finished run's frames, read from its recording
+        for (int i = 5; i < argc; ++i) ofRun = ofRun || std::wstring(argv[i]) == L"--from";
+        code = ofRun ? extractRunCheck(argv[2], argv[3], argv[4], argc, argv, 5) : extractCheck(argv[2], argv[3], argv[4], argc, argv, 5);
         return true;
     }
     if (argc > 3 && std::wstring(argv[1]) == L"--run") {
         code = runCheck(argv[2], argv[3], argc, argv, 4);
+        return true;
+    }
+    if (argc > 2 && std::wstring(argv[1]) == L"--info") {
+        code = infoCheck(argv[2], argc, argv, 3);
+        return true;
+    }
+    if (argc > 3 && std::wstring(argv[1]) == L"--frames") {
+        code = framesCheck(argv[2], argv[3], argc, argv, 4);
+        return true;
+    }
+    if (argc > 4 && std::wstring(argv[1]) == L"--deconvolve") {
+        code = deconvolveCheck(argv[2], argv[3], argv[4], argc, argv, 5);
+        return true;
+    }
+    if (argc > 3 && std::wstring(argv[1]) == L"--post-run") {
+        code = postCheck(argv[2], argc, argv, 3);
+        return true;
+    }
+    if (argc > 3 && std::wstring(argv[1]) == L"--corr-map") {
+        code = corrMapCheck(argv[2], argv[3], argc, argv, 4);
+        return true;
+    }
+    if (argc > 3 && std::wstring(argv[1]) == L"--cluster-map") {
+        code = clusterMapCheck(argv[2], argv[3], argc, argv, 4);
         return true;
     }
     if (argc > 3 && std::wstring(argv[1]) == L"--export") {

@@ -47,7 +47,7 @@ cmake --build "$BUILD" -j "$JOBS"
 
 if [ "$TEST" = 1 ]; then
   failed=0
-  for t in fft linalg day_align nd2 dcimg tiff local_cache roi_quality optimize lccd soma suite2p_project scan_correct preprocess perf_mc raw_extract denoise scatter_trace roi_cluster roi_wand; do
+  for t in fft linalg day_align nd2 dcimg tiff local_cache roi_quality optimize lccd soma cnn suite2p_project scan_correct preprocess perf_mc raw_extract denoise scatter_trace roi_cluster roi_wand; do
     if [ -x "$BUILD/neo2p_${t}_test" ]; then
       if "$BUILD/neo2p_${t}_test" >"$BUILD/test_$t.log" 2>&1; then echo "  ok     neo2p_${t}_test"; else echo "  FAILED neo2p_${t}_test ($BUILD/test_$t.log)"; failed=1; fi
     fi

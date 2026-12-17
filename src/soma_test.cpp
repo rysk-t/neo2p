@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -861,6 +862,113 @@ void darkScreen() {
     std::puts("  PASS  automatic dark branch, explicit polarity overrides and missing coverage");
 }
 
+void wandContours() {
+    soma::Field f{52, 56, 16, 16};
+    SomaEvidence e;
+    e.meanImg.resize(f.size());
+    e.deviation.resize(f.size());
+    constexpr int cy = 25, cx = 26;
+    std::vector<size_t> disk;
+    for (int y = 0; y < f.h; ++y)
+        for (int x = 0; x < f.w; ++x) {
+            const double dy = y - cy, dx = x - cx;
+            if (dy * dy + dx * dx <= 36) disk.push_back(f.id(y, x));
+            const double rho = std::hypot(dy / 5.4, (dx - 1.) / 6.2);
+            const float signal = float(1. / (1. + std::exp((rho - 1.) * 14)));
+            e.meanImg[f.id(y, x)] = 12 + 37 * signal;
+            e.deviation[f.id(y, x)] = 3 * signal;
+        }
+    auto original = soma::uniform(f, disk);
+    DetectOptions o;
+    require(o.somaWand, "neoSoma contour refinement defaults on");
+    soma::ThreadPool pool(2);
+    std::vector<RoiStat> rows{original};
+    std::vector<uint8_t> changed;
+    auto run = [&] { return soma::refineWand(e, f, o, rows, changed, pool, nullptr); };
+    require(run() == 1 && changed == std::vector<uint8_t>{1}, "Adjust a disk to a shifted soma");
+    auto after = soma::pixels(rows.front(), f);
+    require(after.size() == disk.size() && std::is_sorted(after.begin(), after.end()) && after != disk &&
+            rows[0].med[0] == cy && rows[0].med[1] == cx && rows[0].lam == original.lam,
+            "Wand keeps area, center, pixel order and uniform weights");
+    require(soma::centroid(rows[0])[1] > cx, "The refined edge follows image evidence");
+    soma::expand(f, o, 1, rows, nullptr, changed);
+    require(rows[0].somaOutlineExtra.empty(), "Display growth does not fill a refined boundary");
+    std::vector<size_t> added;
+    std::set_difference(after.begin(), after.end(), disk.begin(), disk.end(), std::back_inserter(added));
+    require(!added.empty(), "New boundary pixels");
+    // A small neighbour ineligible for refinement still blocks a move.
+    rows = {original, soma::uniform(f, {added.front()})};
+    require(run() == 0 && soma::pixels(rows.front(), f) == disk, "Protect neighbouring masks");
+    rows = {original};
+    auto area = std::make_shared<std::vector<uint8_t>>(f.size(), 1);
+    (*area)[added.front()] = 0;
+    o.area = area;
+    require(run() == 0 && soma::pixels(rows.front(), f) == disk, "Respect the detection area");
+    o.area.reset();
+    f.missing.assign(f.size(), 0);
+    f.missing[added.front()] = 1;
+    require(run() == 0 && soma::pixels(rows.front(), f) == disk, "Leave incomplete patches unchanged");
+    f.missing.clear();
+    o.somaWand = false;
+    require(run() == 0 && changed.empty() && soma::pixels(rows.front(), f) == disk, "Disabled contour refinement");
+    o.somaWand = true;
+    for (size_t i = 0; i < disk.size(); ++i) rows[0].lam[i] = float(i + 1) / float(disk.size() * (disk.size() + 1) / 2);
+    const auto weights = rows[0].lam;
+    require(run() == 1 && soma::pixels(rows[0], f) == after, "Weight-independent mask refinement");
+    for (size_t i = 0; i < after.size(); ++i) {
+        const auto it = std::lower_bound(disk.begin(), disk.end(), after[i]);
+        if (it != disk.end() && *it == after[i])
+            require(rows[0].lam[i] == weights[size_t(it - disk.begin())], "Retained pixels keep their weights");
+    }
+    std::sort(rows[0].lam.begin(), rows[0].lam.end());
+    require(rows[0].lam == weights, "Conserve all extraction weights");
+    rows = {original};
+    std::atomic<bool> cancel{true};
+    require(soma::refineWand(e, f, o, rows, changed, pool, &cancel) == -1, "Stop requested during refinement");
+    e.meanImg.assign(f.size(), 12);
+    e.deviation.assign(f.size(), 0);
+    require(run() == 0 && soma::pixels(rows[0], f) == disk, "No change without image evidence");
+
+    std::vector<size_t> smallDisk;
+    for (int y = 0; y < f.h; ++y)
+        for (int x = 0; x < f.w; ++x) {
+            const double r = std::hypot(y - cy, x - cx);
+            if (r <= 3.) smallDisk.push_back(f.id(y, x));
+            const float signal = float(1. / (1. + std::exp((r - 4.12) * 8)));
+            e.meanImg[f.id(y, x)] = 12 + 37 * signal;
+            e.deviation[f.id(y, x)] = 3 * signal;
+        }
+    const auto small = soma::uniform(f, smallDisk);
+    rows = {small};
+    require(run() == 0, "Small masks stay fixed without growth enabled");
+    o.somaWandGrow = true;
+    require(run() == 1, "A clear outer edge expands an undersized extraction mask");
+    const auto grown = soma::pixels(rows[0], f);
+    require(grown.size() > smallDisk.size() && grown.size() <= 2 * smallDisk.size() &&
+            std::includes(grown.begin(), grown.end(), smallDisk.begin(), smallDisk.end()) &&
+            rows[0].med[0] == small.med[0] && rows[0].med[1] == small.med[1] &&
+            rows[0].lam == std::vector<float>(grown.size(), small.lam[0]),
+            "Growth retains the original pixels, center and uniform extraction weights");
+    added.clear();
+    std::set_difference(grown.begin(), grown.end(), smallDisk.begin(), smallDisk.end(), std::back_inserter(added));
+    rows = {small, soma::uniform(f, {added.front()})};
+    require(run() == 0 && soma::pixels(rows[0], f) == smallDisk, "Growth cannot take a neighbour's pixels");
+    rows = {small};
+    area = std::make_shared<std::vector<uint8_t>>(f.size(), 1);
+    (*area)[added.front()] = 0;
+    o.area = area;
+    require(run() == 0 && soma::pixels(rows[0], f) == smallDisk, "Growth respects the detection area");
+    o.area.reset();
+    rows = {soma::uniform(f, grown)};
+    run();
+    require(rows[0].xpix.size() == grown.size(), "An already fitted mask does not keep growing");
+    rows = {small};
+    e.meanImg.assign(f.size(), 12);
+    e.deviation.assign(f.size(), 0);
+    require(run() == 0 && soma::pixels(rows[0], f) == smallDisk, "Growth needs an image-supported outer edge");
+    std::puts("  PASS  neoSoma Magic wand refinement, weights and conflict checks");
+}
+
 void geometricGrowth() {
     const soma::Field field{20, 20, 10, 10};
     std::vector<RoiStat> rows;
@@ -1090,6 +1198,7 @@ void extraction(const std::vector<float>& bins) {
     }
     require(historyRuns == 1, "An optimized run adds one history entry");
     require(plane.ops.at("classifier") == kSomaClassifier && ops.at("soma_polarity") == "both" &&
+            ops.at("soma_wand") == true && plane.ops.at("soma_wand") == true && plane.ops.at("soma_wand_changed") >= 0 &&
             plane.ops.at("soma_polarity_used") == "both" && plane.ops.at("soma_score_default_cut") == somaScoreThreshold() &&
             plane.ops.at("soma_score_model").get<std::string>().find("neurofinder-") == 0,
             "Classifier, score model, cutoff and the default polarity are recorded");
@@ -1184,6 +1293,7 @@ int main() {
         combinedSearch(bins);
         darkScreen();
         geometricGrowth();
+        wandContours();
         optimization(bins);
         extraction(bins);
         largeTile();

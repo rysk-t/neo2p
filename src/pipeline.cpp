@@ -42,6 +42,7 @@
 #include "cell_size.h"
 #include "cells.h"
 #include "lccd.h"
+#include "cnn/project.h"
 #include "raw_extract.h"
 #include "linalg.h"
 #include "npy.h"
@@ -100,26 +101,6 @@ std::string channelLabel(const Recording& r, int c) {
 
 // median2d, enhancedMean: s2p_shared.h (shared with the window's extraction, 2026-11-28).
 
-json detectJson(const DetectOptions& d) {
-    json result = {{"diameter", {d.diameter[0], d.diameter[1]}}, {"high_pass", d.highpassTime},     {"threshold_scaling", d.thresholdScaling},
-            {"max_rois", d.maxRois},                      {"spatial_hp_detect", d.highpassNeuropil}, {"spatial_scale", d.spatialScale},
-            {"max_overlap", d.maxOverlap},                {"soma_crop", d.somaCrop},             {"connected", d.connected},
-            {"npix_norm_min", d.npixNormMin},             {"npix_norm_max", d.npixNormMax}};
-    if (usesLccd(d.method)) {
-        result["detector"] = detectMethodName(d.method);
-        result["lccd_threshold"] = d.lccdThreshold;
-        result["lccd_radius"] = lccdRadiusPx(d);
-    }
-    if (d.method == DetectMethod::NeoSoma) {
-        result["detector"] = detectMethodName(d.method);
-        result["soma_threshold"] = d.somaThreshold;
-        result["soma_polarity"] = neo2p::somaPolarityName(d.somaPolarity);
-        result["soma_dark_cores"] = d.somaPolarity == neo2p::SomaPolarity::Both;
-        result["soma_tau_bins"] = d.somaTauBins;
-        result["soma_crop"] = false;
-    }
-    return result;
-}
 json extractJson(const ExtractOptions& e) {
     return {{"neucoeff", e.neuropilCoefficient},
             {"inner_neuropil_radius", e.innerNeuropilRadius},
@@ -511,6 +492,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 bool runPipeline(const std::vector<Member>& session, const RunOptions& opt, const fs::path& output, std::vector<PlaneOutput>& out,
                  std::string& report, std::string& err, const std::atomic<bool>& cancel, std::atomic<int>* progress,RunArtifacts* transaction,
                  json* pendingHistory) {
+    if (opt.optimize && opt.detect.method == DetectMethod::NeoSomaCnn) return err = cnnOptimizeError, false;
+    if (opt.classifier == kCnnClassifier && (!opt.cells || !opt.rois.empty() || opt.detect.method != DetectMethod::NeoSomaCnn))
+        return err = "The neoSoma CNN classifier requires a new neoSoma CNN detection", false;
     if (opt.classifier == kSomaClassifier && opt.detect.method != DetectMethod::NeoSoma && opt.rois.empty())
         return err = "Select the neoSoma detector to use its classifier", false;
     // A failure on the way (memory for the frames, which the motion pass's workers pass on; 2026-11-26) as the
@@ -541,6 +525,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     out.clear();
     report.clear();
     RunOptions o = opt;  // Auto changes some of them
+    o.detect.cnnExtraCandidates = o.classifier == kCnnClassifier;
     json historyPlanes = json::array();
     if (session.empty()) return err = "no recording", false;
     if(!validatePreprocessing(o.preprocessing,o.denoise,err))return false;
@@ -888,8 +873,10 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         return sig.frame(t,{p},{v});
     };
     // The bin is fixed before Step 8. --auto only changes detector settings.
-    const int bin = suite2pBinSize(T, o.nbins, o.tau, fs, o.binSize);
+    const int bin = detectionBinSize(o.detect.method, T, o.nbins, o.tau, fs, o.binSize);
     const int nb = binCount(T, o.nbins, bin);
+    if (o.cells && o.rois.empty() && o.detect.method == DetectMethod::NeoSomaCnn && nb < 2)
+        return err = "neoSoma CNN requires at least two time bins. Check frames per bin and nbins.", false;
     preprocess::Reader signalRead=baseRead,detectRead=baseRead;
     struct FilterScratch {
         fs::path dir;
@@ -1484,13 +1471,16 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 else b.assign(px, 0.f);
                 const auto counts = p.binInvalidCount.extract(p.flushed);
                 const int frames = p.binCount[p.flushed];
+                const bool cnnBins = o.cells && p.given.empty() && o.detect.method == DetectMethod::NeoSomaCnn;
                 const int* invalid = counts.empty() ? nullptr : counts.mapped().data();
                 const int chunks = int(std::min<size_t>(stripes, (px + 65535) / 65536));
                 passPool->run(chunks, [&](int chunk) {
                     const size_t begin = px * chunk / chunks, end = px * (chunk + 1) / chunks;
+                    if (cnnBins && !detectOnly)
+                        cnn::binMean(b.data() + begin, end - begin, frames, invalid ? invalid + begin : nullptr);
                     for (size_t i = begin; i < end; ++i) {
                         const int c = frames - (invalid ? invalid[i] : 0);
-                        b[i] = c ? b[i] / float(c) : std::numeric_limits<float>::quiet_NaN();
+                        if (!cnnBins || detectOnly) b[i] = c ? b[i] / float(c) : std::numeric_limits<float>::quiet_NaN();
                         if (c) p.mx[i] = std::max(p.mx[i], b[i]), p.mn[i] = std::min(p.mn[i], b[i]);
                     }
                 });
@@ -1511,7 +1501,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 if(detectOnly){
                     if(directBins){if(!filtered.readBinSum(p.flushed,p.k,b.data()))return err="Cannot read DeepCAD detection bin sums",false;}
                     else {auto jt=p.detectOpen.find(p.flushed);if(jt!=p.detectOpen.end()){b=std::move(jt->second);p.detectOpen.erase(jt);}else b.assign(px,0.f);}
-                    for(size_t i=0;i<px;++i){const int n=frames-(invalid?invalid[i]:0);b[i]=n?b[i]/float(n):std::numeric_limits<float>::quiet_NaN();}
+                    if (cnnBins) cnn::binMean(b.data(), px, frames, invalid);
+                    else for(size_t i=0;i<px;++i){const int n=frames-(invalid?invalid[i]:0);b[i]=n?b[i]/float(n):std::numeric_limits<float>::quiet_NaN();}
                 }
                 if (p.binned.isOpen() && !p.binned.write(b.data(), px * 4)) return err = "Cannot write: " + u8(binnedPath(p)) + " (disk full?)", false;
                 ++p.flushed;
@@ -1704,6 +1695,17 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             neo2p::removeRunMovie(binPath, ec);
             if (ec) report += fmt("plane%d: an earlier data.bin could not be removed (in use?): %s\n", k, u8(binPath).c_str());
         }
+        // mov.npy of an earlier run is not this run's signal either (as data.bin above): removed when this run writes none.
+        // A folder of that name is not the program's and stays.
+        if (!o.movie) {
+            const fs::path movPath = dir / L"mov.npy";
+            neo2p::RunEntry kind;
+            std::string why;
+            if (neo2p::inspectRunEntry(movPath, kind, why) && kind == neo2p::RunEntry::File) {
+                neo2p::removeRunEntry(movPath, ec);
+                if (ec) report += fmt("plane%d: an earlier mov.npy could not be removed (in use?): %s\n", k, u8(movPath).c_str());
+            }
+        }
         bool classifierWritten=false;
         if (o.cells) {
             // Stage 3: the ROIs (detected on the binned movie cropped by the motion and the margins, or given), their traces
@@ -1800,7 +1802,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     ::s2p::applyOptimizeResult(search, o.detect, o.denoise);
                     if(o.optimized)*o.optimized=search;
                 }
-                if(o.detect.method!=DetectMethod::NeoSoma)fillNonFiniteBins(cm, nb, Lyc, Lxc);
+                if (o.detect.method != DetectMethod::NeoSoma && o.detect.method != DetectMethod::NeoSomaCnn)
+                    fillNonFiniteBins(cm, nb, Lyc, Lxc);
                 if (!rawSelected) { dop = o.detect; dop.threads = o.threads; dop.area = region.mask; }
                 const bool appliedDenoise = o.denoise && usesSuite2p(o.detect.method);
                 ops["denoise"] = appliedDenoise;
@@ -1825,7 +1828,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 if (!detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, Wo, dop, det, err, &cancel, blocks, rawNoise.empty()?nullptr:&rawNoise)) return err = ps.name + ": " + err, false;
                 if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
                 ops["detection_limit_reached"]=det.limitReached;
-                if (dop.method == DetectMethod::NeoSoma) addSomaMetadata(ops, det.somaPolarityUsed, p.there);
+                if (dop.method == DetectMethod::NeoSomaCnn) addCnnMetadata(ops, dop, det);
+                if (dop.method == DetectMethod::NeoSoma) addSomaMetadata(ops, dop, det, p.there);
                 if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
                 if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
                 if(rawSelected)useDetectionScale(det,rawScale);
@@ -1912,6 +1916,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                         {"rois", po.rois},
                         {"cells", po.cells},
                         {"source", !p.given.empty() ? "given (--rois)" :
+                                   o.detect.method == DetectMethod::NeoSomaCnn ? "detected (neoSoma CNN Beta)" :
                                    o.detect.method == DetectMethod::NeoSoma ? "detected (neoSoma)" :
                                    o.detect.method == DetectMethod::Lccd ? "detected (LCCD)" :
                                    o.detect.method == DetectMethod::Hybrid ? "detected (Suite2p + LCCD)" :
@@ -1946,7 +1951,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             std::string sc;
             if (p.given.empty()) {  // suite2p's scale: the 50 strongest peaks' vote
                 sc = fmt(", spatial scale %d px", det.spatscalePix);
-                if (o.detect.method == DetectMethod::NeoSoma) {
+                if (o.detect.method == DetectMethod::NeoSomaCnn) {
+                    sc += " (native), " + cnnReport(det.cnn);
+                } else if (o.detect.method == DetectMethod::NeoSoma) {
                     sc += " (NeoSoma diameter), polarity " + somaPolarityReport(o.detect.somaPolarity, det.somaPolarityUsed);
                 } else if (o.detect.method == DetectMethod::Lccd) {
                     sc += " (LCCD diameter)";

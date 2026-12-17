@@ -72,6 +72,9 @@ struct Source {
     // shared --run backend can prepare its scan/motion/alignment/filter chain.
     // Existing viewer callers leave this empty and keep their old frame getter.
     std::shared_ptr<const std::vector<neo2p::Member>> rawMembers;
+    // The frames are the result's own data.bin's (s2pview::prepareCorrelationSource, when the recording cannot be
+    // opened), not the recording's read again: int16, and a pixel that was not observed reads as 0.
+    bool resultBinary = false;
     // The run_id of the result whose Run chain (scan -> motion -> xbin -> alignment, no filters) this Source replays
     // (s2pview::prepareResultSource); empty otherwise. addRoi takes a scan-corrected or aligned result's ROI only from it.
     std::string replayedRun;
@@ -311,6 +314,7 @@ void computeNeoProb(PlaneData& p, const neo2p::Classifier* richClassifier = null
 // Applies the threshold to finite scores and writes only the editable cell labels.
 bool applyNeoProb(PlaneData& p, double threshold, std::string& err);
 bool applySomaScore(PlaneData& p, double threshold, std::string& err);
+bool applyCnnClassifier(PlaneData& p, double threshold, std::string& err);
 // tau from the cells' traces as estimate_tau.py measures it: each cell's F as dF/F against
 // its 20th percentile, the noise SD from the frame-to-frame differences (MAD / 0.6745 / sqrt 2); events: a peak over 6 SD,
 // the largest within 2 s, flat before it (the mean 15 .. 8 frames before under 2 SD), not rising again before it falls to

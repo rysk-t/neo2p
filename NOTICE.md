@@ -16,6 +16,7 @@ neo2p is licensed under the GNU General Public License version 3 (`LICENSE`). It
 
 ## Data
 
+- neoSoma CNN (Beta) includes weights trained for neo2p using 13 [Neurofinder](https://github.com/codeneuro/neurofinder#datasets) recordings and four [Allen Brain Observatory](https://observatory.brain-map.org/visualcoding) recordings with the expert-reviewed [Allen masks](https://github.com/soltanianzadeh/STNeuroNet/tree/6537096d8b2c05858320703418e2a3e2897be928/Markings/ABO) from [Soltanian-Zadeh et al., PNAS (2019)](https://pmc.ncbi.nlm.nih.gov/articles/PMC6486774/). The distribution excludes the training movies, annotations, STNeuroNet code and STNeuroNet weights.
 - The colormaps of `src/colormap_data.h` (256 RGB entries each, compiled into the library; shown by `neo2p-view` and in the movies it writes): hot and jet sampled from [matplotlib](https://matplotlib.org) 3.11.2 (matplotlib license, BSD-compatible, Copyright (c) 2012- Matplotlib Development Team); viridis from matplotlib (Nathaniel Smith, Stefan van der Walt, Eric Firing; CC0); turbo (Copyright 2019 Google LLC, Apache-2.0; Anton Mikhailov, "Turbo, an improved rainbow colormap for visualization"); RdBu after [ColorBrewer](https://colorbrewer2.org)'s 11-class RdBu (Copyright (c) 2002 Cynthia Brewer, Mark Harrower and The Pennsylvania State University, Apache-2.0). The Apache License 2.0 is given in full at the end.
 
 ## Other

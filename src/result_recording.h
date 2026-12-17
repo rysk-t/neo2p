@@ -7,6 +7,24 @@
 #include <fstream>
 
 namespace neo2p {
+// The Planes by frame the result's run opened its recordings with (the run's record of them; 1: not split; 0: not
+// recorded). A run of the command line with --planes-by-frame leaves no choice beside the recording, and the choice
+// beside it can be changed after the run, so the recording opened again by itself would not be the run's.
+inline int resultPlanesByFrame(const std::filesystem::path& results,const nlohmann::json& ops){
+    using nlohmann::json;
+    try{
+        json records=ops.value("recording_index",json::array());
+        if(records.empty()&&ops.contains("run_id")){
+            std::ifstream in(ioPath(results/"run_index.json"));
+            if(in){const auto index=json::parse(in);const auto& runs=index.at("runs");
+                const auto id=ops.at("run_id").get<std::string>();
+                if(runs.contains(id))records=runs.at(id).value("recordings",json::array());}
+        }
+        if(records.is_array()&&!records.empty()&&records.front().contains("identity"))
+            return std::max(0,records.front().at("identity").value("frames_per_cycle",0));
+    }catch(const std::exception&){}
+    return 0;
+}
 // Resolve directories/sequences first: a folder basename is not an identity.
 // Relocation requires saved size and modification time; if the original still
 // exists, a different file is not a relocation.

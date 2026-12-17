@@ -59,15 +59,13 @@ int reflect(int i, int n) {
     return i;
 }
 
-}  // namespace
-
-void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const ExtractOptions& o, Masks& m) {
-    m = Masks{};
-    if (stat.empty()) return;
+std::vector<uint8_t> cellExclusion(const std::vector<RoiStat>& stat, int Ly, int Lx, const ExtractOptions& o,
+                                   ThreadPool& pool, bool primaryOnly) {
     const size_t px = size_t(Ly) * Lx;
     // cell pixels: lam at least the local lam_percentile of the lam map (scipy percentile_filter, reflect), not 0
     std::vector<double> lammap(px, 0.0), radii;
     for (const RoiStat& s : stat) {
+        if (primaryOnly && s.somaDiameterOffset) continue;
         radii.push_back(s.radius);
         for (size_t i = 0; i < s.ypix.size(); ++i) {
             double& v = lammap[size_t(s.ypix[i]) * Lx + s.xpix[i]];
@@ -75,8 +73,7 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
         }
     }
     std::vector<uint8_t> cellPix(px, 0);
-    ThreadPool pool(o.threads);
-    if (!stat.empty()) {
+    if (!radii.empty()) {
         std::sort(radii.begin(), radii.end());
         const size_t nr = radii.size();
         const double radius = nr % 2 ? radii[nr / 2] : (radii[nr / 2 - 1] + radii[nr / 2]) / 2;
@@ -127,6 +124,23 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
             for (size_t i = 0; i < px; ++i) cellPix[i] = lammap[i] > 0;
         }
     }
+    return cellPix;
+}
+
+}  // namespace
+
+void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const ExtractOptions& o, Masks& m) {
+    m = Masks{};
+    if (stat.empty()) return;
+    const size_t px = size_t(Ly) * Lx;
+    ThreadPool pool(o.threads);
+    // Keep the original neuropil ring and the radius used to find it unchanged
+    // for primary ROIs. Supplemental ROIs exclude somata from both sets.
+    const auto allPixels = cellExclusion(stat, Ly, Lx, o, pool, false);
+    const auto primary = [](const RoiStat& r) { return !r.somaDiameterOffset; };
+    std::vector<uint8_t> primaryPixels;
+    if (std::any_of(stat.begin(), stat.end(), primary) && !std::all_of(stat.begin(), stat.end(), primary))
+        primaryPixels = cellExclusion(stat, Ly, Lx, o, pool, true);
     const size_t nRois = stat.size();
     m.cell.resize(nRois);
     m.lam.resize(nRois);
@@ -160,6 +174,7 @@ void createMasks(const std::vector<RoiStat>& stat, int Ly, int Lx, const Extract
         uint32_t& tag = curStamp[size_t(wid)];
         for (size_t rIdx = size_t(wid); rIdx < nRois; rIdx += size_t(nw)) {
             const RoiStat& s = stat[rIdx];
+            const auto& cellPix = primary(s) && !primaryPixels.empty() ? primaryPixels : allPixels;
             std::vector<uint32_t> c;
             std::vector<float> l;
             c.reserve(s.ypix.size()), l.reserve(s.ypix.size());

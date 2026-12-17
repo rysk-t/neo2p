@@ -822,7 +822,10 @@ Table buildTable(const std::vector<const PlaneData*>& planes, const Options& oIn
             for (int i : set) several |= pool[size_t(i)].plane != pool[size_t(set[0])].plane;
             tb.groups.push_back({int(tb.rows.size()), several ? -1 : pool[size_t(set[0])].plane});
             for (int q : order) {
-                if (int(tb.rows.size()) >= s.maxRows) break;
+                if (int(tb.rows.size()) >= s.maxRows) {
+                    tb.truncated = true;
+                    break;
+                }
                 TableRow r = pool[size_t(set[size_t(q)])];
                 if (!labels.empty()) r.cluster = labels[size_t(q)];
                 tb.rows.push_back(r);

@@ -33,6 +33,7 @@ struct SomaEvidence {
     int height = 0, width = 0, bins = 0, halfWindow = 0;
     double radiusY = 0, radiusX = 0, decay = 0;
     std::vector<int> samples;
+    std::vector<float> deviation;  // temporal standard deviation of finite bins, only for Magic wand
     // meanSeeds is nonzero only at anatomical local maxima; activitySeeds is a dense robust-Z map.
     // Bright and Dark prepare their respective seed maps. Both prepares all three and can serve any polarity.
     std::vector<float> meanImg, meanNoise, vcorr, pnr, activity, meanSeeds, activitySeeds, darkSeeds;

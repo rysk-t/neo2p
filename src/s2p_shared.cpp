@@ -252,6 +252,11 @@ int suite2pBinSize(int T, int nbins, double tau, double fs, int given) {
     return std::min(bin, T);
 }
 
+int detectionBinSize(DetectMethod method, int T, int nbins, double tau, double fs, int given) {
+    if (method != DetectMethod::NeoSomaCnn || given > 0) return suite2pBinSize(T, nbins, tau, fs, given);
+    return std::min(suite2pBinSize(T, nbins, 1., fs, 0), std::max(1, T / 2));
+}
+
 int binCount(int T, int nbins, int bin) { return std::max(1, std::min(std::max(1, nbins), T / bin)); }
 
 bool validatePreprocessing(const preprocess::Options& p,bool denoise,std::string& err) {

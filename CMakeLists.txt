@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS the programs run on")
 # The release's version: in the windows' title, neo2p --version and the app's Info.plist as
 # v<VERSION> (<commit>). Raise it for each release, before its tag vX.Y.Z (the release workflow checks the two agree).
-project(neo2p VERSION 0.9.5 LANGUAGES CXX)
+project(neo2p VERSION 0.9.6 LANGUAGES CXX)
 
 option(NEO2P_ENABLE_DEEPCAD "Build the experimental standalone DeepCAD-RT training/inference tool" OFF)
 option(NEO2P_PUBLIC_BUILD "Disable laboratory-only DeepCAD execution in the public build" OFF)
@@ -80,6 +80,7 @@ add_library(neo2p STATIC
   src/day_align.cpp           # the alignment to another day (rotation, affine, blocks)
   src/linalg.cpp              # the denoise's linear algebra without MKL / Accelerate
   src/session.cpp             # recordings joined into a session (--run --join / --depth)
+  src/recording_read.cpp      # a recording's description and frames as files (--info, --frames), spikes from traces (--deconvolve)
   src/detect.cpp              # cell detection (suite2p's sparsery, roi_stats)
   src/extract.cpp             # masks, traces, baseline, OASIS, the classifier
   src/cells.cpp               # stage 3 from the ROIs to the files
@@ -104,9 +105,11 @@ add_library(neo2p STATIC
   src/soma.cpp                # soma-first detector (anatomy + coherent low-SNR activity)
   src/soma_features.cpp       # features on time bins for the built-in neoSoma classifier
   src/soma_search.cpp         # pooled activity, ring recovery and radial dark somata
+  src/soma_scales.cpp         # supplemental masks at neighbouring soma diameters
   src/soma_rings.cpp
   src/soma_radial.cpp
   src/soma_contours.cpp
+  src/roi_refine.cpp          # Magic wand refinement for both neoSoma detectors
   src/soma_block_max.cpp
   src/soma_covariance.cpp
   src/soma_motion.cpp
@@ -116,6 +119,29 @@ add_library(neo2p STATIC
   src/s2p_view.cpp            # a recording (or a session) as the extraction window takes it
   src/s2p_headless.cpp)       # the results read, the post-process table written, --post-run / --curate
 target_include_directories(neo2p PUBLIC src)
+# The beta CNN is self-contained, including in archives and wheels. Generate only on model changes.
+set(_cnn_weights "${CMAKE_CURRENT_BINARY_DIR}/generated/neo2p_cnn_weights.inc")
+add_custom_command(OUTPUT "${_cnn_weights}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/res/neosoma_cnn.bin"
+          "-DCONSTANTS=${CMAKE_CURRENT_SOURCE_DIR}/src/cnn/fit.h" "-DOUTPUT=${_cnn_weights}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_cnn.cmake"
+  DEPENDS tools/embed_cnn.cmake res/neosoma_cnn.bin src/cnn/fit.h
+  VERBATIM)
+target_sources(neo2p PRIVATE "${_cnn_weights}" src/cnn/model.cpp src/cnn/project.cpp
+  src/cnn/cpu.cpp src/cnn/network.cpp src/cnn/select.cpp src/cnn/classifier.cpp
+  src/cnn/opencl.cpp src/cnn/scale.cpp src/cnn/detector.cpp)
+option(NEO2P_ENABLE_OPENCL "Allow the optional neoSoma CNN detector to use an installed OpenCL GPU" ON)
+if(NEO2P_ENABLE_OPENCL)
+  target_link_libraries(neo2p PRIVATE ${CMAKE_DL_LIBS})
+else()
+  target_compile_definitions(neo2p PRIVATE NEO2P_DISABLE_OPENCL)
+endif()
+target_include_directories(neo2p PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+# Local contrast divides the difference of nearby intensities by a local
+# deviation. Reassociation can move nearly tied peaks by a pixel.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  set_property(SOURCE src/cnn/project.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+endif()
 if(NEO2P_PUBLIC_BUILD)
   target_compile_definitions(neo2p PUBLIC NEO2P_PUBLIC_BUILD=1)
 endif()
@@ -418,6 +444,9 @@ target_link_libraries(neo2p_suite2p_project_test PRIVATE neo2p)
 add_executable(neo2p_soma_test src/soma_test.cpp)
 set_target_properties(neo2p_soma_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_soma_test PRIVATE neo2p)
+add_executable(neo2p_cnn_test src/cnn/test.cpp)
+set_target_properties(neo2p_cnn_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(neo2p_cnn_test PRIVATE neo2p)
 
 # Multi-D feature view's display-only trace calculations, without opening a window.
 add_executable(neo2p_scatter_trace_test gui/scatter_trace_test.cpp)
@@ -431,7 +460,7 @@ set_target_properties(neo2p_roi_wand_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${
 target_link_libraries(neo2p_roi_wand_test PRIVATE neo2p)
 
 foreach(target neo2p_roi_cluster_test neo2p_roi_wand_test neo2p_nd2_test neo2p_dcimg_test neo2p_fft_test neo2p_linalg_test neo2p_tiff_test neo2p_local_cache_test
-               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_scatter_trace_test neo2p_perf_mc_test
+               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_cnn_test neo2p_scatter_trace_test neo2p_perf_mc_test
                neo2p_suite2p_project_test)
   if(TARGET ${target})
     neo2p_avx2(${target})
