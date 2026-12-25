@@ -12,7 +12,7 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "The oldest macOS the programs run on")
 # The release's version: in the windows' title, neo2p --version and the app's Info.plist as
 # v<VERSION> (<commit>). Raise it for each release, before its tag vX.Y.Z (the release workflow checks the two agree).
-project(neo2p VERSION 0.9.6 LANGUAGES CXX)
+project(neo2p VERSION 0.9.7 LANGUAGES CXX)
 
 option(NEO2P_ENABLE_DEEPCAD "Build the experimental standalone DeepCAD-RT training/inference tool" OFF)
 option(NEO2P_PUBLIC_BUILD "Disable laboratory-only DeepCAD execution in the public build" OFF)
@@ -117,20 +117,60 @@ add_library(neo2p STATIC
   src/roi_cluster.cpp         # Post-process's Cluster map: k-means and Rastermap-style order of the ROIs' traces
   src/roi_wand.cpp            # polar-coordinate dynamic-programming Cell Magic Wand contour finder
   src/s2p_view.cpp            # a recording (or a session) as the extraction window takes it
+  src/post_run.cpp            # select a current or archived extraction for Post-process
   src/s2p_headless.cpp)       # the results read, the post-process table written, --post-run / --curate
 target_include_directories(neo2p PUBLIC src)
-# The beta CNN is self-contained, including in archives and wheels. Generate only on model changes.
+# neoSoma CNN 1.0 Light and Max are self-contained, including in archives and wheels. Generate only on model changes.
 set(_cnn_weights "${CMAKE_CURRENT_BINARY_DIR}/generated/neo2p_cnn_weights.inc")
 add_custom_command(OUTPUT "${_cnn_weights}"
   COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/res/neosoma_cnn.bin"
           "-DCONSTANTS=${CMAKE_CURRENT_SOURCE_DIR}/src/cnn/fit.h" "-DOUTPUT=${_cnn_weights}"
+          "-DMODEL=neoSoma CNN 1.0 Light" -DKEY=sha256
           -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_cnn.cmake"
   DEPENDS tools/embed_cnn.cmake res/neosoma_cnn.bin src/cnn/fit.h
   VERBATIM)
-target_sources(neo2p PRIVATE "${_cnn_weights}" src/cnn/model.cpp src/cnn/project.cpp
+set(_max_weights "${CMAKE_CURRENT_BINARY_DIR}/generated/neo2p_max_weights.inc")
+add_custom_command(OUTPUT "${_max_weights}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/res/neosoma_cnn_max.bin"
+          "-DCONSTANTS=${CMAKE_CURRENT_SOURCE_DIR}/src/cnn/residual.h" "-DOUTPUT=${_max_weights}"
+          "-DMODEL=neoSoma CNN 1.0 Max" -DKEY=weightsSha256
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_cnn.cmake"
+  DEPENDS tools/embed_cnn.cmake res/neosoma_cnn_max.bin src/cnn/residual.h
+  VERBATIM)
+# Max 1.0N (Max 1.0's network, other weights) and Max 1.1ribo-beta (another network, tools/convert_max11_weights.py).
+set(_max_n_weights "${CMAKE_CURRENT_BINARY_DIR}/generated/neo2p_max_n_weights.inc")
+add_custom_command(OUTPUT "${_max_n_weights}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/res/neosoma_cnn_max_n.bin"
+          "-DCONSTANTS=${CMAKE_CURRENT_SOURCE_DIR}/src/cnn/residual.h" "-DOUTPUT=${_max_n_weights}"
+          "-DMODEL=neoSoma CNN Max 1.0N" -DKEY=weightsSha256N
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_cnn.cmake"
+  DEPENDS tools/embed_cnn.cmake res/neosoma_cnn_max_n.bin src/cnn/residual.h
+  VERBATIM)
+set(_max11_weights "${CMAKE_CURRENT_BINARY_DIR}/generated/neo2p_max11_weights.inc")
+add_custom_command(OUTPUT "${_max11_weights}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/res/neosoma_cnn_max11_ribo_beta.bin"
+          "-DCONSTANTS=${CMAKE_CURRENT_SOURCE_DIR}/src/cnn/max11.h" "-DOUTPUT=${_max11_weights}"
+          "-DMODEL=neoSoma CNN Max 1.1ribo-beta" -DKEY=weightsSha256
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_cnn.cmake"
+  DEPENDS tools/embed_cnn.cmake res/neosoma_cnn_max11_ribo_beta.bin src/cnn/max11.h
+  VERBATIM)
+target_sources(neo2p PRIVATE "${_max_n_weights}" "${_max11_weights}"
+  src/cnn/max11_model.cpp src/cnn/max11_features.cpp src/cnn/max11_network.cpp src/cnn/max11_detect.cpp)
+target_sources(neo2p PRIVATE "${_cnn_weights}" "${_max_weights}" src/cnn/model.cpp src/cnn/project.cpp
   src/cnn/cpu.cpp src/cnn/network.cpp src/cnn/select.cpp src/cnn/classifier.cpp
-  src/cnn/opencl.cpp src/cnn/scale.cpp src/cnn/detector.cpp)
-option(NEO2P_ENABLE_OPENCL "Allow the optional neoSoma CNN detector to use an installed OpenCL GPU" ON)
+  src/cnn/opencl.cpp src/cnn/scale.cpp src/cnn/match.cpp src/cnn/detector.cpp
+  src/cnn/residual_model.cpp src/cnn/residual_weights.cpp src/cnn/residual_scalar.cpp src/cnn/residual_features.cpp
+  src/cnn/residual_activity.cpp src/cnn/residual_match.cpp src/cnn/residual_network.cpp src/cnn/residual_decode.cpp)
+# Cellpose-SAM run natively from the official weights file, which is not part of neo2p (src/cellpose/store.h gets it
+# on first use). masks.cpp and model.cpp follow the order of the reference's float32 operations.
+target_sources(neo2p PRIVATE src/cellpose/model.cpp src/cellpose/network.cpp src/cellpose/masks.cpp
+  src/cellpose/opencl.cpp src/cellpose/store.cpp src/cellpose/detector.cpp)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  set_property(SOURCE src/cellpose/masks.cpp src/cellpose/model.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+elseif(NOT MSVC)
+  set_property(SOURCE src/cellpose/masks.cpp src/cellpose/model.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
+option(NEO2P_ENABLE_OPENCL "Allow the neoSoma CNN detectors to use an installed OpenCL GPU" ON)
 if(NEO2P_ENABLE_OPENCL)
   target_link_libraries(neo2p PRIVATE ${CMAKE_DL_LIBS})
 else()
@@ -140,7 +180,23 @@ target_include_directories(neo2p PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
 # Local contrast divides the difference of nearby intensities by a local
 # deviation. Reassociation can move nearly tied peaks by a pixel.
 if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-  set_property(SOURCE src/cnn/project.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+  set_property(SOURCE src/cnn/project.cpp src/cnn/residual_model.cpp src/cnn/residual_scalar.cpp
+               src/cnn/residual_network.cpp src/cnn/residual_decode.cpp
+               APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+  # The Max projections and smoothing require separately rounded operations.
+  # Keep the explicit std::fma calls in the elementary functions.
+  # The CNN tests instantiate the same reduction templates as the projections.
+  # The diameter matching (match.cpp, residual_match.cpp) resamples bins, and masks of Max, in the order of its
+  # Python reference.
+  set_property(SOURCE src/cnn/residual_features.cpp src/cnn/residual_activity.cpp src/cnn/test.cpp
+               src/cnn/match.cpp src/cnn/residual_match.cpp
+               src/cnn/max11_features.cpp src/cnn/max11_network.cpp src/cnn/max11_detect.cpp
+               APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
+elseif(NOT MSVC)
+  set_property(SOURCE src/cnn/residual_features.cpp src/cnn/residual_activity.cpp src/cnn/test.cpp
+               src/cnn/match.cpp src/cnn/residual_match.cpp
+               src/cnn/max11_features.cpp src/cnn/max11_network.cpp src/cnn/max11_detect.cpp
+               APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 if(NEO2P_PUBLIC_BUILD)
   target_compile_definitions(neo2p PUBLIC NEO2P_PUBLIC_BUILD=1)
@@ -156,11 +212,13 @@ file(WRITE ${CMAKE_BINARY_DIR}/generated/neo2p_suite2p_classifier.h
   "// res/suite2p_classifier.json (made by CMakeLists.txt)\n#pragma once\nstatic const unsigned char kSuite2pClassifierJson[] = {\n${_neo2p_cls}};\n")
 target_include_directories(neo2p PRIVATE ${CMAKE_BINARY_DIR}/generated)
 if(WIN32)
-  target_link_libraries(neo2p PUBLIC windowscodecs ole32 oleaut32)
+  target_link_libraries(neo2p PUBLIC windowscodecs ole32 oleaut32 advapi32 winhttp)  # winhttp: src/cellpose/store.cpp
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
     # WinLibs GCC 16 emits aligned 256-bit stores to 16-byte stack slots
-    # when copying worker captures. Limit aggregate moves to ABI alignment.
-    set_property(SOURCE src/movie.cpp src/recording_process.cpp APPEND PROPERTY COMPILE_OPTIONS -mmove-max=128)
+    # when copying worker captures or an inlined ROI sort comparator.
+    # Limit aggregate moves to ABI alignment.
+    set_property(SOURCE src/movie.cpp src/recording_process.cpp src/roi_quality_test.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS -mmove-max=128)
   endif()
 endif()
 target_link_libraries(neo2p PUBLIC nlohmann_json::nlohmann_json)
@@ -225,6 +283,13 @@ if(NOT NEO2P_REQUIRE_AVX2)
   target_compile_definitions(neo2p PRIVATE NEO2P_BASELINE_FFT)
 endif()
 
+# MinGW GCC spills AVX registers with aligned moves although the Win64 ABI aligns the stack to 16 bytes only (GCC bug
+# 54412): a crash that depends on the caller. The assembler (binutils 2.38+) writes them as unaligned moves instead.
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" NEO2P_UNALIGNED_MOVES)
+endif()
+
 function(neo2p_avx2 target)
   if(NEO2P_REQUIRE_AVX2 AND NEO2P_X86_64)
     if(APPLE)
@@ -237,6 +302,9 @@ function(neo2p_avx2 target)
       target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/clang:-mavx2;/clang:-mfma>")
     else()
       target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-mavx2;-mfma>")
+      if(NEO2P_UNALIGNED_MOVES)
+        target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wa,-muse-unaligned-vector-move>")
+      endif()
     endif()
   endif()
   if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
@@ -444,6 +512,9 @@ target_link_libraries(neo2p_suite2p_project_test PRIVATE neo2p)
 add_executable(neo2p_soma_test src/soma_test.cpp)
 set_target_properties(neo2p_soma_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_soma_test PRIVATE neo2p)
+add_executable(neo2p_cellpose_test src/cellpose/test.cpp)
+set_target_properties(neo2p_cellpose_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(neo2p_cellpose_test PRIVATE neo2p)
 add_executable(neo2p_cnn_test src/cnn/test.cpp)
 set_target_properties(neo2p_cnn_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_cnn_test PRIVATE neo2p)
@@ -452,6 +523,13 @@ target_link_libraries(neo2p_cnn_test PRIVATE neo2p)
 add_executable(neo2p_scatter_trace_test gui/scatter_trace_test.cpp)
 set_target_properties(neo2p_scatter_trace_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_scatter_trace_test PRIVATE neo2p)
+# The post-process map windows' planes (All planes, the grid, the tiled PNG), without opening a window.
+add_executable(neo2p_plane_grid_test gui/plane_grid_test.cpp)
+set_target_properties(neo2p_plane_grid_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+# The extraction window's All planes: which plane's files an edit goes to, the tiles, without opening a window.
+add_executable(neo2p_plane_slots_test gui/plane_slots_test.cpp)
+set_target_properties(neo2p_plane_slots_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+target_link_libraries(neo2p_plane_slots_test PRIVATE neo2p)
 add_executable(neo2p_roi_cluster_test src/roi_cluster_test.cpp)
 set_target_properties(neo2p_roi_cluster_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 target_link_libraries(neo2p_roi_cluster_test PRIVATE neo2p)
@@ -460,7 +538,7 @@ set_target_properties(neo2p_roi_wand_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${
 target_link_libraries(neo2p_roi_wand_test PRIVATE neo2p)
 
 foreach(target neo2p_roi_cluster_test neo2p_roi_wand_test neo2p_nd2_test neo2p_dcimg_test neo2p_fft_test neo2p_linalg_test neo2p_tiff_test neo2p_local_cache_test
-               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_cnn_test neo2p_scatter_trace_test neo2p_perf_mc_test
+               neo2p_day_align_test neo2p_view_process_test neo2p_roi_quality_test neo2p_optimize_test neo2p_lccd_test neo2p_soma_test neo2p_cnn_test neo2p_cellpose_test neo2p_scatter_trace_test neo2p_plane_grid_test neo2p_plane_slots_test neo2p_perf_mc_test
                neo2p_suite2p_project_test)
   if(TARGET ${target})
     neo2p_avx2(${target})
@@ -614,8 +692,9 @@ elseif(NEO2P_BUILD_GUI)
               $<TARGET_BUNDLE_DIR:neo2p_view>/Contents/Info.plist
       COMMENT "Info.plist into neo2p-view.app")
     # The bundle sealed with an ad-hoc signature after that (the linker signs the binary alone, and the Info.plist copied
-    # in after it left the bundle failing codesign --verify: a downloaded copy is then refused as damaged). Ad-hoc, not
-    # an Apple Developer ID: a downloaded copy still asks to be allowed once (Privacy & Security, Open Anyway).
+    # in after it left the bundle failing codesign --verify: a downloaded copy is then refused as damaged). Ad hoc here,
+    # for one's own build; the download's copy is signed again with an Apple Developer ID and notarized
+    # (tools/package_macos.sh, tools/sign_macos.sh).
     add_custom_command(TARGET neo2p_view POST_BUILD
       COMMAND codesign --force --sign - $<TARGET_BUNDLE_DIR:neo2p_view>
       COMMENT "neo2p-view.app signed ad hoc")

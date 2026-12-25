@@ -21,6 +21,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -1152,6 +1153,113 @@ void manualScore(::s2p::PlaneData& plane, const std::vector<float>& frames) {
     std::puts("  PASS  manual ROI center, scores, missing frames, one pass, label preservation and reload");
 }
 
+// Several ROIs added at once (addRois) are the ones added one by one (addRoi), byte for byte in every file: each one's
+// neuropil leaves out the ROIs before it and not those after it. The recording is read once.
+void addedTogether(const ::s2p::PlaneData& seed, const std::vector<float>& frames) {
+    ::s2p::PlaneData base = seed;
+    constexpr int bin = 7, count = nb / bin - 1;
+    base.ops["bin"] = bin, base.ops["nbinned"] = count, base.ops["crop"] = {5, h - 5, 8, w - 8};
+    base.ops["detect"]["diameter"] = {12., 10.};
+    for (int t = 2 * bin; t < 3 * bin; ++t) base.ops["soma_excluded_frames"].push_back(t);  // (as src.frame below)
+    const auto disk = [&](int y0, int x0, int r) {
+        RoiStat s;
+        for (int y = y0 - r; y <= y0 + r; ++y)
+            for (int x = x0 - r; x <= x0 + r; ++x)
+                if ((y - y0) * (y - y0) + (x - x0) * (x - x0) <= r * r) s.ypix.push_back(y), s.xpix.push_back(x), s.lam.push_back(1.f + float((x + y) % 3));
+        return s;
+    };
+    // The second in the first's surround, the third over both, the fourth outside the detection crop (it has no score,
+    // among others that have), the last on a detected cell.
+    const std::vector<RoiStat> rois = {disk(48, 48, 4), disk(48, 60, 4), disk(51, 54, 5), disk(4, 50, 3), disk(centers[0][0], centers[0][1], 4)};
+    ::s2p::Source src;
+    src.W = w, src.H = h, src.T = nb, src.fs = base.fs, src.planes.resize(1);
+    std::atomic<int> reads{0}, stopAt{-1};
+    std::atomic<bool> cancel{false};
+    src.frame = [&](int t, const auto&, const auto& out) {
+        if (++reads == stopAt) cancel = true;
+        if (t / bin == 2) return false;
+        secondFrame(frames, t, out[0]);
+        out[0][48 * w + 57] = nan;
+        return true;
+    };
+    std::string err;
+    const auto fresh = [&](const char* name, const std::string& classifier) {
+        const auto dir = seed.dir.parent_path() / (std::string("added-") + name);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::copy(seed.dir, dir, fs::copy_options::recursive);
+        ::s2p::PlaneData p = base;
+        p.dir = dir, p.ops["classifier"] = classifier;
+        return p;
+    };
+    const auto files = [](const fs::path& dir) {
+        std::map<std::string, std::string> all;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            if (!e.is_regular_file()) continue;
+            std::ifstream in(e.path(), std::ios::binary);
+            all[e.path().filename().u8string()] = {std::istreambuf_iterator<char>(in), {}};
+        }
+        return all;
+    };
+    for (const std::string classifier : {std::string(kSomaClassifier), std::string(kBuiltinClassifier), std::string()}) {
+        auto single = fresh("single", classifier), together = fresh("together", classifier), spilled = fresh("spilled", classifier);
+        reads = 0;
+        for (const auto& r : rois)
+            if (!::s2p::addRoi(single, r, src, 0, err, cancel)) throw std::runtime_error(err);
+        require(reads == nb * int(rois.size()), "One pass for each ROI added by itself");
+        reads = 0;
+        ::s2p::Progress progress;
+        if (!::s2p::addRois(together, rois, src, 0, err, cancel, &progress)) throw std::runtime_error(err);
+        require(reads == nb && progress.stage() == "Traces (added ROI)" && progress.done == nb, "One pass for all the ROIs added together");
+        ::s2p::RoiEditTestHooks small;
+        small.somaBinBytes = 256 * 1024;  // several bins at a time, not enough for the movie
+        reads = 0;
+        if (!::s2p::addRois(spilled, rois, src, 0, err, cancel, nullptr, &small)) throw std::runtime_error(err);
+        require(reads == nb, "One pass even with temporary neoSoma bins");
+        const auto expected = files(single.dir);
+        require(expected.count("F.npy") && expected.count("stat.npy") && expected.count("iscell.npy"), "The added ROIs' files");
+        require(files(together.dir) == expected && files(spilled.dir) == expected, "ROIs added together give the files of the ROIs added one by one");
+        const size_t n = seed.stat.size();
+        require(together.stat.size() == n + rois.size() && !core::finiteBits(together.stat[n + 3].somaScore) &&
+                core::finiteBits(together.stat[n].somaScore) && core::finiteBits(together.stat[n + 4].somaScore), "Scores among ROIs without one");
+        ::s2p::PlaneData saved;
+        if (!::s2p::loadPlane(together.dir, saved, err)) throw std::runtime_error(err);
+        require(saved.stat.size() == n + rois.size() && saved.F.size() == saved.stat.size() * size_t(nb) && saved.iscell.size() == saved.stat.size() * 2,
+                "As many rows as ROIs in every file");
+        // (the order does matter here: the same ROI has another neuropil when it comes first)
+        auto alone = fresh("alone", classifier);
+        if (!::s2p::addRoi(alone, rois[1], src, 0, err, cancel)) throw std::runtime_error(err);
+        require(!std::equal(alone.Fneu.end() - nb, alone.Fneu.end(), together.Fneu.begin() + std::ptrdiff_t((n + 1) * nb),
+                            [](float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }), "The fixture's ROIs are in one another's surround");
+    }
+    // Canceled while it reads: nothing written, the plane as it was
+    auto stopped = fresh("stopped", kSomaClassifier);
+    const auto before = files(stopped.dir);
+    // Reject the whole batch before reading if a later drawing is invalid.
+    auto invalid = rois;
+    invalid.back().xpix.back() = w;
+    reads = 0;
+    require(!::s2p::addRois(stopped, invalid, src, 0, err, cancel) && reads == 0 && files(stopped.dir) == before,
+            "An invalid last ROI must not leave the earlier ones on disk");
+    auto changed = src;
+    ++changed.W;
+    require(!::s2p::addRois(stopped, rois, changed, 0, err, cancel) && reads == 0 && files(stopped.dir) == before,
+            "A changed recording must not be read into the original plane's frame buffer");
+    auto missing = src;
+    missing.frame = [](int, const auto&, const auto&) { return false; };
+    require(!::s2p::addRois(stopped, rois, missing, 0, err, cancel) && files(stopped.dir) == before,
+            "A recording that cannot be read must not leave empty traces on disk");
+    reads = 0, stopAt = nb / 2;
+    require(!::s2p::addRois(stopped, rois, src, 0, err, cancel) && err == "Canceled" && stopped.stat.size() == seed.stat.size() &&
+            stopped.F.size() == seed.F.size() && files(stopped.dir) == before, "Canceled: no ROI added");
+    ::s2p::RoiEditTestHooks small;
+    small.somaBinBytes = 1;
+    reads = 0, cancel = false;
+    require(!::s2p::addRois(stopped, rois, src, 0, err, cancel, nullptr, &small) && err == "Canceled" &&
+            stopped.stat.size() == seed.stat.size() && files(stopped.dir) == before, "Canceled with temporary bins: no ROI added");
+    std::puts("  PASS  ROIs added together: one pass even with temporary bins, the files of the ROIs added one by one, canceled whole");
+}
+
 void extraction(const std::vector<float>& bins) {
     ::s2p::Source source;
     source.W = w, source.H = h, source.T = nb, source.fs = 4;
@@ -1229,6 +1337,7 @@ void extraction(const std::vector<float>& bins) {
     ::s2p::PlaneData second;
     if (!::s2p::loadPlane(root / "plane1", second, err)) throw std::runtime_error(err);
     require(second.stat.size() == plane.stat.size() && core::finiteBits(second.F[118]), "Only plane 0 lacks frame 118");
+    addedTogether(second, bins);
     manualScore(second, bins);
 }
 

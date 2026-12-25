@@ -6,6 +6,8 @@
 #include "run_path.h"
 #include "text.h"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -146,6 +148,56 @@ private:
     fs::path out_;
     bool requireSafeOutput_ = false;
     bool outMade_ = false, kept_ = false;
+};
+
+// A name of this run's own for a file in dir.
+inline fs::path ownRunFile(const fs::path& dir, const char* what) {
+    static std::atomic<unsigned> serial{0};
+    return neo2p::ioPath(dir / fs::u8path(fmt(".neo2p-%s-%llx-%u.npy", what, (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count(), serial++)));
+}
+
+// A plane's binned.npy belongs to the ops.json beside it (plane.detect() reads both, and the bins do not say whose they
+// are), so the two change together: right before the ops are written an earlier run's bins are set aside and this run's
+// moved in. Without keep() (the ops could not be written) the earlier ones come back and this run's go.
+class BinnedSwap {
+public:
+    BinnedSwap(const fs::path& dir, std::string& err) : file_(dir / L"binned.npy"), err_(err) {}
+    BinnedSwap(const BinnedSwap&) = delete;
+    BinnedSwap& operator=(const BinnedSwap&) = delete;
+    ~BinnedSwap() {
+        try {
+            std::error_code e;
+            if (placed_) neo2p::removeRunEntry(file_, e);
+            if (aside_.empty()) return;
+            neo2p::renameRunEntry(aside_, file_, e);
+            if (e) err_ += " (the earlier binned.npy could not be put back: it is " + neo2p::logicalPath(aside_).u8string() + ")";
+        } catch (...) {
+        }
+    }
+    // made: this run's bins, in the same folder (empty: not kept); aside: a free name there
+    bool place(const fs::path& made, const fs::path& aside) {
+        neo2p::RunEntry earlier;
+        if (!neo2p::inspectRunEntry(file_, earlier, err_)) return false;
+        std::error_code e;
+        if (earlier == neo2p::RunEntry::File) {
+            neo2p::renameRunEntry(file_, aside, e);
+            if (!e) aside_ = aside;
+        }
+        if (!e && !made.empty()) neo2p::renameRunEntry(made, file_, e), placed_ = !e;
+        if (e) err_ = "Cannot replace " + neo2p::logicalPath(file_).u8string() + " (open in another program?): " + e.message();
+        return !e;
+    }
+    void keep(std::string& report) {
+        std::error_code e;
+        if (!aside_.empty()) neo2p::removeRunEntry(aside_, e);
+        if (e) report += "an earlier run's binned.npy could not be removed (in use?): " + neo2p::logicalPath(aside_).u8string() + "\n";
+        aside_.clear(), placed_ = false;
+    }
+
+private:
+    fs::path file_, aside_;
+    bool placed_ = false;
+    std::string& err_;
 };
 
 }  // namespace neo2p::run_detail

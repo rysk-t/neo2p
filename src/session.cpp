@@ -101,7 +101,17 @@ double frameRate(const Recording& r, const std::string& name, std::string& from)
     };
     const double v = find(r.session);
     if (v > 0) return from = "session.json volume_rate_hz", v;
+    if (r.headerRate > 0) return from = r.headerRateFrom, r.headerRate;
     return from = "unknown", 0.0;
+}
+
+bool sameFrameRate(const Recording& a, double& ra, std::string& fa, const Recording& b, double& rb, std::string& fb) {
+    if (!(ra > 0) || !(rb > 0)) return true;
+    if (fa != fb && (fa.rfind("ScanImage", 0) == 0 || fb.rfind("ScanImage", 0) == 0)) {
+        if (a.timedRate > 0 && b.timedRate > 0) ra = a.timedRate, rb = b.timedRate, fa = fb = "ScanImage frameTimestamps_sec";
+        else if (a.statedRate > 0 && b.statedRate > 0) ra = a.statedRate, rb = b.statedRate, fa = fb = "ScanImage header";
+    }
+    return std::fabs(rb - ra) <= 0.01 * ra;
 }
 
 // One recording opened: with the Planes by frame given (n >= 1), or its own choice (0: its <name>_planes_by_frame.json).
@@ -127,7 +137,7 @@ bool openOne(const fs::path& path, int planesByFrame, Member& out, std::string& 
     return openMember(path, planesByFrame, std::string(), false, false, out, err);
 }
 
-bool openSession(const std::vector<fs::path>& paths, int planesByFrame, std::vector<Member>& out, std::string& err, bool footersLater) {
+bool openSession(const std::vector<fs::path>& paths, int planesByFrame, std::vector<Member>& out, std::string& err, bool footersLater, bool fsGiven) {
     out.clear();
     if (paths.empty()) return err = "no recording", false;
     auto open = [&](const fs::path& p, int n, Member& m) {
@@ -171,8 +181,12 @@ bool openSession(const std::vector<fs::path>& paths, int planesByFrame, std::vec
             if (na != nb) return err = vs + ": other paths or channels", false;
             if (motionLanes(a) != motionLanes(b)) return err = vs + ": other time-multiplex lanes", false;
             std::string fa, fb;
-            const double ra = frameRate(a, out[0].e.name, fa), rb = frameRate(b, m.e.name, fb);
-            if (ra > 0 && rb > 0 && std::fabs(rb - ra) > 0.01 * ra) return err = vs + fmt(": another frame rate (%.3f, %.3f frames/s)", rb, ra), false;
+            double ra = frameRate(a, out[0].e.name, fa), rb = frameRate(b, m.e.name, fb);
+            if (!sameFrameRate(a, ra, fa, b, rb, fb)) {
+                m.rateNote = vs + (fa == fb ? fmt(": another frame rate (%.3f, %.3f frames/s)", rb, ra)
+                                            : fmt(": another frame rate, not from the same place (%.3f frames/s from %s, %.3f from %s)", rb, fb.c_str(), ra, fa.c_str()));
+                if (!fsGiven) return err = m.rateNote + "; --run joins them with one given by --fs HZ", false;
+            }
         }
         out.push_back(std::move(m));
     }

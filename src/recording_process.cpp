@@ -355,6 +355,13 @@ bool viewAlignmentReferenceMatches(const AlignTable& table,std::string& err) {
         std::vector<Entry> entries; int pick=0; std::string note;
         if (!fs::exists(ref,ec) || !openRecording(ref,entries,pick,note) || entries[size_t(pick)].mosaic) return true;
         const auto& e=entries[size_t(pick)]; auto d=e.folder/"_cached";
+        // (its own folder when its pages are taken otherwise than before, which only the opened file tells)
+        for (const auto& p:fs::directory_iterator(d,ec)) {
+            if (p.path().filename().u8string().rfind("slices_",0)!=0) continue;
+            Recording r; std::string why;
+            if (openEntry(r,e,why)) return check(cacheDir(r)/fs::u8path(e.name+"_scan_calibration.json"),false);
+            break;
+        }
         std::ifstream p(d/fs::u8path(e.name+"_planes_by_frame.json"));
         if (p) { json j; p>>j; const int n=j.value("planes",1); if (n>1 && n<=8) d/=fs::u8path("planes_by_frame_"+std::to_string(n)); }
         return check(d/fs::u8path(e.name+"_scan_calibration.json"),false);

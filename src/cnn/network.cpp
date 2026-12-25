@@ -27,7 +27,7 @@ struct Tile {
 };
 
 std::uint8_t toByte(float v) {
-    if (!core::finiteBits(v)) throw std::runtime_error("neoSoma CNN: nonfinite mask probability");
+    if (!core::finiteBits(v)) throw std::runtime_error("neoSoma CNN 1.0 Light: nonfinite mask probability");
     return std::uint8_t(std::nearbyint(std::clamp(v * 255.f, 0.f, 255.f)));
 }
 
@@ -53,7 +53,7 @@ void collect(const Tile& t, const Image& im, const DetectOptions& options,
             const auto p = size_t(y) * im.w + x;
             const int k = 2 * t.index(y, x);
             const float v = maps[k];
-            if (!core::finiteBits(v)) throw std::runtime_error("neoSoma CNN: nonfinite centre probability");
+            if (!core::finiteBits(v)) throw std::runtime_error("neoSoma CNN 1.0 Light: nonfinite centre probability");
             out.heat[p] = v;
             if (v < .01f || im.missing[p] || !inDetectArea(options, y, x, im.h, im.w) ||
                 !localMaximum(maps, y - t.top, x - t.left, t.h, t.w, v))
@@ -169,12 +169,19 @@ bool forwardTile(const Tile& t, const Image& im, const DetectOptions& options, B
 
 }  // namespace
 
+std::uint64_t predictBytes(int h, int w, int tileSize) {
+    const auto extent = [&](int n) { return std::uint64_t(std::min(n, tileSize + 2 * halo)); };
+    // Input, two maps and the latent images of every pass, and three latent images of work in the CPU backend.
+    const std::uint64_t perPixel = 4 * (inputs + 2 + std::uint64_t(passes + 3) * width);
+    return 4 * std::uint64_t(h) * std::uint64_t(w) + extent(h) * extent(w) * perPixel;
+}
+
 bool predict(const Image& im, const DetectOptions& options, Backend& backend, Prediction& result,
              ThreadPool& pool, Cancel cancel, std::string& err, int tileSize) {
     if (stopped(cancel)) return err = "Canceled", false;
     if (tileSize < 1 || tileSize > 512 || im.h < 1 || im.w < 1 ||
         im.input.size() != size_t(im.h) * im.w * inputs || im.missing.size() != size_t(im.h) * im.w)
-        return err = "neoSoma CNN: invalid input", false;
+        return err = "neoSoma CNN 1.0 Light: invalid input", false;
     Prediction out;
     out.heat.resize(size_t(im.h) * im.w);
     if (std::none_of(im.input.begin(), im.input.end(), [](float x) { return x != 0.f; })) {

@@ -13,6 +13,7 @@
 #include "preprocess.h"
 #include "preprocess_preview.h"
 #include "result_recording.h"
+#include "suite2p_project.h"
 
 #include <windows.h>
 
@@ -131,6 +132,7 @@ bool openForS2p(const fs::path& path, Recording& r, Entry& e, std::string& err, 
 double s2pRate(const Recording& r, const Entry& e, std::string& from) {
     const std::vector<double> t = frameTimes(r, r.firstFile().parent_path() / fs::u8path(e.name + "_Timestamp.csv"));
     if (t.size() == size_t(r.T) && r.T > 1 && t.back() > t.front()) return from = "the frame times", double(r.T - 1) / (t.back() - t.front());
+    if (r.headerRate > 0) return from = r.headerRateFrom, r.headerRate;
     return from = "unknown", 0.0;
 }
 
@@ -213,8 +215,9 @@ static std::string shortSingleOutputName(const Recording& r,const fs::path& fold
 static void infoOf(const Recording& r, const Entry& e, Info& info) {
     info = Info{};
     info.name = e.name, info.label = e.label, info.folder = r.firstFile().parent_path();
-    if (r.nd2 || r.dcimg || r.framesPerCycle > 1)
-        info.outName = "neo2p" + (r.nd2 || r.dcimg ? "_" + e.name : std::string()) + (r.framesPerCycle > 1 ? fmt("_planes_by_frame_%d", r.framesPerCycle) : "");
+    const std::string order = pageOrderFolder(r);
+    if (r.nd2 || r.dcimg || !order.empty() || r.framesPerCycle > 1)
+        info.outName = "neo2p" + (r.nd2 || r.dcimg ? "_" + e.name : std::string()) + (order.empty() ? "" : "_" + order) + (r.framesPerCycle > 1 ? fmt("_planes_by_frame_%d", r.framesPerCycle) : "");
     if(info.outName.size()>36){
         std::error_code ec;
         if(!fs::is_directory(neo2p::ioPath(info.folder/fs::u8path(info.outName)),ec)){
@@ -230,10 +233,27 @@ static void infoOf(const Recording& r, const Entry& e, Info& info) {
     info.planes = neo2p::planeSpecs(r);
     info.umPerPxX = r.cfg.step[1] > 0 ? r.cfg.step[1] : 1, info.umPerPxY = r.cfg.step[2] > 0 ? r.cfg.step[2] : 1;
     info.scaleKnown = r.scaleKnown && r.cfg.step[1] > 0 && r.cfg.step[2] > 0;
+    info.scaleGiven = info.scaleKnown && r.scaleGiven, info.objectiveResolution = r.objectiveResolution;
+    info.timeGatedChannels = r.timeGatedChannels;
+    info.pageOrders = {r.pageOrder};
     vproc::MotionTable m;
     std::string e2;
     const fs::path mf = motionCacheFile(r,e.name);
     info.motionFile = !mf.empty() && m.load(mf, e2) && neo2p::matchesMotionCache(m,r.T,r,neo2p::motionRecordingFingerprint(r),{},e2);
+}
+
+std::vector<char> channelPlanes(const Info& info, bool everyChannel) {
+    std::vector<char> on(info.planes.size(), 1);
+    if (everyChannel) return on;
+    for (size_t k = 0; k < info.planes.size(); ++k) {  // the first channel and its own delayed copy (by name: "Ch0", "Ch0 delayed")
+        const auto label = [](const std::string& n) { const size_t d = n.rfind(" \xC2\xB7 "); return d == std::string::npos ? n : n.substr(d + 4); };
+        std::string first;
+        for (const s2p::PlaneSpec& p : info.planes)
+            if (p.channel == 0) first = label(p.name);
+        const std::string l = label(info.planes[k].name);
+        on[k] = info.planes[k].channel == 0 || l == first + " delayed";
+    }
+    return on;
 }
 
 bool setPlanesByFrame(const std::vector<fs::path>& paths, int n, std::string& err) {
@@ -274,6 +294,9 @@ struct Member {
     Entry e;
     std::string name;  // sessionName
     int t0 = 0;
+    std::string rateNote;  // its frame rate is not the first's (neo2p::Member::rateNote)
+    double rates[2] = {0, 0};  // then the first's and its own, as compared
+    std::string ratesFrom[2];  // where those come from, if not from the same place
 };
 // The member that session frame t is in.
 size_t memberAt(const std::vector<Member>& m, int t) {
@@ -443,19 +466,7 @@ bool prepareMembers(const std::vector<Member>& members, const fs::path& loadFrom
         src.framesPerFile.push_back(m.r->T);
     }
     const std::vector<std::vector<int>> lanes = motionLanes(*r);
-    for (s2p::PlaneSpec& p : src.planes) {  // the detection's crop: the largest rigid shift of the plane's correction
-        if (!mt) break;
-        int lane = -1;
-        for (size_t l = 0; lanes.size() > 1 && l < lanes.size(); ++l)
-            if (std::find(lanes[l].begin(), lanes[l].end(), p.channel) != lanes[l].end()) lane = int(l);
-        const vproc::PlaneMotion* pm = mt->plane(p.path, lane);
-        if (!pm) continue;
-        for (const vproc::PlaneMotion::Shift& sh : pm->frames)
-            if (sh.ok) {
-                p.xcut = neo2p::motionCrop(p.xcut, sh.rigid[0], sh.dx, xbin, src.W);
-                p.ycut = neo2p::motionCrop(p.ycut, sh.rigid[1], sh.dy, 1, src.H);
-            }
-    }
+    if (mt) neo2p::planeCrops(src.planes, *mt, lanes, r->W, r->H, xbin);  // the detection's crop
     const std::vector<s2p::PlaneSpec> planes = src.planes;
     src.acquired=[members,planes](int t,int k){
         if(t<0||t>=members.back().t0+members.back().r->T||k<0||size_t(k)>=planes.size())return false;
@@ -573,7 +584,8 @@ void keepOnlyKept(const std::vector<fs::path>& paths) {
     for (auto it = g_kept.begin(); it != g_kept.end();) it = keep.count(it->first.first) ? std::next(it) : g_kept.erase(it);
 }
 
-// The members opened, each checked against the first (a session joins only what can be one movie).
+// The members opened, each checked against the first (a session joins only what can be one movie). Another frame rate is
+// not refused here: rateNote says it, and Run needs fs given by hand (inspectSession), as --run needs --fs.
 // runSplit >= 1: the Planes by frame of the run whose result is replayed (1: not split), for every recording whatever
 // its own choice says now; 0: each recording's own choice.
 bool openMembers(const std::vector<fs::path>& paths, std::vector<Member>& out, std::string& err, int runSplit = 0) {
@@ -614,8 +626,13 @@ bool openMembers(const std::vector<fs::path>& paths, std::vector<Member>& out, s
             if (na != nb) return err = who + ": path or channel differs", false;
             if (motionLanes(a) != motionLanes(b)) return err = who + ": time-multiplex grouping differs", false;
             std::string fa, fb;
-            const double ra = s2pRate(a, out[0].e, fa), rb = s2pRate(b, m.e, fb);
-            if (ra > 0 && rb > 0 && std::fabs(rb - ra) > 0.01 * ra) return err = who + fmt(": frame rate differs (%.3f vs %.3f frames/s)", rb, ra), false;
+            double ra = s2pRate(a, out[0].e, fa), rb = s2pRate(b, m.e, fb);
+            if (!neo2p::sameFrameRate(a, ra, fa, b, rb, fb)) {
+                m.rates[0] = ra, m.rates[1] = rb;
+                if (fa != fb) m.ratesFrom[0] = fa, m.ratesFrom[1] = fb;
+                m.rateNote = who + (fa == fb ? fmt(": frame rate differs (%.3f vs %.3f frames/s)", rb, ra)
+                                             : fmt(": frame rate differs, not from the same place (%.3f frames/s from %s vs %.3f from %s)", rb, fb.c_str(), ra, fa.c_str()));
+            }
         }
         out.push_back(std::move(m));
     }
@@ -707,6 +724,8 @@ bool prepareSession(const std::vector<fs::path>& paths, const Motion& mc, s2p::S
         report += fmt("session: %zu recordings, %d frames (", members.size(), members.back().t0 + members.back().r->T);
         for (size_t k = 0; k < members.size(); ++k) report += fmt("%s%s %d", k ? ", " : "", members[k].name.c_str(), members[k].r->T);
         report += ")\n";
+        for (const Member& m : members)
+            if (!m.rateNote.empty()) report += "warning: " + m.rateNote + "\n";
         std::error_code ec;
         const fs::path from = mc.mode == Motion::kFile && !mc.file.empty() ? mc.file : fs::exists(neo2p::ioPath(file), ec) ? file : fs::path();
         return prepareMembers(members, from, motionCacheFile(*members[0].r,stem,{},true), mc, src, report, err, cancel, progress, xbin, motionFileError);
@@ -956,6 +975,14 @@ bool inspectSession(const std::vector<fs::path>& paths, Info& info, std::string&
     if (!openMembers(paths, members, err)) return false;
     // The first member as the session has it (split by Planes by frame as the session is, openMembers).
     try{infoOf(*members[0].r,members[0].e,info);}catch(const std::exception& ex){return err=ex.what(),false;}
+    for (const Member& m : members)
+        if (!m.rateNote.empty()) {  // no one rate: as a recording without one
+            info.fs = 0, info.fsFrom = "unknown", info.ratesDiffer = m.rateNote;
+            info.rateNames[0] = members[0].name, info.rateNames[1] = m.name;
+            info.rates[0] = m.rates[0], info.rates[1] = m.rates[1];
+            info.ratesFrom[0] = m.ratesFrom[0], info.ratesFrom[1] = m.ratesFrom[1];
+            break;
+        }
     const std::string a = members.front().name, b = members.back().name;
     info.name = a + "-" + b;
     info.label = fmt("%zu recordings: %s - %s", members.size(), a.c_str(), b.c_str());
@@ -967,10 +994,11 @@ bool inspectSession(const std::vector<fs::path>& paths, Info& info, std::string&
     for (const Member& m : members) files.push_back(memberFile(m.e));
     info.T = members.back().t0 + members.back().r->T;
     info.framesPerFile.clear();
-    for (const Member& m : members) info.framesPerFile.push_back(m.r->T);
+    info.pageOrders.clear();
+    for (const Member& m : members) info.framesPerFile.push_back(m.r->T), info.pageOrders.push_back(m.r->pageOrder);
     // (with each recording's frames as the session has them: the same recordings split another way by Planes by frame
     // are another result)
-    const fs::path made = sessionResultOf(info.folder, files, info.framesPerFile);
+    const fs::path made = sessionResultOf(info.folder, files, info.framesPerFile, info.pageOrders);
     try{info.outName=made.empty()?freeShortOutputName(info.folder,"neo2p_"+sessionStem(members)):made.filename().u8string();}
     catch(const std::exception& ex){return err=ex.what(),false;}
     std::error_code ec;
@@ -1021,16 +1049,35 @@ static std::vector<int> resultFrames(const fs::path& results) {
     return {};
 }
 
-fs::path sessionResultOf(const fs::path& dir, const std::vector<fs::path>& members, const std::vector<int>& frames) {
+bool samePageOrders(const fs::path& results, const nlohmann::json& ops, const std::vector<std::string>& orders) {
+    if (std::all_of(orders.begin(), orders.end(), [](const std::string& s) { return s.empty(); }) || neo2p::suite2p::imported(ops)) return true;
+    const auto kept = neo2p::resultPageOrders(results, ops);
+    for (size_t i = 0; i < orders.size(); ++i)
+        if ((i < kept.size() ? kept[i] : std::string()) != orders[i]) return false;
+    return true;
+}
+
+static bool resultHasPageOrders(const fs::path& results, const std::vector<std::string>& orders) {  // (by its first plane)
+    std::error_code ec;
+    for (int k = 0; k < 64; ++k) {
+        const fs::path ops = results / fs::u8path("plane" + std::to_string(k)) / "ops.json";
+        if (!fs::exists(neo2p::ioPath(ops), ec)) continue;
+        std::ifstream in(neo2p::ioPath(ops), std::ios::binary);
+        const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        return !j.is_object() || samePageOrders(results, j, orders);
+    }
+    return true;
+}
+
+fs::path sessionResultOf(const fs::path& dir, const std::vector<fs::path>& members, const std::vector<int>& frames, const std::vector<std::string>& orders) {
     for (const auto& [results, files] : sessionResultsIn(dir))
         if (files.size() == members.size() && std::equal(files.begin(), files.end(), members.begin(), sameRecording) &&
-            (frames.empty() || resultFrames(results) == frames))
+            (frames.empty() || resultFrames(results) == frames) && resultHasPageOrders(results, orders))
             return results;
     return {};
 }
 
 bool sessionAxis(const fs::path& results, double fs, SessionAxis& out) {
-    out = SessionAxis{};
     std::error_code ec;
     nlohmann::json j;
     for (int k = 0; k < 64 && !j.is_object(); ++k) {
@@ -1039,6 +1086,11 @@ bool sessionAxis(const fs::path& results, double fs, SessionAxis& out) {
         std::ifstream in(neo2p::ioPath(ops), std::ios::binary);
         j = nlohmann::json::parse(in, nullptr, false);
     }
+    return sessionAxisForOps(j, fs, out);
+}
+
+bool sessionAxisForOps(const nlohmann::json& j, double fs, SessionAxis& out) {
+    out = SessionAxis{};
     if (!j.is_object() || !j.contains("filelist") || !j.contains("frames_per_file") || !j["filelist"].is_array() ||
         !j["frames_per_file"].is_array() || j["filelist"].size() != j["frames_per_file"].size() || j["filelist"].empty())
         return false;

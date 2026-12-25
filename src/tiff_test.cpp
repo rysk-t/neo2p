@@ -8,12 +8,14 @@
 //
 //   neo2p_tiff_test        exit code 0 if every check passes
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -29,6 +31,10 @@
 #include "finite_bits.h"
 #include "export_file.h"
 #include "plain_tiff.h"
+#include "preprocess_preview.h"
+#include "result_recording.h"
+#include "s2p_view.h"
+#include "text.h"
 #include <chrono>
 
 namespace fs = std::filesystem;
@@ -787,6 +793,1012 @@ static void longCacheLeaf(const fs::path& dir) {
     check("255-character cache replacement and short distinct temporary leaves",ok,err);
 }
 
+// ScanImage's TIFFs of 2015 and later (SI.* in the Software tag; SI.TIFF_FORMAT_VERSION = 4 is not ScanImage 4, whose
+// metadata are scanimage.SI4.*), after a public recording of ScanImage 2019b: int16, the offset subtracted.
+static int siValue(int k, int y, int x) {
+    static const int edge[] = {-672, 8496, 0, -1, 1, -16384, -16385, 16383, 16384, -32768, 32767};
+    return y == 0 && x < 11 ? edge[(x + k) % 11] : (k * 1777 + y * 5231 + x * 2609) % 50000 - 25000;
+}
+static std::string siText(const std::string& save, const std::string& subtract, const std::string& more = "SI.hStackManager.numSlices = 1\n") {
+    return "SI.LINE_FORMAT_VERSION = 1\nSI.TIFF_FORMAT_VERSION = 4\nSI.VERSION_MAJOR = '2019b'\nSI.hChannels.channelOffset = [-736 153 1243 2641]\n" +
+           (save.empty() ? "" : "SI.hChannels.channelSave = " + save + "\n") + "SI.hChannels.channelSubtractOffset = " + subtract +
+           "\nSI.hFastZ.enable = false\n" + more;
+}
+struct SiFile {
+    std::string software;
+    bool be = false, odd = false, signedPages = true, packed = false;
+    int pages = kT, first = 0;  // page k holds siValue(first + k, ..)
+    std::string description = "";  // every page's; empty: each frame's own fields, from numbers and interval
+    std::vector<double> numbers = {};   // each frame's frameNumbers; empty: going on from the page before `first`
+    double interval = 1 / 30., from = 0;  // the time from one frame number to the next, and the first one's [s]
+    std::vector<double> pageNumbers = {};  // each page's frameNumbers instead (a page of a frame lost)
+    bool json = false;             // each frame's fields in JSON
+    int otherSize = -1;            // this page a row less high
+    int perAcquisition = 0;        // a new acquisition every so many frames (0: `restart`'s one)
+    double restart = 0;            // the frame numbers before this acquisition (frameNumberAcquisition counts from it)
+    bool noInAcquisition = false;  // frameNumberAcquisition left out
+};
+// The channels saved: how many pages a frame has (channelSave's numbers)
+static int siChannels(const std::string& software) {
+    std::string list = neo2p::core::vproc::tiffValue(software, "SI.hChannels.channelSave");
+    for (char& c : list)
+        if (c < '0' || c > '9') c = ' ';
+    std::stringstream ss(list);
+    int n = 0;
+    for (int v; ss >> v;) ++n;
+    return std::max(1, n);
+}
+static std::string siFrame(const SiFile& o, int page) {
+    if (!o.description.empty()) return o.description;
+    const int channels = siChannels(o.software), k = page / channels;
+    const double number = size_t(page) < o.pageNumbers.size() ? o.pageNumbers[size_t(page)] : size_t(k) < o.numbers.size() ? o.numbers[size_t(k)] : o.first / channels + k + 1;
+    if (number < 0) return "acquisitionNumbers = 1\n";
+    if (o.noInAcquisition)
+        return neo2p::core::vproc::detail::fmt("frameNumbers = %.0f\nacquisitionNumbers = %d\nframeTimestamps_sec = %.9f\n", number, o.restart > 0 ? 2 : 1, o.from + (number - 1) * o.interval);
+    if (o.perAcquisition)
+        return neo2p::core::vproc::detail::fmt("frameNumbers = %.0f\nacquisitionNumbers = %d\nframeNumberAcquisition = %d\nframeTimestamps_sec = %.9f\n", number, (int(number) - 1) / o.perAcquisition + 1,
+                                               (int(number) - 1) % o.perAcquisition + 1, o.from + (number - 1) * o.interval);
+    if (o.json)
+        return neo2p::core::vproc::detail::fmt("{\n  \"frameNumbers\": %.0f,\n  \"acquisitionNumbers\": 1,\n  \"frameNumberAcquisition\": %.0f,\n  \"frameTimestamps_sec\": %.9f\n}",
+                                               number, number, o.from + (number - 1) * o.interval);
+    return neo2p::core::vproc::detail::fmt("frameNumbers = %.0f\nacquisitionNumbers = %d\nframeNumberAcquisition = %.0f\nframeTimestamps_sec = %.9f\nauxTrigger0 = []\n",
+                                           number, o.restart > 0 ? 2 : 1, number - o.restart, o.from + (number - 1) * o.interval);
+}
+static fs::path siFile(const fs::path& file, const SiFile& o) {
+    Writer w{o.be, {}};
+    w.b.push_back(o.be ? 'M' : 'I'), w.b.push_back(o.be ? 'M' : 'I');
+    w.u16(42), w.u32(0);
+    const auto text = [&](const std::string& s) {
+        const uint32_t at = uint32_t(w.b.size());
+        w.b.insert(w.b.end(), s.begin(), s.end()), w.b.push_back(0);
+        return at;
+    };
+    const uint32_t softAt = text(o.software);
+    size_t prevNext = 4;
+    for (int k = 0; k < o.pages; ++k) {
+        Writer raw{o.be, {}};
+        for (int y = 0; y < kH; ++y)
+            for (int x = 0; x < kW; ++x) raw.u16(uint16_t(int16_t(siValue(o.first + k, y, x))));
+        const std::vector<uint8_t> data = o.packed ? packBits(raw.b) : raw.b;
+        const std::string description = siFrame(o, k);
+        const uint32_t descAt = text(description);
+        if ((w.b.size() % 2 != 0) != o.odd) w.b.push_back(0);
+        const uint32_t at = uint32_t(w.b.size());
+        w.b.insert(w.b.end(), data.begin(), data.end());
+        if (w.b.size() % 2) w.b.push_back(0);
+        const uint32_t ifdAt = uint32_t(w.b.size());
+        w.put32At(prevNext, ifdAt);
+        const auto entry = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t value) {
+            w.u16(tag), w.u16(type), w.u32(count);
+            if (type == 3) w.u16(uint16_t(value)), w.u16(0);
+            else w.u32(value);
+        };
+        w.u16(11);
+        entry(256, 3, 1, kW), entry(257, 3, 1, k == o.otherSize ? kH - 1 : kH), entry(258, 3, 1, 16), entry(259, 3, 1, o.packed ? 32773 : 1), entry(262, 3, 1, 1);
+        entry(270, 2, uint32_t(description.size() + 1), descAt), entry(273, 4, 1, at), entry(278, 3, 1, kH), entry(279, 4, 1, uint32_t(data.size()));
+        entry(305, 2, uint32_t(o.software.size() + 1), softAt), entry(339, 3, 1, o.signedPages ? 2 : 1);
+        prevNext = w.b.size();
+        w.u32(0);
+    }
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(w.b.data()), std::streamsize(w.b.size()));
+    return file;
+}
+// Every page of r (a signed one) by plane(), readPlane and the scan reader: page k at pagePtr[k] unless `page` says otherwise.
+template <class Page>
+static int siWrong(const Recording& r, Page page) {
+    int bad = 0;
+    Recording::OwnFile own;
+    std::vector<uint16_t> buf(size_t(kW) * kH), scratch;
+    std::vector<float> raw(size_t(kW) * kH);
+    for (int t = 0; t < r.T; ++t)
+        for (int z = 0; z < r.Z; ++z)
+            for (int c = 0; c < r.C; ++c) {
+                const int got = r.readPlane(t, z, c, buf.data(), own);
+                const uint16_t* p = r.plane(t, z, c);
+                const bool scan = r.readScanPlane(t, z, c, raw.data(), scratch, own);
+                bad += got != (r.canReadPlanes() ? 1 : 0);
+                for (int y = 0; y < kH; ++y)
+                    for (int x = 0; x < kW; ++x) {
+                        const int v = siValue(page(t, z, c), y, x), want = std::clamp(v + 16384, 0, 32767);
+                        const size_t i = size_t(y) * kW + x;
+                        bad += !p || p[i] != want || (got == 1 && buf[i] != want) || !scan || raw[i] != float(v);
+                    }
+            }
+    Recording::release(own);
+    return bad;
+}
+static void scanImageSubtracted(const fs::path& dir) {
+    const std::string all4 = "[true true true true]", none4 = "[false false false false]", one = siText("1", all4);
+    const auto bytesOf = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::vector<char>(std::istreambuf_iterator<char>(f), {});
+    };
+    for (int packed = 0; packed < 2; ++packed)
+        for (int be = 0; be < 2; ++be)
+            for (int odd = 0; odd < 2; ++odd) {
+                const std::string name = std::string(be ? "MM" : "II") + "_SI2019b" + (packed ? "_packbits" : "") + (odd ? "_odd" : "_even");
+                SiFile o;
+                o.software = one, o.be = be, o.odd = odd, o.packed = packed;
+                const fs::path file = siFile(dir / (name + ".tif"), o);
+                const auto before = bytesOf(file);
+                {
+                    Recording r;
+                    std::string err;
+                    const bool opened = r.openTiff({file}, {}, dir / (name + "_session.json"), err);
+                    check(name + ": opened", opened, err);
+                    if (!opened) continue;
+                    check(name + ": one channel over time, 0 V at 16384, not taken for ScanImage 4",
+                          r.T == kT && r.Z == 1 && r.C == 1 && r.chNo == std::vector<int>{1} && r.cfg.adZero == 16384 && r.scanImage4Descriptions.empty() &&
+                              r.valueShift == 0 && r.displayMax == 0 && r.note.find("ScanImage int16 with the offset subtracted") != std::string::npos,
+                          r.note);
+                    check(name + ": a temporary file only when it must be", r.canReadPlanes() == !(odd || packed));
+                    const int bad = siWrong(r, [](int t, int, int) { return t; });
+                    check(name + ": every value below and above 0, clamped and not wrapped", bad == 0, std::to_string(bad) + " wrong");
+                }
+                if (!packed) projectionFile(dir, name, [&](Recording& copy, std::string& e) { return copy.openTiff({file}, {}, {}, e); }, !odd);
+                check(name + ": the file as it was", bytesOf(file) == before);
+            }
+    const auto opens = [&](const std::string& name, const std::vector<fs::path>& files, auto look) {
+        Recording r;
+        std::string err;
+        const bool ok = r.openTiff(files, {}, {}, err);
+        check(name, ok && look(r), err + " " + r.note);
+    };
+    const auto file = [&](const std::string& leaf, const std::string& software, int pages = kT, int first = 0, bool signedPages = true) {
+        SiFile o;
+        o.software = software, o.pages = pages, o.first = first, o.signedPages = signedPages;
+        return siFile(dir / (leaf + ".tif"), o);
+    };
+    opens("two channels saved of four, the offset subtracted from both", {file("si-two", siText("[1;3]", "[true false true false]"), 8)}, [](Recording& r) {
+        return r.C == 2 && r.T == 4 && r.chNo == std::vector<int>{1, 3} && r.cfg.adZero == 16384 && siWrong(r, [](int t, int, int c) { return t * 2 + c; }) == 0;
+    });
+    opens("one channel available, a flag without brackets", {file("si-single", siText("1", "true"))},
+          [](Recording& r) { return r.T == kT && siWrong(r, [](int t, int, int) { return t; }) == 0; });
+    std::string fast = siText("[1 2]", all4, "SI.hStackManager.numSlices = 3\n");
+    fast.replace(fast.find("enable = false"), 14, "enable = true");
+    opens("fast Z, two channels", {file("si-fast", fast, 12)}, [](Recording& r) {
+        return r.planes == 3 && r.adCh == 2 && r.T == 2 && siWrong(r, [](int t, int, int c) { return t * 6 + c; }) == 0;
+    });
+    opens("a stage Z stack, two channels", {file("si-stack", siText("[1 2]", all4, "SI.hStackManager.numSlices = 3\nSI.hStackManager.framesPerSlice = 2\n"), 12)},
+          [](Recording& r) { return r.Z == 3 && r.C == 2 && r.T == 2 && siWrong(r, [](int t, int z, int c) { return (z * 2 + t) * 2 + c; }) == 0; });
+    for (const auto& [text, um] : {std::pair<std::string, double>{"15", 15}, {"157.5", 157.5}, {"[]", 0}, {"-3", 0}, {"NaN", 0}, {"", 0}})
+        opens("objectiveResolution = " + text, {file("si-objective", siText("1", all4) + (text.empty() ? "" : "SI.objectiveResolution = " + text + "\n"))},
+              [&, um = um](Recording& r) { return r.T == kT && r.objectiveResolution == um; });
+    const fs::path a = file("si-part_00001", one, 4), b = file("si-part_00002", one, 5, 4);
+    opens("two parts, both with the offset subtracted", {a, b}, [](Recording& r) { return r.T == 9 && siWrong(r, [](int t, int, int) { return t; }) == 0; });
+
+    const auto refused = [&](const std::string& name, const std::vector<fs::path>& files, const std::string& why, const fs::path& session = {}, bool rig = false) {
+        Recording r;
+        std::string err;
+        r.assumeRig = rig;
+        const bool opened = r.openTiff(files, {}, session, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened" : err);
+    };
+    refused("the offset subtracted, pages unsigned", {file("si-unsigned", one, kT, 0, false)}, "not signed");
+    refused("subtracted from one of the two channels saved", {file("si-mixed", siText("[1 2]", "[true false false false]"))}, "not subtracted from every channel saved");
+    refused("subtracted from a channel not saved only", {file("si-other", siText("1", "[false true true true]"))}, "not subtracted from every channel saved");
+    refused("a channel saved past the end of the list", {file("si-past", siText("5", all4))}, "not subtracted from every channel saved");
+    refused("no channelSave, not every channel subtracted", {file("si-nosave", siText("", "[true false]"))}, "not subtracted from every channel saved");
+    const fs::path session = dir / "si-rig_session.json", rig = file("si-rig", one);
+    std::ofstream(session) << R"({"scan":{"channels":1}})";
+    refused("the acquisition software's (its session.json)", {rig}, "the acquisition software's", session);
+    refused("the acquisition software's (a part of its series)", {rig}, "the acquisition software's", {}, true);
+    const std::string parts = "not read as one recording";
+    const fs::path kept = file("si-kept", siText("1", none4)), keptUnsigned = file("si-kept-unsigned", siText("1", none4), kT, 0, false);
+    refused("parts: subtracted, then not", {a, kept}, parts);
+    refused("parts: not, then subtracted", {kept, a}, parts);
+    refused("parts: subtracted, then unsigned", {a, dir / "si-unsigned.tif"}, parts);
+    refused("parts: subtracted, then without metadata", {a, file("si-none", "another program")}, parts);
+    refused("parts: subtracted, then other channels", {a, file("si-ch2", siText("2", all4))}, parts);
+    refused("signed, not ScanImage", {dir / "si-none.tif"}, "Cannot read a signed TIFF");
+    {
+        SiFile o;
+        o.software = "", o.description = "scanimage.SI4.channelsSave = 1\nscanimage.SI4.channelsSubtractOffset = true\n";
+        refused("ScanImage 4 with the offset subtracted", {siFile(dir / "si4-subtracted.tif", o)}, "offset subtracted");
+        o.description = "scanimage.SI4.channelsSave = 1\nscanimage.SI4.channelsSubtractOffset = [1;0]\n";
+        refused("the same, written 1", {siFile(dir / "si4-subtracted-1.tif", o)}, "offset subtracted");
+        neo2p::core::PlainTiffWriter w;
+        neo2p::core::PlainTiffWriter::Layout l;
+        l.width = 4, l.height = 3, l.frames = 1, l.signedValues = true;
+        const std::vector<uint16_t> page(12, uint16_t(-5));
+        std::string err;
+        const bool ok = w.open(dir / "own-signed.tif", l, err) && w.writePage(0, page.data(), err) && w.close(1, err);
+        check("neo2p's own signed TIFF written", ok, err);
+        refused("neo2p's own TIFF with Subtract offset", {dir / "own-signed.tif"}, "Cannot read a signed TIFF");
+    }
+    // The offset not subtracted: read as before, the stored 16 bits with 0 V at 8192 (the acquisition software's convention)
+    for (const auto& files : {std::vector<fs::path>{kept}, std::vector<fs::path>{keptUnsigned}, std::vector<fs::path>{kept, keptUnsigned}})
+        opens("the offset not subtracted, " + files.back().stem().u8string() + (files.size() > 1 ? " and another" : "") + ": as before", files, [&](Recording& r) {
+            bool same = r.T == kT * int(files.size()) && r.cfg.adZero == 8192 && !r.hasTemporaryFile();
+            for (int t = 0; t < r.T; ++t)
+                for (int y = 0; y < kH; ++y)
+                    for (int x = 0; x < kW; ++x) same &= r.plane(t, 0, 0)[y * kW + x] == uint16_t(siValue(t % kT, y, x));
+            return same;
+        });
+}
+
+// The slices of ScanImage's stacks (2 positions given one by one were read as the 15 left in numSlices).
+// The page order and the counts are ScanImage's documentation's ("Opening ScanImage Tiffs in ImageJ and Fiji").
+static void scanImageSlices(const fs::path& dir) {
+    using neo2p::core::vproc::detail::fmt;
+    using Tags = std::vector<std::pair<std::string, std::string>>;
+    // Every slice tag of the user's recording, its values changed or taken out ("") by `change`
+    const auto text = [](bool fast, const Tags& change, const std::string& subtract = "[true true]") {
+        Tags tags = {{"actualNumSlices", "2"}, {"actualStackZStepSize", "30"}, {"arbitraryZs", "[560 500;590 530]"}, {"enable", "true"},
+                     {"framesPerSlice", "1"}, {"numFastZActuators", "2"}, {"numFramesPerVolume", "2"}, {"numFramesPerVolumeWithFlyback", "2"},
+                     {"numSlices", "15"}, {"numVolumes", "1e+06"}, {"stackDefinition", "'arbitrary'"}, {"stackMode", fast ? "'fast'" : "'slow'"},
+                     {"stackZStepSize", "4"}, {"zs", "[560 590]"}, {"zsAllActuators", "[560 500;590 530]"}};
+        for (const auto& [key, value] : change)
+            for (auto& t : tags)
+                if (t.first == key) t.second = value;
+        std::string more;
+        for (const auto& [key, value] : tags)
+            if (!value.empty()) more += "SI.hStackManager." + key + " = " + value + "\n";
+        std::string s = siText("[1 2]", subtract, more);
+        if (fast) s.replace(s.find("enable = false"), 14, "enable = true");
+        return s;
+    };
+    int made = 0;
+    const auto file = [&](const std::string& software, int pages, int first = 0) {
+        SiFile o;
+        o.software = software, o.pages = pages, o.first = first;
+        return siFile(dir / ("si-slices-" + std::to_string(made++) + ".tif"), o);
+    };
+    const auto opens = [&](const std::string& name, const fs::path& path, auto look) {
+        Recording r;
+        std::string err;
+        const bool ok = r.openTiff({path}, {}, {}, err);
+        check(name, ok && look(r), err + " " + r.note + fmt(" planes %d C %d Z %d T %d %s", r.planes, r.C, r.Z, r.T, r.pageOrder.c_str()));
+    };
+    const auto noted = [](const Recording& r, const char* s) { return r.note.find(s) != std::string::npos; };
+    const auto fastSeries = [&](int planes, int T) {  // one frame at each slice, no flyback
+        return [=](Recording& r) {
+            return r.planes == planes && r.adCh == 2 && r.C == 2 * planes && r.Z == 1 && r.T == T &&
+                   siWrong(r, [=](int t, int, int c) { return t * 2 * planes + c; }) == 0;
+        };
+    };
+    const fs::path two = file(text(true, {}), 20);
+    opens("two positions given one by one, numSlices left at 15: 2 slices x 2 channels, every frame in order", two, [&](Recording& r) {
+        return fastSeries(2, 5)(r) && noted(r, "2 slices (numSlices = 15 not used)") && !noted(r, "multiple") && r.pageOrder == "slices=2,frames=1,volume=2";
+    });
+    opens("the same without the offset subtracted", file(text(true, {}, "[false false]"), 20), [](Recording& r) {
+        bool same = r.planes == 2 && r.adCh == 2 && r.T == 5 && r.cfg.adZero == 8192;
+        for (int t = 0; t < r.T && same; ++t)
+            for (int c = 0; c < r.C; ++c)
+                for (int i = 0; i < kW * kH; ++i) same = same && r.plane(t, 0, c)[i] == uint16_t(siValue(t * 4 + c, i / kW, i % kW));
+        return same;
+    });
+    opens("a file stopped within a volume: the whole volumes, said", file(text(true, {}), 23),
+          [&](Recording& r) { return fastSeries(2, 5)(r) && noted(r, "Page count not a multiple"); });
+    opens("without actualNumSlices: the positions in zs", file(text(true, {{"actualNumSlices", ""}, {"zs", "[0 -12.5 30]"}, {"numFramesPerVolume", ""}, {"numFramesPerVolumeWithFlyback", ""}}), 12),
+          fastSeries(3, 2));
+    opens("zs as a column", file(text(true, {{"actualNumSlices", ""}, {"zs", "[0;12.5;30]"}, {"numFramesPerVolume", "3"}, {"numFramesPerVolumeWithFlyback", "3"}}), 12), fastSeries(3, 2));
+    opens("without a readable zs: actualNumSlices", file(text(true, {{"zs", "[560 5"}}), 20), fastSeries(2, 5));
+    opens("one position given: a time series", file(text(true, {{"actualNumSlices", "1"}, {"zs", "560"}, {"numFramesPerVolume", "1"}, {"numFramesPerVolumeWithFlyback", "1"}}), 20),
+          fastSeries(1, 10));
+    opens("framesPerSlice left from a time series: one frame at each slice", file(text(true, {{"framesPerSlice", "5824"}}), 20), fastSeries(2, 5));
+    // Flyback frames are saved after each volume's slices
+    const Tags flyback = {{"numFramesPerVolumeWithFlyback", "5"}};
+    const fs::path back = file(text(true, flyback), 20);
+    opens("flyback frames left out", back, [&](Recording& r) {
+        return r.planes == 2 && r.C == 4 && r.T == 2 && noted(r, "the last 3 of each volume's 5 frames are the flyback") &&
+               siWrong(r, [](int t, int, int c) { return t * 10 + c; }) == 0;
+    });
+    // Two frames at each slice before the next
+    opens("several frames at each slice, and flyback", file(text(true, {{"framesPerSlice", "2"}, {"numFramesPerVolume", "4"}, {"numFramesPerVolumeWithFlyback", "5"}}), 20), [&](Recording& r) {
+        return r.planes == 2 && r.C == 4 && r.T == 4 && noted(r, "2 frames at each slice") &&
+               siWrong(r, [](int t, int, int c) { return t / 2 * 10 + (c / 2 * 2 + t % 2) * 2 + c % 2; }) == 0;
+    });
+    // Evenly spaced stacks: as before, by the counts too
+    const Tags even = {{"stackDefinition", "'uniform'"}, {"numSlices", "3"}, {"actualNumSlices", "3"}, {"zs", "[0 4 8]"}, {"arbitraryZs", "[0 1]"}, {"numFramesPerVolume", "3"}, {"numFramesPerVolumeWithFlyback", "3"}};
+    const auto with = [](Tags a, const Tags& b) { return a.insert(a.end(), b.begin(), b.end()), a; };
+    opens("an evenly spaced fast-Z stack: as before", file(text(true, even), 12),
+          [&](Recording& r) { return fastSeries(3, 2)(r) && r.pageOrder.empty() && !noted(r, "slices"); });
+    for (const char* bad : {"", "[]", "NaN", "-3", "0", "2.5", "1e9", "'3'", "[3 3]"})
+        opens(std::string("an evenly spaced stack, actualNumSlices = ") + (*bad ? bad : "(none)") + ": numSlices", file(text(true, with(even, {{"actualNumSlices", bad}, {"zs", bad}})), 12),
+              [&](Recording& r) { return fastSeries(3, 2)(r) && r.pageOrder.empty(); });
+    opens("an evenly spaced stack, tags that do not agree: numSlices, said", file(text(true, with(even, {{"actualNumSlices", "5"}})), 12),
+          [&](Recording& r) { return fastSeries(3, 2)(r) && noted(r, "actualNumSlices = 5"); });
+    opens("an evenly spaced stack, volume counts that do not agree: a frame at each slice, said", file(text(true, with(even, {{"numFramesPerVolume", "7"}, {"numFramesPerVolumeWithFlyback", "9"}})), 12),
+          [&](Recording& r) { return fastSeries(3, 2)(r) && noted(r, "do not agree"); });
+    opens("a stack set but not recorded: a time series", file(text(true, with(even, {{"actualNumSlices", "1"}, {"zs", "0"}})), 12), [&](Recording& r) { return fastSeries(1, 6)(r); });
+    // A stage Z stack
+    const Tags stage = {{"numSlices", "15"}, {"actualNumSlices", "3"}, {"zs", "[0 5 10]"}, {"framesPerSlice", "2"}, {"numFramesPerVolume", "6"}, {"numFramesPerVolumeWithFlyback", "6"}};
+    const auto stack = [](Recording& r) {
+        return r.Z == 3 && r.C == 2 && r.T == 2 && r.planes == 1 && siWrong(r, [](int t, int z, int c) { return (z * 2 + t) * 2 + c; }) == 0;
+    };
+    opens("a stage Z stack, positions given one by one", file(text(false, stage), 12), [&](Recording& r) { return stack(r) && r.cfg.step[3] == 5 && !r.pageOrder.empty(); });
+    opens("a stage Z stack, positions not evenly spaced", file(text(false, with(stage, {{"zs", "[0 5 30]"}})), 12), [&](Recording& r) { return stack(r) && r.cfg.step[3] == 0; });
+    opens("a stage Z stack, evenly spaced: as before", file(text(false, with(stage, {{"stackDefinition", "'uniform'"}, {"numSlices", "3"}})), 12),
+          [&](Recording& r) { return stack(r) && r.cfg.step[3] == 4 && r.pageOrder.empty(); });
+
+    const auto refused = [&](const std::string& name, const Tags& change, const std::string& why) {
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff({file(text(true, change), 20)}, {}, {}, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened" : err);
+    };
+    refused("positions given one by one, tags that do not agree", {{"zs", "[560 590 620]"}}, "slices are not known");
+    refused("positions given one by one, no count", {{"actualNumSlices", ""}, {"zs", ""}}, "slices are not known");
+    for (const char* bad : {"[]", "NaN", "-2", "0", "2.5", "1e9", "two"})
+        refused(std::string("positions given one by one, actualNumSlices = ") + bad + ", zs not numbers", {{"actualNumSlices", bad}, {"zs", "[560 x]"}}, "slices are not known");
+    refused("zs of rows of different lengths", {{"actualNumSlices", ""}, {"zs", "[560 500;590]"}}, "slices are not known");
+    refused("a volume of fewer frames than slices", {{"numFramesPerVolume", "1"}, {"numFramesPerVolumeWithFlyback", "1"}}, "volumes are not known");
+    refused("a volume of neither one frame nor framesPerSlice at each slice", {{"framesPerSlice", "2"}, {"numFramesPerVolume", "3"}}, "volumes are not known");
+
+    {
+        // Its own folders, so that what the earlier reading left is neither used nor overwritten
+        Recording now, before;
+        std::string err;
+        bool ok = now.openTiff({two}, {}, {}, err) && before.openTiff({two}, {}, {}, err);
+        before.pageOrder.clear();
+        const fs::path beside = dir / "si-slices-beside_motion.json", cached = dir / "_cached" / "si-slices-beside_motion.json";
+        fs::create_directories(cached.parent_path());
+        std::ofstream(beside) << "{}", std::ofstream(cached) << "{}";
+        const fs::path own = dir / "_cached" / "slices_2";
+        ok = ok && cacheDir(before) == dir / "_cached" && cacheDir(now) == own && motionCacheFile(before, "si-slices-beside") == cached && motionCacheFile(now, "si-slices-beside") == own / "si-slices-beside_motion.json";
+        fs::remove(cached);
+        ok = ok && cachedOrBeside(before, "si-slices-beside_motion.json") == beside && cachedOrBeside(now, "si-slices-beside_motion.json") == own / "si-slices-beside_motion.json";
+        fs::remove(beside);
+        s2pview::Info info;
+        ok = ok && s2pview::inspect(two, info, err) && info.outName == "neo2p_slices_2" && info.planes.size() == 4 && info.T == 5 && info.pageOrders == std::vector<std::string>{now.pageOrder};
+        check("slices given one by one: a folder of their own in _cached and for the results", ok, err + " " + info.outName);
+        // A result of the earlier reading: known as such, and its movie not replayed from this reading
+        std::vector<neo2p::Member> members;
+        auto ops = nlohmann::json{{"recording", two.u8string()}, {"recording_index", nlohmann::json::array({{{"identity", neo2p::preprocess::recordingIdentity(before)}}})}};
+        ok = neo2p::openSession({two}, 1, members, err);
+        std::string why;
+        const bool refused = ok && !neo2p::resultRecordingMatches(members, dir, ops, why) && why.find("other slices and frames") != std::string::npos;
+        const bool other = !s2pview::samePageOrders(dir, ops, info.pageOrders) && !s2pview::samePageOrders(dir, nlohmann::json::object(), info.pageOrders);
+        ops["recording_index"][0]["identity"] = neo2p::preprocess::recordingIdentity(now);
+        check("a result of the earlier reading is told from one of this reading",
+              refused && other && s2pview::samePageOrders(dir, ops, info.pageOrders) && neo2p::resultRecordingMatches(members, dir, ops, why) && s2pview::samePageOrders(dir, nlohmann::json::object(), {""}), err + why);
+    }
+    // What was cached of the file read as 15 slices is not used for the 2, whatever the cache checks
+    for (const auto& [name, path] : {std::pair<std::string, fs::path>{"the 15 slices read before", two}, {"the flyback read as slices before", back}}) {
+        Recording now, before;
+        std::string err;
+        bool ok = now.openTiff({path}, {}, {}, err) && before.openTiff({path}, {}, {}, err);
+        if (ok && path == two) before.planes = 15, before.C = 30, before.T = 1, before.pagePtr.resize(30, nullptr);  // as it was read
+        before.pageOrder.clear();
+        ok = ok && !now.pageOrder.empty() && recordingStamp(now) != recordingStamp(before) &&
+             neo2p::preprocess::recordingIdentity(now) != neo2p::preprocess::recordingIdentity(before);
+        int from = -1;
+        cachedProjections(before, true, 0, {0}, nullptr, "", nullptr, nullptr, &from);
+        bool minBefore = true, minNow = true, pixelsNow = true;
+        cachedMin(before, nullptr, nullptr, &minBefore), cachedPixelMin(before, nullptr, nullptr, nullptr);
+        int fromNow = -1, again = -1;
+        const auto image = cachedProjections(now, true, 0, {0}, nullptr, "", nullptr, nullptr, &fromNow);
+        const auto low = cachedMin(now, nullptr, nullptr, &minNow);
+        cachedPixelMin(now, nullptr, nullptr, &pixelsNow);
+        cachedProjections(now, true, 0, {0}, nullptr, "", nullptr, nullptr, &again);
+        check("caches: " + name + " not used, then this reading's own used", ok && from == 0 && fromNow == 0 && again == 1 && !minNow && !pixelsNow && low.size() == 2 && image.size() == 1 && image[0].size() == size_t(4) * kW * kH,
+              fmt("from %d, now %d, again %d, min %d, pixels %d", from, fromNow, again, int(minNow), int(pixelsNow)));
+    }
+}
+
+// A recording that ScanImage split into files, cut within a volume: the slices by the frames' numbers.
+static std::string siStack(bool fast, int slices, const std::string& channels = "1", int framesPerSlice = 1, const std::string& more = "") {
+    const std::string n = std::to_string(slices), volume = std::to_string(slices * framesPerSlice), h = "SI.hStackManager.";
+    std::string s = siText(channels, "[true true]", h + "numSlices = " + n + "\n" + h + "actualNumSlices = " + n + "\n" + h + "framesPerSlice = " + std::to_string(framesPerSlice) +
+                                                        "\n" + h + "numFramesPerVolume = " + volume + "\n" + h + "numFramesPerVolumeWithFlyback = " + volume + "\n" + more);
+    if (fast) s.replace(s.find("enable = false"), 14, "enable = true");
+    return s;
+}
+static bool siNoted(const Recording& r, const std::string& s) { return r.note.find(s) != std::string::npos; }
+static void scanImageSplit(const fs::path& dir) {
+    using neo2p::core::vproc::detail::fmt;
+    const fs::path in = dir / "split";
+    fs::create_directories(in);
+    const auto file = [&](const char* leaf, const std::string& software, int first, int pages, double restart = 0) {
+        SiFile o;
+        o.software = software, o.first = first, o.pages = pages, o.restart = restart;
+        return siFile(in / leaf, o);
+    };
+    const auto refused = [&](const std::string& name, const std::vector<fs::path>& files, const std::string& why) {
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff(files, {}, {}, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    for (int channels = 1; channels <= 2; ++channels) {
+        const std::string software = siStack(true, 3, channels == 1 ? "1" : "[1 2]"), name = fmt("%d channel(s), 10 + 14 frames of 3 slices", channels);
+        const fs::path a = file("scan_00001.tif", software, 0, 10 * channels), b = file("scan_00002.tif", software, 10 * channels, 14 * channels);
+        std::vector<neo2p::Member> m;
+        std::string err;
+        const bool ok = neo2p::openSession({a, b}, 1, m, err);
+        // (frames from 0: the second file has 10 .. 23, its first whole volume starts at 12)
+        const auto page = [&](int from) { return [=](int t, int, int c) { return (from + t * 3 + c / channels) * channels + c % channels; }; };
+        check(name + ": each file's slices", ok && m.size() == 2 && m[0].r->T == 3 && m[1].r->T == 4 && siWrong(*m[0].r, page(0)) == 0 && siWrong(*m[1].r, page(12)) == 0,
+              err + (m.size() == 2 ? m[1].r->note : ""));
+        if (m.size() != 2) continue;
+        check("  what is left out is said, once", siNoted(*m[1].r, "its first 2 frames") && !siNoted(*m[1].r, "multiple") && !siNoted(*m[0].r, "left out"), m[1].r->note);
+        check("  only the second's pages are taken otherwise", m[0].r->pageOrder.empty() && m[1].r->pageOrder == "slices=3,frames=1,volume=3,start=1", m[1].r->pageOrder);
+        Recording joined, before;
+        ok && joined.join({m[0].r, m[1].r}, "scan", err);
+        const std::string now = recordingStamp(joined);
+        m[1].r->pageOrder.clear();
+        check("  the caches of the two joined know it", joined.T == 7 && now != recordingStamp(joined), now);
+        Recording whole;
+        check("  opened as one: every frame", whole.openTiff({a, b}, {}, {}, err) && whole.T == 8 && whole.pageOrder.empty() && siWrong(whole, page(0)) == 0, err + whole.note);
+        refused("opened as one in the other order", {b, a}, "do not go on");
+    }
+    const std::string fast = siStack(true, 3);
+    refused("no whole volume after a start within one", {file("few.tif", fast, 1, 2)}, "without a whole volume");
+    {
+        Recording r;
+        std::string err;
+        check("a later acquisition starts a volume of its own", r.openTiff({file("again.tif", fast, 10, 6, 10)}, {}, {}, err) && r.T == 2 && r.pageOrder.empty() &&
+              siWrong(r, [](int t, int, int c) { return 10 + t * 3 + c; }) == 0, err + r.note);
+    }
+    {
+        Recording r;
+        std::string err;
+        const std::string slow = siStack(false, 3, "1", 2);
+        const bool ok = r.openTiff({file("stack.tif", slow, 3, 3)}, {}, {}, err);
+        bool at = ok && r.Z == 3 && r.T == 2 && !r.plane(0, 0, 0) && !r.plane(1, 0, 0) && !r.plane(0, 1, 0);
+        for (int k = 3; at && k < 6; ++k) at = r.plane(k % 2, k / 2, 0) && r.plane(k % 2, k / 2, 0)[kW * kH - 1] == std::clamp(siValue(k, kH - 1, kW - 1) + 16384, 0, 32767);
+        check("the second file of a stage Z stack: at its own slices", at && siNoted(r, "slices before it are empty"), err + r.note);
+    }
+    SiFile o;
+    o.software = fast, o.pages = 6, o.description = "auxTrigger0 = []\n";
+    {
+        Recording r;
+        std::string err;
+        r.assumeRig = true;
+        o.software.replace(o.software.find("[true true]"), 11, "[false false]");
+        check("the acquisition software's, no frame numbers: as before", r.openTiff({siFile(in / "rig.tif", o)}, {}, {}, err) && r.T == 2 && r.planes == 3, err);
+    }
+}
+
+// A ScanImage file whose end or some of whose frames are not there: said (2026-12-23).
+static void scanImageMissing(const fs::path& dir) {
+    const std::string plain = siText("1", "[true true]"), two = siText("[1 2]", "[true true]");
+    const auto noted = [&](const std::string& name, const SiFile& o, const std::string& want, int T, int64_t cut = 0, bool rig = false) {
+        const fs::path path = siFile(dir / "si-missing.tif", o);
+        if (cut) fs::resize_file(path, fs::file_size(path) - uint64_t(cut));
+        Recording r;
+        std::string err;
+        r.assumeRig = rig;
+        const bool ok = r.openTiff({path}, {}, {}, err);
+        const bool said = siNoted(r, "cut short") || siNoted(r, "another size") || siNoted(r, "missing");
+        check(name, ok && r.T == T && (want.empty() ? !said : siNoted(r, want)), err + r.note);
+    };
+    SiFile o;
+    o.software = plain, o.pages = 6;
+    const int64_t ifd = 2 + 11 * 12 + 4;
+    noted("a whole file: nothing said", o, "", 6);
+    noted("cut within the last page's directory", o, "cut short: 5 pages are whole", 5, 40);
+    noted("cut before the last page's directory", o, "cut short: 5 pages are whole", 5, ifd + 6);
+    noted("cut far before it", o, "cut short: 2 pages are whole", 2, int64_t(fs::file_size(siFile(dir / "si-missing.tif", o))) / 2);
+    o.otherSize = 3;
+    noted("a page of another size", o, "Page 4 is of another size (13 x 6 px, not 13 x 7)", 3);
+    o.otherSize = -1, o.numbers = {1, 2, 5, 6, 8, 9};
+    noted("frames missing", o, "3 frames are missing by their numbers (frameNumbers), in 2 place(s), first between 2 and 5", 6);
+    o.numbers = {4, 8, 12, 16, 24, 28}, o.software = siText("1", "[true true]", "SI.hStackManager.numSlices = 1\nSI.hScan2D.logAverageFactor = 4\n");
+    noted("4 frames averaged into one, one of these missing", o, "1 frames are missing", 6);
+    o.numbers.clear();
+    noted("the same, numbered one by one", o, "", 6);
+    o.software = siText("1", "[false false]"), o.numbers = {1, 2, 5, 6, 8, 9};
+    noted("the acquisition software's: nothing said", o, "", 6, 0, true);
+    o.numbers.clear(), o.software = two, o.pages = 8, o.pageNumbers = {1, 1, 2, 3, 3, 4, 4, 5};
+    Recording r;
+    std::string err;
+    const bool opened = r.openTiff({siFile(dir / "si-missing.tif", o)}, {}, {}, err);
+    check("refused: a channel's page lost, the channels swapped after it", !opened && err.find("page 4: frameNumbers = 3") != std::string::npos, opened ? "opened" : err);
+}
+
+// Only some of a ScanImage acquisition's frames saved (its frame selection, or lost; 2026-12-23).
+static void scanImageSomeFrames(const fs::path& dir) {
+    const auto open = [&](Recording& r, const std::string& software, const std::vector<double>& numbers, std::string& err) {
+        SiFile o;
+        o.software = software, o.numbers = numbers, o.pages = int(numbers.size()) * siChannels(software);
+        return r.openTiff({siFile(dir / "si-some.tif", o)}, {}, {}, err);
+    };
+    const auto refused = [&](const std::string& name, const std::string& software, const std::vector<double>& numbers, const std::string& why = "only some of its frames") {
+        Recording r;
+        std::string err;
+        const bool opened = open(r, software, numbers, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    refused("the odd frames of 4 slices of 2 frames", siStack(true, 4, "1", 2), {1, 3, 5, 7, 9, 11, 13, 15});
+    refused("a frame of a volume lost", siStack(true, 3), {1, 2, 3, 4, 6, 7, 8, 9}, "frame 5 in the file is frameNumbers = 6 after 4");
+    refused("the same, two channels", siStack(true, 3, "[1 2]"), {1, 2, 3, 4, 6, 7, 8, 9});
+    std::string back = siStack(true, 3);
+    back.replace(back.find("WithFlyback = 3"), 15, "WithFlyback = 5");
+    refused("flyback frames counted and not saved", back, {1, 2, 3, 6, 7, 8, 11, 12, 13, 16});
+    {
+        Recording r;
+        std::string err;
+        check("a whole volume lost: the slices as they are, said", open(r, siStack(true, 3), {1, 2, 3, 7, 8, 9}, err) && r.T == 2 && siNoted(r, "3 frames are missing") &&
+              siWrong(r, [](int t, int, int c) { return t * 3 + c; }) == 0, err + r.note);
+    }
+    {
+        Recording r;
+        std::string err;
+        check("a time series of every second frame: opened, said", open(r, siText("1", "[true true]"), {1, 3, 5, 7, 9}, err) && r.T == 5 && siNoted(r, "Only one of every 2 frames"), err + r.note);
+    }
+}
+
+// Frames whose numbers cannot tell their slices: a stage Z stack's that do not go on, and none at all. Read
+// in the pages' order as before the numbers were looked at, and said. The acquisition software's reading (assumeRig) looks at
+// no numbers: the same pages at the same places.
+static void scanImageUnchecked(const fs::path& dir) {
+    using neo2p::core::vproc::detail::fmt;
+    const auto same = [&](const std::string& name, SiFile o, bool fast, int slices, int F, const std::string& want, int files = 1, bool leftOut = false) {
+        for (int c = 1; c <= 2; ++c) {
+            if (!o.pageNumbers.empty() && c == 1) continue;
+            std::vector<fs::path> paths, kept;
+            const int frames = o.pages;
+            for (int offset = 0; offset < 2; ++offset)
+                for (int f = 0; f < files; ++f) {
+                    SiFile s = o;
+                    s.software = siStack(fast, slices, c == 1 ? "1" : "[1 2]", F), s.pages = frames * c, s.first = f * frames * c;
+                    if (files > 1) s.numbers.assign(o.numbers.begin() + f * frames, o.numbers.begin() + (f + 1) * frames);
+                    if (offset) s.software.replace(s.software.find("[true true]"), 11, "[false false]");
+                    (offset ? kept : paths).push_back(siFile(dir / fmt("si-unchecked-%d-%d.tif", offset, f), s));
+                }
+            Recording r, now, before;
+            std::string err;
+            before.assumeRig = true;
+            const bool ok = r.openTiff(paths, {}, {}, err) && now.openTiff(kept, {}, {}, err) && before.openTiff(kept, {}, {}, err);
+            const int total = frames * files, volumes = fast ? total / (slices * F) : 1;
+            bool as = ok && r.pageOrder == before.pageOrder && r.pageOrder.find("start") == std::string::npos && now.pageOrder == before.pageOrder && r.C == (fast ? slices * c : c) && r.Z == (fast ? 1 : slices) && r.T == volumes * F && r.planes == (fast ? slices : 1);
+            as = as && now.T == before.T && now.Z == before.Z && now.C == before.C && now.planes == before.planes && now.pagePtr.size() == before.pagePtr.size() && r.pagePtr.size() == now.pagePtr.size();
+            int bad = 0;
+            for (int t = 0; as && t < r.T; ++t)
+                for (int z = 0; z < r.Z; ++z)
+                    for (int k = 0; k < r.C; ++k) {
+                        const int slice = fast ? k / c : z, page = ((t / F * slices + slice) * F + t % F) * c + k % c;
+                        const uint16_t *p = r.plane(t, z, k), *a = now.plane(t, z, k), *b = before.plane(t, z, k);
+                        const bool there = page < total * c;
+                        if (!p != !there || !a != !there || !b != !there) { ++bad; continue; }
+                        for (int i = 0; there && i < kW * kH; ++i) {
+                            const int v = siValue(page, i / kW, i % kW);
+                            bad += p[i] != std::clamp(v + 16384, 0, 32767) || a[i] != uint16_t(v) || b[i] != uint16_t(v);
+                        }
+                    }
+            check(name + (c == 1 ? "" : ", two channels") + ": as before, said", as && !bad && siNoted(r, want) && siNoted(now, want) && !siNoted(before, "could not be checked") && siNoted(r, "missing") == leftOut, err + r.note + fmt(" %d wrong", bad));
+        }
+    };
+    const std::string stack = "do not go on through the Z stack: ", none = "The frames have no numbers (frameNumbers)";
+    SiFile o;
+    o.pages = 6, o.numbers = {1, 2, 1, 2, 1, 2};
+    same("a stage Z stack numbered from 1 at each slice", o, false, 3, 2, stack + "they start again at frame 3 in the file, 1 after 2");
+    o.pages = 4, o.numbers = {1, 1, 1, 1};
+    same("the same, one frame a slice", o, false, 4, 1, stack + "they start again at frame 2");
+    o.pages = 12, o.numbers = {1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2};
+    same("the same, recorded twice", o, false, 3, 2, stack);
+    o.pages = 6, o.numbers.clear(), o.perAcquisition = 2;
+    same("a stage Z stack, each slice an acquisition", o, false, 3, 2, stack + "they start again at frame 3 in the file, 1 after 2");
+    o.perAcquisition = 0, o.pages = 5, o.numbers = {1, 2, 4, 5, 6};
+    same("a stage Z stack, a number left out", o, false, 3, 2, stack + "frame 3 in the file is 4 after 2", 1, true);
+    o.pages = 3, o.numbers = {4, 5, 6, 1, 2, 3};
+    same("a stage Z stack, its files in the other order", o, false, 3, 2, stack, 2);
+    o.pages = 6, o.numbers.clear(), o.pageNumbers = {1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+    same("a stage Z stack, the channels' pages with other numbers", o, false, 3, 2, stack + "the channels' pages of frame 2 have 2 and 3");
+    o.pageNumbers.clear(), o.description = "auxTrigger0 = []\n", o.pages = 12;
+    same("fast Z without frame numbers", o, true, 3, 1, none);
+    same("the same, 2 frames a slice", o, true, 3, 2, none);
+    o.pages = 14;
+    same("the same, stopped within a volume", o, true, 3, 1, none);
+    o.pages = 6;
+    same("a stage Z stack without frame numbers", o, false, 3, 2, none);
+    o.description.clear(), o.pages = 9, o.numbers = {-1, 2, 3, 4, -1, 6, 7, 8, 9};  // (-1: the field left out)
+    same("fast Z, some frames without a number", o, true, 3, 1, "2 of the 9 frames have no number");
+    // Numbers that say nothing against the pages' order (a review, 2026-12-23): opened as before
+    o.pages = 12, o.numbers.assign(12, 1);
+    same("fast Z, every page with the same number", o, true, 3, 1, "Every frame has the same number (frameNumbers = 1)");
+    o.numbers.assign(12, 0);
+    same("the same, all 0", o, true, 3, 1, "Every frame has the same number (frameNumbers = 0)");
+    o.numbers = {1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6}, o.pages = 6;
+    same("fast Z, two files of whole volumes numbered each from 1", o, true, 3, 1, "start again in 1 of the 2 files", 2);
+    o.numbers = {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5};
+    same("the same, from 0", o, true, 3, 1, "start again in 1 of the 2 files", 2);
+    o.numbers = {0, 1, 2, 3, 4, 5};
+    same("fast Z numbered from 0", o, true, 3, 1, "");
+    same("a stage Z stack numbered from 0", o, false, 3, 2, "");
+    o.numbers = {11, 12, 13, 14, 15, 16}, o.restart = 10, o.noInAcquisition = true;
+    same("fast Z, a later acquisition without frameNumberAcquisition", o, true, 3, 1, "6 of the 6 frames are of a later acquisition");
+    same("a stage Z stack, the same", o, false, 3, 2, "6 of the 6 frames are of a later acquisition");
+    o.numbers.clear(), o.restart = 0, o.noInAcquisition = false;
+    // Numbers that do: refused still
+    const auto stays = [&](const std::string& name, const std::vector<std::vector<double>>& files, const std::string& why, bool later = false) {
+        std::vector<fs::path> paths;
+        for (size_t f = 0; f < files.size(); ++f) {
+            SiFile s;
+            s.software = siStack(true, 3), s.numbers = files[f], s.pages = int(files[f].size());
+            if (later) s.restart = 10, s.noInAcquisition = true;
+            paths.push_back(siFile(dir / fmt("si-stays-%zu.tif", f), s));
+        }
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff(paths, {}, {}, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    stays("files numbered each from 1, the first ending within a volume", {{1, 2, 3, 4}, {1, 2, 3}}, "do not go on from one file to the next");
+    stays("files of whole volumes in the other order", {{7, 8, 9, 10, 11, 12}, {1, 2, 3, 4, 5, 6}}, "do not go on from one file to the next");
+    stays("numbers that start again within a file", {{1, 2, 3, 1, 2, 3}}, "only some of its frames");
+    stays("numbered from 0, a frame lost", {{0, 1, 2, 4, 5, 6}}, "only some of its frames");
+    stays("a later acquisition without frameNumberAcquisition, a frame lost", {{11, 12, 14, 15, 16, 17}}, "only some of its frames", true);
+    // Averaged when saved: refused as they were
+    const auto refused = [&](const std::string& name, bool fast, int F, SiFile s, const std::string& why) {
+        s.software = siStack(fast, 3, "1", F, "SI.hScan2D.logAverageFactor = 2\n"), s.pages = 3 * F;
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff({siFile(dir / "si-unchecked.tif", s)}, {}, {}, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    SiFile s;
+    s.numbers = {1, 1, 1};
+    refused("averaged, numbered from 1 at each slice", false, 1, s, "only some of its frames");
+    s.numbers = {1, 2, 1, 2, 1, 2};
+    refused("the same, 2 frames a slice", false, 2, s, "only some of its frames");
+    s.numbers.clear(), s.description = "auxTrigger0 = []\n";
+    refused("averaged, without frame numbers", false, 2, s, "averaged when saved without its frames' numbers");
+    refused("the same in fast Z", true, 1, s, "averaged when saved without its frames' numbers");
+}
+
+// ScanImage stacks whose frames were averaged when saved (logAverageFactor; 2026-12-23).
+static void scanImageAveraged(const fs::path& dir) {
+    const auto stack = [&](const std::string& name, bool fast, int slices, int framesPerSlice, int average, int volumes, int pages, const std::string& why, double every = 1) {
+        SiFile o;
+        o.software = siStack(fast, slices, "1", framesPerSlice, "SI.hStackManager.actualNumVolumes = " + std::to_string(volumes) + "\nSI.hScan2D.logAverageFactor = " + std::to_string(average) + "\n");
+        o.pages = pages;
+        for (int k = 0; k < pages; ++k) o.numbers.push_back((k + 1) * every);
+        Recording r;
+        std::string err;
+        const bool opened = r.openTiff({siFile(dir / "si-averaged.tif", o)}, {}, {}, err);
+        check((why.empty() ? "" : "refused: ") + name, why.empty() ? opened && (fast ? r.planes : r.Z) == slices && r.T == (fast ? pages / slices : framesPerSlice) &&
+                                                                       siWrong(r, [&](int t, int z, int c) { return fast ? t * slices + c : z * framesPerSlice + t; }) == 0  // (fast: a frame a slice)
+                                                                 : !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    const std::string why = "averaged when saved (logAverageFactor = ";
+    stack("a stage Z stack, 10 frames a slice averaged into one", false, 4, 10, 10, 1, 4, why + "10): it has 4 frames, the header counts 40");
+    stack("the same, numbered by the scanned frames", false, 4, 10, 10, 1, 4, why, 10);
+    stack("fast Z, 2 frames a slice averaged into one", true, 3, 2, 2, 4, 12, why + "2): it has 12 frames, the header counts 24");
+    stack("a stage Z stack not averaged: opened", false, 4, 10, 1, 1, 40, "");
+    stack("fast Z, 1 frame a slice, numbered one by one, stopped by hand: opened", true, 3, 1, 2, 1000000, 12, "");
+    stack("the same, numbered by the scanned frames", true, 3, 1, 2, 1000000, 12, why + "2)", 2);
+    stack("averaged, the header's counts being the saved ones: opened", false, 4, 2, 10, 1, 8, "");
+    stack("the same, numbered by the scanned frames", false, 4, 2, 10, 1, 8, "", 10);
+}
+
+// Fast Z whose header has no frame count of a volume (2026-12-23).
+static void scanImageNoVolumeCount(const fs::path& dir) {
+    const auto open = [&](const std::string& name, const std::string& flyback, const std::string& refusal, bool counted = false, bool rig = false) {
+        SiFile o;
+        o.software = siStack(true, 3, "1", 1, flyback), o.pages = 15;
+        for (const char* key : {"SI.hStackManager.numFramesPerVolume = 3\n", "SI.hStackManager.numFramesPerVolumeWithFlyback = 3\n"})
+            if (!counted) o.software.erase(o.software.find(key), std::string(key).size());
+        if (rig) o.software.replace(o.software.find("[true true]"), 11, "[false false]");
+        Recording r;
+        std::string err;
+        r.assumeRig = rig;
+        const bool opened = r.openTiff({siFile(dir / "si-nocount.tif", o)}, {}, {}, err);
+        check((refusal.empty() ? "" : "refused: ") + name, refusal.empty() ? opened && r.planes == 3 && r.T == 5 && siNoted(r, "how many flyback frames") == !(counted || rig) : !opened && err.find(refusal) != std::string::npos,
+              opened ? "opened: " + r.note : err);
+    };
+    const std::string two = "SI.hFastZ.numDiscardFlybackFrames = 2\n";
+    open("no volume count, 2 flyback frames", "SI.hFastZ.discardFlybackFrames = true\n" + two, "flyback frames (numDiscardFlybackFrames = 2)");
+    open("no volume count: read as without flyback, said", "", "");
+    open("no volume count, flyback off, its number left there: said", "SI.hFastZ.discardFlybackFrames = false\n" + two, "");
+    open("the volume counted: nothing said", "", "", true);
+    open("the acquisition software's: nothing said", "", "", false, true);
+}
+
+// A stage Z stack recorded several times (2026-12-23): the first, and what is left out said.
+static void scanImageRepeated(const fs::path& dir) {
+    const auto open = [&](const std::string& name, const std::string& channels, int F, int first, int frames, const std::string& want) {
+        const int c = channels == "1" ? 1 : 2;
+        SiFile o;
+        o.software = siStack(false, 4, channels, F, "SI.hStackManager.actualNumVolumes = 3\n"), o.pages = frames * c, o.first = first * c;
+        Recording r;
+        std::string err;
+        const bool ok = r.openTiff({siFile(dir / "si-repeated.tif", o)}, {}, {}, err) && r.Z == 4 && r.T == F && r.C == c;
+        int bad = ok ? 0 : 1;
+        for (int z = 0; ok && z < 4; ++z)
+            for (int t = 0; t < F; ++t)
+                for (int k = 0; k < c; ++k) {  // each frame at its own slice, none before the first
+                    const uint16_t* p = r.plane(t, z, k);
+                    const int frame = z * F + t;
+                    if (!p != (frame < first)) ++bad;
+                    for (int i = 0; p && i < kW * kH; ++i) bad += p[i] != std::clamp(siValue(frame * c + k, i / kW, i % kW) + 16384, 0, 32767);
+                }
+        check(name, !bad && (want.empty() ? !siNoted(r, "repeated") : siNoted(r, want)), err + r.note);
+    };
+    open("a stage Z stack recorded 3 times", "1", 1, 0, 12, "(4 slices of 1 frames), the 8 frames after it are left out");
+    open("the same, 2 frames a slice, two channels", "[1 2]", 2, 0, 24, "the 16 frames after it are left out");
+    open("recorded once: nothing said", "1", 2, 0, 8, "");
+    open("a file that starts within the first", "1", 1, 2, 6, "the 4 frames after it are left out");
+    open("the same, within a slice, two channels", "[1 2]", 2, 3, 9, "the 4 frames after it are left out");
+}
+
+// ScanImage's header written in JSON (2026-12-23; the layout after its documentation, no recording at hand has one).
+static void scanImageInJson(const fs::path& dir) {
+    const auto open = [&](Recording& r, const std::string& software, std::string& err, int first = 0, bool signedPages = true) {
+        SiFile o;
+        o.software = software, o.pages = 24, o.json = true, o.signedPages = signedPages;
+        for (int k = 0; k < 24; ++k) o.pageNumbers.push_back(first + k / 2 + 1);
+        return r.openTiff({siFile(dir / "si-json.tif", o)}, {}, {}, err);
+    };
+    const std::string inner = R"("TIFF_FORMAT_VERSION": 4, "objectiveResolution": 15, "hFastZ": {"enable": true},
+      "hChannels": {"channelSave": [1, 2], "channelSubtractOffset": [true, true, true, true], "channelName": ["Channel 1", "Channel 2"]},
+      "hRoiManager": {"scanFrameRate": 30, "scanVolumeRate": 10}, "hScan2D": {"logAverageFactor": 1, "virtualChannelSettings__1":
+      {"source": "AI0", "laserGate": true, "laserFilterWindow": [8, 28]}, "virtualChannelSettings__2": {"source": "AI0", "laserGate": true, "laserFilterWindow": [43, 63]}},
+      "hStackManager": {"stackDefinition": "arbitrary", "numSlices": 15, "actualNumSlices": 3, "arbitraryZs": [[560, 500], [590, 530]], "zs": [560, 590, 620],
+      "framesPerSlice": 1, "numFramesPerVolume": 3, "numFramesPerVolumeWithFlyback": 3, "stackZStartPos": null})";
+    for (const std::string& text : {"{\"SI\": {" + inner + "}}", "{" + inner + "}"}) {
+        Recording r;
+        std::string err;
+        const bool ok = open(r, text, err);
+        check("a header in JSON: channels, slices, rate and offset as from its lines",
+              ok && r.planes == 3 && r.adCh == 2 && r.T == 4 && r.chNo == std::vector<int>{1, 2} && r.cfg.adZero == 16384 && r.headerRate == 10 && r.timeGatedChannels &&
+                  r.objectiveResolution == 15 && siNoted(r, "3 slices (numSlices = 15 not used)") && siWrong(r, [](int t, int, int c) { return t * 6 + c; }) == 0,
+              err + r.note);
+    }
+    {
+        Recording r;
+        std::string err;
+        check("  and its frames' numbers, in JSON too", open(r, "{\"SI\": {" + inner + "}}", err, 1) && r.T == 3 && siNoted(r, "its first 2 frames"), err + r.note);
+    }
+    const auto refused = [&](const std::string& name, const std::string& software, const std::string& why) {
+        Recording r;
+        std::string err;
+        const bool opened = open(r, software, err);
+        check("refused: " + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+    };
+    refused("a header in JSON that ends before it should", ("{\"SI\": {" + inner + "}}").substr(0, 300), "written in JSON");
+    refused("a header in JSON without the channels saved", R"({"SI": {"hFastZ": {"enable": false}, "note": "SI.x"}})", "channelSave");
+    refused("another program's JSON with SI. in it, signed", R"({"program": "other", "note": "made from SI.x"})", "Cannot read a signed TIFF");
+    Recording r;
+    std::string err;
+    check("another program's JSON with SI. in it: pages as time", open(r, R"({"program": "other", "note": "made from SI.x"})", err, 0, false) && r.T == 24 && r.C == 1 && r.cfg.adZero == 0, err + r.note);
+}
+
+// channelSave that cannot be read in the header's lines (a review, 2026-12-23): opened as before, and said.
+static void scanImageNoChannels(const fs::path& dir) {
+    const auto open = [&](const std::string& name, const std::string& software, bool said, bool rig = false) {
+        SiFile o;
+        o.software = software, o.pages = 8, o.signedPages = false;
+        for (int k = 0; k < 8; ++k) o.pageNumbers.push_back(k + 1);
+        Recording r;
+        std::string err;
+        r.assumeRig = rig;
+        const bool ok = r.openTiff({siFile(dir / "si-nochannels.tif", o)}, {}, {}, err) && r.T == 8 && r.C == 1 && r.Z == 1;
+        int bad = 0;
+        for (int t = 0; ok && t < 8; ++t)
+            for (int i = 0; i < kW * kH; ++i) bad += r.plane(t, 0, 0)[i] != uint16_t(siValue(t, i / kW, i % kW));
+        check("channels saved: " + name + (said ? ": one channel, said" : ": nothing said"), ok && !bad && siNoted(r, "channels saved are not in the header") == said, err + r.note);
+    };
+    const std::string plain = siText("1", "[false false]");
+    std::string prefixed = "\n" + plain;
+    for (size_t p = 0; (p = prefixed.find("\nSI.", p)) != std::string::npos; p += 5) prefixed.insert(p + 1, "scanimage.");
+    open("no channelSave", siText("", "[false false]"), true);
+    open("channelSave = []", siText("[]", "[false false]"), true);
+    open("not a list of numbers", siText("[1:2]", "[false false]"), true);
+    open("lines that start with scanimage.SI.", prefixed.substr(1), true);
+    open("one channel", plain, false);
+    open("the acquisition software's", siText("", "[false false]"), false, true);
+}
+
+// The true and false of a ScanImage header written 1 and 0 (a review, 2026-12-23): read alike, in its lines and in its JSON.
+static void scanImageFlags(const fs::path& dir) {
+    using neo2p::core::vproc::detail::fmt;
+    const std::string h = "SI.hStackManager.";
+    for (int json = 0; json < 2; ++json)
+        for (int digits = 0; digits < 2; ++digits) {
+            const std::string yes = digits ? "1" : "true", no = digits ? "0" : "false", how = (json ? "JSON, " : "lines, ") + yes + " / " + no + ": ";
+            const auto flags = [&](const std::string& a, const std::string& b) { return "[" + a + (json ? ", " : " ") + b + "]"; };
+            const auto text = [&](bool fast, const std::string& subtract, const std::string& discard) {
+                if (json)
+                    return R"({"SI": {"hFastZ": {"enable": )" + (fast ? yes : no) + R"(, "discardFlybackFrames": )" + discard + R"(, "numDiscardFlybackFrames": 2}, "hChannels": {"channelSave": [1, 2], "channelSubtractOffset": )" + subtract +
+                           R"(}, "hRoiManager": {"scanFrameRate": 30, "scanVolumeRate": 10}, "hScan2D": {"virtualChannelSettings__1": {"source": "AI0", "laserGate": )" + yes + R"(, "laserFilterWindow": [8, 28]},
+                           "virtualChannelSettings__2": {"source": "AI0", "laserGate": )" + yes + R"(, "laserFilterWindow": [43, 63]}}, "hStackManager": {"numSlices": )" + (fast ? "3" : "1") + R"(, "actualNumSlices": )" + (fast ? "3" : "1") + "}}}";
+                std::string s = siText("[1 2]", subtract, h + (fast ? "numSlices = 3\n" : "numSlices = 1\n") + h + (fast ? "actualNumSlices = 3\n" : "actualNumSlices = 1\n") + "SI.hFastZ.discardFlybackFrames = " + discard +
+                                                              "\nSI.hFastZ.numDiscardFlybackFrames = 2\nSI.hRoiManager.scanFrameRate = 30\nSI.hRoiManager.scanVolumeRate = 10\n");
+                s.replace(s.find("enable = false"), 14, "enable = " + (fast ? yes : no));
+                for (int c = 1; c <= 2; ++c)
+                    s += fmt("SI.hScan2D.virtualChannelSettings__%d.source = 'AI0'\nSI.hScan2D.virtualChannelSettings__%d.laserGate = %s\nSI.hScan2D.virtualChannelSettings__%d.laserFilterWindow = %s\n", c, c, yes.c_str(), c, c == 1 ? "[8 28]" : "[43 63]");
+                return s;
+            };
+            const auto open = [&](Recording& r, const std::string& software, std::string& err) {
+                SiFile o;
+                o.software = software, o.pages = 24, o.json = json != 0;
+                for (int k = 0; k < 24; ++k) o.pageNumbers.push_back(k / 2 + 1);
+                return r.openTiff({siFile(dir / "si-flags.tif", o)}, {}, {}, err);
+            };
+            {
+                Recording r;
+                std::string err;
+                const bool ok = open(r, text(true, flags(yes, yes), no), err);
+                check(how + "fast Z, the offset subtracted, no flyback discarded, laserGate", ok && r.planes == 3 && r.Z == 1 && r.T == 4 && r.adCh == 2 && r.cfg.adZero == 16384 && r.timeGatedChannels && r.headerRate == 10 &&
+                      siWrong(r, [](int t, int, int c) { return t * 6 + c; }) == 0, err + r.note);
+            }
+            {
+                Recording r;
+                std::string err;
+                const bool ok = open(r, text(false, flags(yes, yes), no), err);
+                check(how + "a time series, the offset subtracted", ok && r.planes == 1 && r.T == 12 && r.cfg.adZero == 16384 && r.headerRate == 30 && siWrong(r, [](int t, int, int c) { return t * 2 + c; }) == 0, err + r.note);
+            }
+            {
+                Recording r;
+                std::string err;
+                const bool ok = open(r, text(false, flags(no, no), no), err);
+                check(how + "the offset not subtracted", ok && r.T == 12 && r.cfg.adZero != 16384 && !siNoted(r, "16384"), err + r.note);
+            }
+            const auto refused = [&](const std::string& name, const std::string& software, const std::string& why) {
+                Recording r;
+                std::string err;
+                const bool opened = open(r, software, err);
+                check("refused: " + how + name, !opened && err.find(why) != std::string::npos, opened ? "opened: " + r.note : err);
+            };
+            refused("the offset subtracted from one channel of two", text(false, flags(yes, no), no), "not subtracted from every channel");
+            refused("flyback frames discarded, no volume count", text(true, flags(yes, yes), yes), "numDiscardFlybackFrames = 2");
+        }
+}
+
+// Channels that are one input split by time after the laser pulse (temporal multiplexing; the tags as
+// ScanImage 2023 writes them), and two inputs: which planes the window has chosen on opening.
+static void scanImageTimeGated(const fs::path& dir) {
+    struct Channel { std::string source, gate, window; };
+    const Channel first = {"'AI0'", "true", "[8 28]"}, second = {"'AI0'", "true", "[43 63]"};
+    const auto check4 = [&](const std::string& name, const std::vector<Channel>& channels, bool gated, const std::string& save = "[1 2]", bool fast = true) {
+        std::string more = "SI.hStackManager.numSlices = 2\nSI.hStackManager.actualNumSlices = 2\nSI.hStackManager.numFramesPerVolume = 2\nSI.hStackManager.numFramesPerVolumeWithFlyback = 2\n";
+        if (!fast) more = "SI.hStackManager.numSlices = 1\n";
+        for (size_t i = 0; i < channels.size(); ++i) {
+            const std::string key = "SI.hScan2D.virtualChannelSettings__" + std::to_string(i + 1) + ".";
+            if (!channels[i].source.empty())
+                more += key + "source = " + channels[i].source + "\n" + key + "laserGate = " + channels[i].gate + "\n" + key + "laserFilterWindow = " + channels[i].window + "\n";
+        }
+        SiFile o;
+        o.software = siText(save, "[true true true true]", more), o.pages = 8;
+        if (fast) o.software.replace(o.software.find("enable = false"), 14, "enable = true");
+        s2pview::Info info;
+        std::string err;
+        const bool ok = s2pview::inspect(siFile(dir / "si-gated.tif", o), info, err);
+        std::string on;
+        for (char c : s2pview::channelPlanes(info, info.timeGatedChannels)) on += c ? '1' : '0';
+        const std::string want = fast ? (gated ? "1111" : "1010") : gated ? "11" : "10";
+        check("planes chosen on opening: " + name, ok && info.timeGatedChannels == gated && on == want, err + " " + on);
+        std::string off;
+        for (char c : s2pview::channelPlanes(info, false)) off += c ? '1' : '0';
+        check("  switched off: the first channel", ok && off == (fast ? "1010" : "10"), off);
+    };
+    check4("one input, windows apart: all", {first, second}, true);
+    check4("the same in a time series: both channels", {first, second}, true, "[1 2]", false);
+    check4("laserGate = 1, the windows in the other order", {{"'AI0'", "1", "[43 63]"}, {"'AI0'", "1", "[8 28]"}}, true);
+    check4("the channels saved are looked at, not the first two", {first, {"'AI1'", "true", "[8 28]"}, second}, true, "[1 3]");
+    check4("two inputs: the first channel", {first, {"'AI1'", "true", "[43 63]"}}, false);
+    check4("windows that overlap: the first channel", {first, {"'AI0'", "true", "[20 40]"}}, false);
+    check4("one not gated: the first channel", {first, {"'AI0'", "false", "[43 63]"}}, false);
+    check4("a window that is not one: the first channel", {first, {"'AI0'", "true", "[0 0]"}}, false);
+    check4("no virtual channels in the header: the first channel", {}, false);
+}
+
+// The frame rate from a ScanImage TIFF's own fields (7.0 was typed for a recording of 15.4916 volumes/s).
+static void scanImageRates(const fs::path& dir) {
+    const std::string rates = "SI.hRoiManager.scanFrameRate = 30.9832\nSI.hRoiManager.scanVolumeRate = 15.4916\n";
+    const std::string two = "SI.hStackManager.numSlices = 2\nSI.hStackManager.actualNumSlices = 2\nSI.hStackManager.numFramesPerVolume = 2\nSI.hStackManager.numFramesPerVolumeWithFlyback = 2\n";
+    const double interval = 1 / 30.979;  // (the frames' own times, as in that recording a little off the header's)
+    const auto text = [&](bool fast, const std::string& more) {
+        std::string s = siText("1", "[true true]", (fast ? two : "SI.hStackManager.numSlices = 1\n") + more);
+        if (fast) s.replace(s.find("enable = false"), 14, "enable = true");
+        return s;
+    };
+    const auto rate = [&](const std::string& name, SiFile o, double want, const std::string& from, int split = 1) {
+        const fs::path file = siFile(dir / "si-rate.tif", o);
+        std::vector<neo2p::Member> m;
+        std::string err, cli, gui;
+        s2pview::Info info;
+        const bool ok = neo2p::openSession({file}, split, m, err);
+        const double a = ok ? neo2p::frameRate(*m[0].r, m[0].name, cli) : -1;
+        check("frame rate: " + name, ok && std::fabs(a - want) < 1e-4 && cli == from && (split > 1 || (s2pview::inspect(file, info, err) && info.fs == a && info.fsFrom == cli)),
+              err + " " + std::to_string(a) + " " + cli + " / " + info.fsFrom);
+    };
+    const std::string frame = "ScanImage SI.hRoiManager.scanFrameRate", volume = "ScanImage SI.hRoiManager.scanVolumeRate", timed = "ScanImage frameTimestamps_sec";
+    SiFile o;
+    o.interval = interval, o.pages = 40;
+    o.software = text(false, rates);
+    rate("a time series: scanFrameRate", o, 30.9832, frame);
+    rate("its frames split into 2 planes: half", o, 30.9832 / 2, frame + " / 2", 2);
+    o.software = text(true, rates);
+    rate("fast Z: scanVolumeRate", o, 15.4916, volume);
+    o.software = text(false, rates + "SI.hScan2D.logAverageFactor = 4\n"), o.interval = 4 * interval;
+    rate("4 frames averaged into one when saved: the frames' times", o, 30.979 / 4, timed);
+    o.software = text(false, rates), o.interval = interval;
+    for (int k = 0; k < 40; ++k) o.numbers.push_back(2 * k + 1);
+    rate("every second frame saved: the frames' times", o, 30.979 / 2, timed);
+    o.numbers.clear();
+    for (int k = 0; k < 40; ++k) o.numbers.push_back(k < 20 ? k + 1 : k + 4);
+    rate("some frames missing: the usual interval", o, 30.979, timed);
+    o.numbers.clear();
+    for (int k = 0; k < 40; ++k) o.numbers.push_back(k * k + 1);
+    rate("frames at no steady interval: not told", o, 0, "unknown");
+    o.numbers.clear(), o.interval = 1 / 10.;
+    rate("a header the frames' times do not bear out: the times", o, 10, timed);
+    o.interval = interval, o.software = text(false, "");
+    rate("no rate in the header: the times", o, 30.979, timed);
+    o.description = "auxTrigger0 = []\n", o.software = text(false, rates);
+    rate("no times: the header's", o, 30.9832, frame);
+    o.software = text(false, rates + "SI.hScan2D.logAverageFactor = 4\n");
+    rate("averaged and no times: not told", o, 0, "unknown");
+    // Several acquisitions (a review, 2026-12-23: a frame every 5 s was given the header's 30 Hz)
+    o.description.clear(), o.numbers.clear(), o.interval = 5, o.perAcquisition = 1, o.software = text(false, rates);
+    rate("a frame per trigger, every 5 s: not told", o, 0, "unknown");
+    o.software = text(true, rates), o.perAcquisition = 2;
+    rate("fast Z, a volume per trigger: not told", o, 0, "unknown");
+    o.perAcquisition = 10, o.interval = interval;
+    rate("fast Z, 5 volumes per trigger: scanVolumeRate", o, 15.4916, volume);
+    o.software = text(false, rates), o.from = -1000;
+    rate("10 frames per trigger, no times: not told", o, 0, "unknown");
+    o.perAcquisition = 0;
+    rate("one acquisition, no times: the header's", o, 30.9832, frame);
+    check("a rate given more than 5 % off is said", neo2p::frameRateNote(7, 15.4916, volume).find("15.4916") != std::string::npos &&
+          neo2p::frameRateNote(15.5, 15.4916, volume).empty() && neo2p::frameRateNote(0, 15.4916, volume).empty() && neo2p::frameRateNote(7, 15.4916, "the frame times").empty());
+}
+
+// Recordings joined: their frame rates compared by the same place's values (a review, 2026-12-23: the header's of one was
+// compared with the frames' times of the other), and joined when fs is given.
+static void scanImageJoinedRates(const fs::path& dir) {
+    using neo2p::core::vproc::detail::fmt;
+    struct One { double header, times; bool lost = false; int averaged = 1; double csv = 0; };  // header 0: no scanFrameRate; times 0: no frameTimestamps_sec; csv: <name>_Timestamp.csv at that rate
+    const auto file = [&](const char* leaf, const One& w) {
+        SiFile o;
+        o.software = siText("1", "[true true]", "SI.hStackManager.numSlices = 1\n" + (w.header > 0 ? fmt("SI.hRoiManager.scanFrameRate = %.4f\n", w.header) : std::string()) +
+                                                     fmt("SI.hScan2D.logAverageFactor = %d\n", w.averaged));
+        o.pages = 40, o.interval = w.times > 0 ? 1 / w.times : 0, o.from = w.times > 0 ? 0 : -1;
+        if (w.lost)
+            for (int k = 0; k < 40; ++k) o.numbers.push_back(k < 20 ? k + 1 : k + 2);
+        const fs::path csv = dir / (fs::path(leaf).stem().string() + "_Timestamp.csv");
+        std::error_code ec;
+        fs::remove(csv, ec);
+        if (w.csv > 0) {
+            std::ofstream out(csv);
+            out << "FrameNo, RepeatNo, AverageNo, StartTime[sec]\n";
+            for (int k = 0; k < 40; ++k) out << fmt("%d, 0, 0, %.6f\n", k, k / w.csv);
+        }
+        return siFile(dir / leaf, o);
+    };
+    // from: where the two rates come from, said if they differ and are not from the same place
+    const auto join = [&](const std::string& name, const One& a, const One& b, bool same, int split = 1, const std::array<std::string, 2>& from = {}) {
+        const auto places = [&](const std::string& s) { return (s.find("not from the same place") != std::string::npos) == !from[0].empty() && s.find(from[0]) != std::string::npos && s.find(from[1]) != std::string::npos; };
+        const std::vector<fs::path> files = {file("si-join-a.tif", a), file("si-join-b.tif", b)};
+        std::vector<neo2p::Member> m;
+        std::string err, given;
+        const bool plain = neo2p::openSession(files, split, m, err);
+        check("joined, " + name + (same ? ": opened" : ": refused"), plain == same && (same || (err.find("another frame rate") != std::string::npos && err.find("--fs") != std::string::npos && places(err))), err);
+        const bool ok = neo2p::openSession(files, split, m, given, false, true);
+        check("  with fs given: opened" + std::string(same ? "" : ", said"), ok && m.size() == 2 && m[0].rateNote.empty() && m[1].rateNote.empty() == same, given + (m.size() == 2 ? m[1].rateNote : ""));
+        if (split > 1) return;
+        s2pview::Info info;
+        std::string e;
+        const bool window = s2pview::inspectSession(files, info, e);
+        check("  the window: " + std::string(same ? "the first's rate" : "opened, fs to be given"), window && info.ratesDiffer.empty() == same && (info.fs > 0) == same &&
+                  (same || (info.rateNames[0] == m[0].name && info.rateNames[1] == m[1].name && places(info.ratesDiffer) && info.ratesFrom[0] == from[0] && info.ratesFrom[1] == from[1] && std::fabs(info.rates[1] - info.rates[0]) > .01 * info.rates[0])), e + info.ratesDiffer);
+        s2p::Source src;
+        std::string report;
+        e.clear();
+        const bool ready = s2pview::prepareSession(files, s2pview::Motion{s2pview::Motion::kNone, true, 128, {}}, src, report, e, std::atomic<bool>{false}, nullptr);
+        check("  its Run: prepared" + std::string(same ? "" : ", said"), ready && src.T == 80 && (report.find("frame rate differs") == std::string::npos) == same, e + report);
+    };
+    const One set = {30.0169, 29.73};
+    join("one setting, times 0.96 % and 1.06 % off the header", set, {30.0169, 29.70}, true);
+    join("the same, a frame of the second missing", {30.0169, 29.75}, {30.0169, 29.75, true}, true);
+    join("the same, the second without times", {30.0169, 29.70}, {30.0169, 0}, true);
+    join("the same, split into 2 planes", set, {30.0169, 29.70}, true, 2);
+    // No place both have a rate from: the rates each uses 
+    const std::string header = "ScanImage SI.hRoiManager.scanFrameRate", timed = "ScanImage frameTimestamps_sec", csv = "the frame times";
+    join("one averaged when saved, the other without times", {30.0169, 7.5, false, 4}, {30.0169, 0}, false, 1, {timed, header});
+    join("one by times only, the other by its header only, 0.4 % apart", {0, 29.9}, {30.0169, 0}, true);
+    join("one by its header, the other by its _Timestamp.csv: other rates", {30.0169, 0}, {0, 0, false, 1, 7.5}, false, 1, {header, csv});
+    join("the same, 0.4 % apart", {30.0169, 0}, {0, 0, false, 1, 29.9}, true);
+    join("other rates", {30.0169, 30.0169}, {29.5, 29.5}, false);
+    join("other rates by the times, one header not borne out", {30.0169, 30.0169}, {30.0169, 15}, false);
+    join("other headers, the first without times, the second's not borne out", {30.0169, 0}, {15, 14.8}, false);
+    join("other rates, split into 2 planes", {30.0169, 30.0169}, {29.5, 29.5}, false, 2);
+}
+
 int main() {
     std::printf("TIFF byte orders, layouts and odd offsets read back:\n");
     std::error_code ec;
@@ -797,6 +1809,21 @@ int main() {
     partialFilledCsv(dir);
     partialChannel(dir / "partial.tif");
     longCacheLeaf(dir);
+    scanImageSubtracted(dir);
+    scanImageTimeGated(dir);
+    scanImageRates(dir);
+    scanImageJoinedRates(dir);
+    scanImageSlices(dir);
+    scanImageSplit(dir);
+    scanImageMissing(dir);
+    scanImageSomeFrames(dir);
+    scanImageAveraged(dir);
+    scanImageUnchecked(dir);
+    scanImageNoVolumeCount(dir);
+    scanImageRepeated(dir);
+    scanImageInJson(dir);
+    scanImageFlags(dir);
+    scanImageNoChannels(dir);
     {  // unpackBits alone: a literal, a run, the no-op -128, and a run cut by the room
         const uint8_t s[] = {0x02, 1, 2, 3, 0xFE, 7, 0x80, 0x00, 9, 0xFD, 5};
         uint8_t d[16] = {};

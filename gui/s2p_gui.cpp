@@ -54,12 +54,16 @@
 #include "suite2p_project.h"
 #include "signal_settings.h"
 #include "cnn/cell_fit.h"
+#include "cnn/max11.h"
+#include "cnn/residual.h"
+#include "cellpose/detector.h"
 #include "quick_config.h"
 #include "export_file.h"
 #include "deepcad_progress_gui.h"
 #include "s2p_view.h"
 #include "preprocess_preview.h"
 #include "preprocess_handoff.h"
+#include "post_run_link.h"
 #include "session.h"
 #include "error_log.h"
 #include "s2p_select.h"
@@ -74,6 +78,7 @@
 #include "scatter_trace_cache.h"
 #include "roi_selection_outline.h"
 #include "scatter_view.h"
+#include "plane_slots.h"  // All planes: the planes beside the one being curated; plane_rois.h: every plane's ROIs in one list
 
 namespace fs = std::filesystem;
 using namespace neo2p::core;
@@ -91,17 +96,49 @@ std::string fmt(const char* f, ...) {
     va_end(ap);
     return b;
 }
+// A tooltip wrapped at 42 font sizes (2026-12-26: ImGui's SetTooltip puts a sentence on one line as wide as the screen).
+void wrappedTooltip(const char* text) {
+    if (!ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_None)) return;  // as SetTooltip: the last one wins
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 42.f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
 void tip(const std::string& s) {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", s.c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) wrappedTooltip(s.c_str());
 }
 void tip(const std::string& en, const std::string& ja) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", gui::pickText(gui::japaneseTooltips(), en.c_str(), ja.c_str()));
+        wrappedTooltip(gui::pickText(gui::japaneseTooltips(), en.c_str(), ja.c_str()));
 }
 fs::path exeDir() {
-    wchar_t b[MAX_PATH] = L"";
-    GetModuleFileNameW(nullptr, b, MAX_PATH);
+    wchar_t b[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, b, DWORD(std::size(b)));
+    if (!n || n >= std::size(b)) return {};
     return fs::path(b).parent_path();
+}
+// The viewer selects a single Max model by itself, when no path or hash is set. Windows:
+// the executable's folder. macOS: ~/.neo2p (as neo2p_classifier.json), not beside the
+// executable, which is inside neo2p-view.app where an added file breaks its signature.
+// Where findMaxWeights looked, in the hints under External weights (English, Japanese).
+#ifdef __APPLE__
+constexpr const char* kMaxMultiple[] = {"Multiple .n2pm files in ~/.neo2p, so none was selected.",
+                                        "~/.neo2p に .n2pm が複数あるため、どれも選択していません。"};
+constexpr const char* kMaxSelected[] = {"Selected the .n2pm in ~/.neo2p.", "~/.neo2p の .n2pm を選択しました。"};
+#else
+constexpr const char* kMaxMultiple[] = {"Multiple .n2pm files in one folder (beside the app, then %USERPROFILE%\\.neo2p), so none was selected.",
+                                        "実行ファイルの横または %USERPROFILE%\\.neo2p に .n2pm が複数あるため、どれも選択していません。"};
+constexpr const char* kMaxSelected[] = {"Selected the .n2pm beside the app or in %USERPROFILE%\\.neo2p.",
+                                        "実行ファイルの横または %USERPROFILE%\\.neo2p の .n2pm を選択しました。"};
+#endif
+// The folders neo2p_classifier.json is found in: the executable's, then ~/.neo2p. On macOS
+// only ~/.neo2p: the executable is inside neo2p-view.app, where an added file breaks its signature.
+neo2p::cnn::residual::WeightSearch findMaxWeights(std::string& path, std::string& digest) {
+    auto folders = neo2p::classifierFolders(exeDir());
+#ifdef __APPLE__
+    folders.erase(folders.begin());
+#endif
+    return neo2p::cnn::residual::selectWeights(folders, path, digest);
 }
 // A ROI's colour (hue from its number, as suite2p colours them at random): r, g, b.
 void roiRgb(int i, uint8_t& r, uint8_t& g, uint8_t& b) {
@@ -169,6 +206,10 @@ public:
         scatterAutoSelect_ = defaultOn("scatter_auto_select");
         histAutoSelect_ = defaultOn("hist_auto_select");
         scatterTraceImage_ = defaultOn("scatter_trace_image");
+        try {
+            extractWhenAdded_ = gui::state().value("extract_when_added", false);
+        } catch (const std::exception&) {
+        }
         loadTypes();
         // A suite2p project (; suite2p_project.h): its folder, a plane folder of it or a file of one
         // (stat.npy) opened as it is, without its recording: the left panel says what it is (projectPanel), the right
@@ -239,6 +280,34 @@ public:
         session_ = {member};
         openSession();
     }
+    // Why "Each channel as a plane" is on on opening (Info::timeGatedChannels): under the planes and in Quick config.
+    void timeGatedNote() const {
+        if (info_.timeGatedChannels)
+            ImGui::TextWrapped("%s", gui::scanText(
+                "Each channel is taken as a plane on opening: the saved channels are one input split by time after the laser pulse (ScanImage virtual channels), so each may be another depth.",
+                "開いたときは各 channel を plane として選択: 保存された channel は、同じ入力を laser pulse からの時間で分けたもの (ScanImage の virtual channel) で、それぞれ別の深さの可能性があります。"));
+    }
+    // Quick config's "Each channel as a plane": the planes chosen by s2pview::channelPlanes. Kept as the planes are
+    // (applySettings; a run's history has its planes), so a choice of single planes is left alone until it is switched.
+    void quickChannelsFromPlanes() {
+        quickChannelsChanged_ = false;
+        quickChannels_ = planeOn_ == s2pview::channelPlanes(info_, true);
+    }
+    void quickChannelOption() {
+        if (s2pview::channelPlanes(info_, true) == s2pview::channelPlanes(info_, false)) return;  // nothing to switch
+        ImGui::SeparatorText("Channels");
+        if (ImGui::Checkbox("Each channel as a plane##quick", &quickChannels_)) quickChannelsChanged_ = true;
+        tip("On: every channel is detected and extracted as its own plane. Off: the first channel (and its delayed "
+            "copy). Motion correction is the same either way.",
+            "オン: 全 channel をそれぞれ plane として検出・抽出します。オフ: 最初の channel (とその delayed) "
+            "だけ。motion correction はどちらでも同じです。");
+        const auto& on = quickChannelsChanged_ ? s2pview::channelPlanes(info_, quickChannels_) : planeOn_;
+        std::string names;
+        for (size_t k = 0; k < on.size(); ++k)
+            if (on[k]) names += (names.empty() ? "" : ", ") + info_.planes[k].name;
+        ImGui::TextWrapped("%d of %zu planes: %s", int(std::count_if(on.begin(), on.end(), [](char c) { return c != 0; })), on.size(), names.c_str());
+        timeGatedNote();
+    }
     // The levels chosen (n folders down): every recording there, then the session opened.
     // Not joinable: said in the dialog, which stays.
     bool chooseLevels(int n) {
@@ -277,15 +346,7 @@ public:
     // The first opening: the settings from the recording (the first of a session), the results there loaded.
     void openSession() {
         if (!s2pview::inspectSession(session_, info_, openErr_)) return;
-        planeOn_.assign(info_.planes.size(), 1);
-        for (size_t k = 0; k < info_.planes.size(); ++k) {  // the first channel and its own delayed copy (by name: "Ch0", "Ch0 delayed")
-            const auto label = [](const std::string& n) { const size_t d = n.rfind(" · "); return d == std::string::npos ? n : n.substr(d + 4); };
-            std::string first;
-            for (const s2p::PlaneSpec& p : info_.planes)
-                if (p.channel == 0) first = label(p.name);
-            const std::string l = label(info_.planes[k].name);
-            planeOn_[k] = info_.planes[k].channel == 0 || l == first + " delayed";
-        }
+        planeOn_ = s2pview::channelPlanes(info_, info_.timeGatedChannels);
         // suite2p's diameter from 10 um (the pixels are seldom square here): y, x in px
         // The RCaMP3 settings ; x binned only where it is sampled ~2x finer
         rcamp3();
@@ -330,6 +391,13 @@ public:
         else if (step == "label" && !pd_.iscell.empty()) setCell(0, pd_.iscell[0] < 0.5);
     }
     std::string progressLabel(const s2p::Progress::Snapshot& p) const {
+        if (p.step != s2p::TraceProgress::None) {
+            if (p.step == s2p::TraceProgress::Frames)
+                return p.stage + fmt("  %d / %d frames  (%d%%)",p.done,p.total,int(100LL*p.done/std::max(1,p.total)));
+            const char* step = p.step == s2p::TraceProgress::Deconvolution ? "OASIS" :
+                p.step == s2p::TraceProgress::Classifier ? gui::scanText("classifier","分類器") : gui::scanText("writing the files","ファイルの書き出し");
+            return p.stage + "  " + step;
+        }
         if (p.stage != "Motion correction" || p.total <= 0) return p.stage;
         if (!p.done) return p.stage + " (reference image)";
         return p.stage + fmt("  %d / %d  (%d%%)",p.done,p.total,int(100LL*p.done/p.total));
@@ -337,7 +405,17 @@ public:
     void jobProgress(float width) const {
         const auto p = prog_.snapshot();
         const float f = p.total > 0 && p.done > 0 ? float(p.done) / float(p.total) : -float(ImGui::GetTime());
-        ImGui::ProgressBar(f, ImVec2(width, 0), progressLabel(p).c_str());
+        auto label = progressLabel(p);
+        if (p.step != s2p::TraceProgress::None) {
+            // runPipeline's stage is too long for the bar with the count: "Traces: <plane>", or "Traces" where that is too
+            const float room = (width < 0 ? ImGui::GetContentRegionAvail().x + width : width) - 2 * ImGui::GetStyle().FramePadding.x;
+            if (const size_t at = p.stage.find(": "); at != std::string::npos) {
+                const auto rest = label.substr(p.stage.size());
+                label.replace(0, at, "Traces");
+                if (ImGui::CalcTextSize(label.c_str()).x > room) label = "Traces" + rest;
+            }
+        }
+        ImGui::ProgressBar(f, ImVec2(width, 0), label.c_str());
     }
     // The left panel of a suite2p project: what is open, what an edit writes, and the two things done to the whole
     // plane here (tau estimated, spks made again). Nothing is detected or extracted in this folder.
@@ -361,12 +439,10 @@ public:
         }
         ImGui::Spacing();
         ImGui::TextDisabled("%s", gui::scanText(
-            "Opened as suite2p wrote it. What is changed on the right (cell labels, ROIs taken out, put back or added, tau) is written into this "
-            "folder in suite2p's formats, so that suite2p opens it again. suite2p's first files are kept in suite2p_original in each plane folder; "
-            "ops.npy is never changed. Nothing is detected here: open the recording to run neo2p on it.",
-            "suite2p が書いたままの状態で開いています。右で変えた内容 (細胞ラベル、ROI の削除・復元・追加、tau) は、このフォルダに suite2p の形式で"
-            "書き戻すので、suite2p でそのまま開けます。suite2p が最初に書いたファイルは各 plane フォルダの suite2p_original に残し、ops.npy は"
-            "書き換えません。ここでは検出は行いません: neo2p で検出するには元の記録を開いてください。"));
+            "Opened as suite2p wrote it. Changes on the right are written back in suite2p's formats; its first files "
+            "are kept in suite2p_original. To detect with neo2p, open the recording.",
+            "suite2p が書いたままの状態で開いています。右で変えた内容は suite2p の形式で書き戻し、最初のファイルは "
+            "suite2p_original に残します。neo2p で検出するには元の記録を開いてください。"));
         if (movieFor_ != plane_) {
             std::error_code ec;
             movieFor_ = plane_;
@@ -403,7 +479,10 @@ public:
             ImGui::EndDisabled();
             tip("Recompute spks.npy of every plane with this tau (suite2p's first spks.npy is kept in suite2p_original)",
                 "すべての plane の spks.npy を、この tau で作り直す (suite2p の最初の spks.npy は suite2p_original に残る)");
+            addedNote();
+            ImGui::BeginDisabled(addedCount() > 0);
             if (ImGui::Button(gui::scanText("Read the folder again", "フォルダを読み直す"), ImVec2(-1, 0))) loadPlanes(false);
+            ImGui::EndDisabled();
             tip("Read suite2p's files again (after suite2p itself changed them: its ROIs merged, detection run again)",
                 "suite2p のファイルを読み直す (suite2p 側で ROI の結合や再検出をしたあと)");
         } else {
@@ -459,12 +538,18 @@ public:
             s["scatter_auto_select"] = scatterAutoSelect_;
             s["hist_auto_select"] = histAutoSelect_;
             s["scatter_trace_image"] = scatterTraceImage_;
+            s["extract_when_added"] = extractWhenAdded_;
         }
         if(scanPlan_){scanPlan_->cancel=true;if(scanPlan_->thread.joinable())scanPlan_->thread.join();}
         cancel_ = true;
         if (job_.joinable()) job_.join();
     }
 
+    // The window's close (AppOptions::onClose): at once, unless there are added ROIs without traces, which only this window has.
+    void closeAsked() {
+        if (addedCount()) askClose_ = true;
+        else gui::quit();
+    }
     void frame(float scale) {
         scale_ = scale;
         pollJob();
@@ -504,6 +589,8 @@ public:
         ImGui::BeginChild("curation", ImVec2(0, 0), ImGuiChildFlags_None);
         curation();
         ImGui::EndChild();
+        closeDialog();
+        cellposeDialog();
         if(scanPrompt_.draw()){
             scanSettings_.reloadAuto();++scanPlanRevision_;
             scanPrompt_.clear();
@@ -614,13 +701,12 @@ private:
     void recordings() {
         if (found_.size() < 2 || foundOn_.size() != found_.size()) return;
         if (!category("Recordings", !sessionErr_.empty())) return;  // (open when the joining failed: its reason below)
-        tip("Join checked recordings along time and extract them as one recording (same as suite2p reading a folder: one motion-correction reference across all frames, one ROI set, and filelist / frames_per_file in ops.json).\n"
-            "Only recordings with matching dimensions, paths, and channels (and frame rates within 1%) can be joined. Output goes to " +
+        tip("Join the checked recordings in time and extract them as one (one motion reference, one ROI set). Sizes, "
+            "paths and channels must match, frame rates within 1%.\nOutput goes to " +
                 container_.u8string() + " as neo2p_<first>+<rest>_<8hex>\n"
             "(reuses any existing folder from joining the same recordings in the same order).",
-            "チェックした記録を時間方向につないで 1 つの記録として抽出する (suite2p がフォルダを読むときと同じ: 揺れ補正は全部のフレームを 1 つの\n"
-            "基準に、ROI は全部で 1 組、ops.json の filelist と frames_per_file に各記録とそのフレーム数)。大きさ・パス・チャンネルが同じで、\n"
-            "フレームレートの差が 1 % 以内のものだけつなげる。結果は " + container_.u8string() + " の neo2p_<最初>+<残りの数>_<8 桁>\n"
+            "チェックした記録を時間方向につなぎ、1 つの記録として抽出します (揺れ補正の基準と ROI は全体で 1 "
+            "組)。大きさ・パス・チャンネルが同じで、フレームレートの差が 1 % 以内のものだけ。\n結果は " + container_.u8string() + " の neo2p_<最初>+<残りの数>_<8 桁>\n"
             "(同じ記録を同じ順でつないだ結果がすでにあれば、その名前のまま)");
         recordingChecks("recs", 8);
     }
@@ -629,6 +715,7 @@ private:
     bool recordingChecks(const char* id, float rows) {
         const float row = ImGui::GetFrameHeightWithSpacing();
         bool changed = false;
+        ImGui::BeginDisabled(addedCount() > 0);  // (another session: its result read in place of this one)
         if (ImGui::SmallButton(fmt("Select all##%s", id).c_str()))
             for (char& on : foundOn_) changed = changed || !on, on = 1;
         tip("Check all recordings in the list (if the combination cannot be joined, the reason is shown below)",
@@ -643,6 +730,7 @@ private:
             tip(found_[i].path.u8string());
         }
         ImGui::EndChild();
+        ImGui::EndDisabled();
         if (changed) sessionChanged();
         if (session_.size() > 1 && !info_.framesPerFile.empty()) ImGui::TextDisabled("%zu recordings, %d frames", session_.size(), info_.T);
         if (!sessionErr_.empty()) {  // wrapped: the reason is at its end
@@ -701,10 +789,15 @@ private:
                 !neo2p::detectorClassifier(classifier_) && !(o.classifier == neo2p::kCnnClassifier && classifier_.empty()))
                 classifierBeforeSoma_ = classifier_;
             else rememberClassifier(o.detect.method);
-            if (!j.contains("classifier") && o.detect.method == neo2p::DetectMethod::NeoSomaCnn &&
+            if (!j.contains("classifier") && neo2p::usesCnn(o.detect.method) &&
                 ro_.detect.method != o.detect.method) o.classifier.clear();
+            if (neo2p::usesMax(o.detect.method) && !neo2p::usesMax(ro_.detect.method)) {
+                lightDevice_ = ro_.detect.cnnDevice;
+                previousBin_ = ro_.binSize;
+            }
             o.classifier = neo2p::compatibleClassifier(o.detect.method, o.classifier, classifierBeforeSoma_);
             ro_=o;mc_=mc;xbin_=xb;xSquare_=square;classifier_=o.classifier;
+            maxSearch_ = WeightSearch::Unchanged;
             presetFilters_=preset||j.value("preset_filters",true);
             if(preset){prepPath_.clear();prepSummary_.clear();prepInput_.clear();prepErr_.clear();}
             else {prepPath_=j.value("preprocess_path",std::string());prepInput_=prepPath_;prepSummary_=prepPath_.empty()?"":"Recorded preprocess settings";}
@@ -735,7 +828,7 @@ private:
         if(!historyViewing())draftSettings_=previous;
         selectedHistory_=h.dir;selectedEntry_=h.entry;
         if(h.entry.contains("planes")&&!h.entry.at("planes").empty()){
-            const auto& ops=h.entry.at("planes").front().at("ops");ro_.fs=ops.value("fs",ro_.fs);
+            const auto& ops=h.entry.at("planes").front().at("ops");ro_.fs=ops.value("fs",ro_.fs);if(ro_.fs==info_.fs)ro_.fs=0;  // (the recording's own)
             planeOn_.assign(info_.planes.size(),0);
             for(const auto& p:h.entry.at("planes")){const int k=p.at("plane");if(k>=0&&k<int(planeOn_.size()))planeOn_[size_t(k)]=1;}
         }
@@ -794,7 +887,7 @@ private:
             for (int k = 0; k < int(planes_.size()); ++k)
                 if (planes_[size_t(k)].filename().u8string() == plane) {
                     if (k != plane_) openPlane(k);
-                    if (pd_.stat.size() == rois) select_ = chosen, scrollTo_ = select_.active;
+                    if (pd_.stat.size() == rois) select_ = chosen, scrollTo_ = placeHere(select_.active);
                 }
         }
         ++resultRevision_;
@@ -806,7 +899,8 @@ private:
             std::string note;histories_=neo2p::detectionHistory(fs::u8path(outDir_),note);
             if(!note.empty())historyNote_=note;historyDirty_=false;
         }
-        ImGui::BeginDisabled(job_.joinable());
+        addedNote();
+        ImGui::BeginDisabled(job_.joinable()||addedCount()>0);
         const char* label="New run";
         for(const auto& h:histories_)if(h.dir==selectedHistory_)label=h.label.c_str();
         ImGui::SetNextItemWidth(-1);
@@ -820,12 +914,11 @@ private:
             ImGui::EndCombo();
         }
         ImGui::BeginDisabled(historyViewing());
-        const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
-        const bool quickEnabled=!historyViewing()&&!job_.joinable();
+        const bool quickEnabled=!historyViewing()&&!job_.joinable()&&!addedCount();
         if(quickEnabled){
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(accent.x, accent.y, accent.z, .55f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(accent.x, accent.y, accent.z, .8f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(accent.x, accent.y, accent.z, 1.f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kQuickColor.x, kQuickColor.y, kQuickColor.z, .8f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kQuickColor.x, kQuickColor.y, kQuickColor.z, .9f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, kQuickColor);
         }
         if(ImGui::Button("Quick config...", ImVec2(-1, ImGui::GetFrameHeight()*1.15f)))openQuickConfig();
         if(quickEnabled)ImGui::PopStyleColor(3);
@@ -835,10 +928,10 @@ private:
         ImGui::SameLine();if(ImGui::SmallButton("Refresh##history"))historyDirty_=true;
         if(historyViewing()){
             ImGui::TextUnformatted("Read-only result");
-            tip("Settings: click them below to copy them to a new run and edit them there (or press Use these settings).\n"
-                "Results: change a label or add or delete a ROI, and a dialog offers to restore this run and edit it (or press Restore this result).",
-                "設定: 下の設定をクリックすると、新しい run にコピーしてそこで編集できます (Use these settings と同じ)\n"
-                "結果: ラベルの変更や ROI の追加・削除をしようとすると、この run を復元して編集するか確認します (Restore this result と同じ)");
+            tip("Read-only. Click a setting to copy the settings to a new run; change a label or a ROI and a dialog "
+                "offers to restore this run.",
+                "読み取り専用です。設定をクリックすると新しい run にコピーします。ラベルや ROI を変えようとすると、この "
+            "run を復元するか確認します。");
             ImGui::BeginDisabled(!selectedEntry_.contains("settings"));
             if(ImGui::Button("Use these settings"))newRun(true);
             ImGui::EndDisabled();
@@ -937,6 +1030,74 @@ private:
         if(w<=0||h<=0||image.size()!=size_t(w)*h)return;
         std::vector<uint32_t> pixels;grayscale(image,pixels,image.size(),.01,.995,1.f);
         quickTex_.upload(pixels,w,h);quickW_=w;quickH_=h;quickImageX_=ux;quickImageY_=uy;quickImageLabel_=label;
+        quickImage_=image;quickWand_={};quickWandErr_.clear();
+    }
+    // Magic wand's Min / Max: 5 - 20 µm whatever the diameter is now, as that is what is being looked for (a second click on
+    // a cell gives the same circle). Without a pixel size, 0.5x - 2x of the diameter Quick config opened with, as on the ROI image.
+    void resetQuickWand() {
+        const s2p::MagicWandOptions def;
+        quickWandMin_=quickPhysical_?float(def.minDiameterUm):std::clamp(.5f*quickOpenDiameter_,1.f,80.f);
+        quickWandMax_=quickPhysical_?float(def.maxDiameterUm):std::clamp(2.f*quickOpenDiameter_,quickWandMin_+1.f,120.f);
+    }
+    // The cell's contour from (x, y) [px, pixel centers], and the circle from it: the maximum inscribed circle, chosen from
+    // the measurements in NOTES (2026-12-23) over the enclosing circle and the equivalent diameter (quickWand_.equivDiameterUm).
+    void runQuickWand(double x,double y) {
+        const double ux=quickPhysical_?quickImageX_:1.,uy=quickPhysical_?quickImageY_:1.;
+        s2p::MagicWandOptions opt;
+        opt.minDiameterUm=quickWandMin_;opt.maxDiameterUm=quickWandMax_;opt.smoothness=quickWandSmooth_;
+        opt.darkNucleus=quickWandType_==1;opt.umPerPxX=ux;opt.umPerPxY=uy;
+        quickWand_=s2p::magicWand(quickImage_,quickW_,quickH_,x,y,opt);
+        quickWandErr_=quickWand_.error;
+        if(!quickWand_.ok)return;
+        const auto c=s2p::maxInscribedCircle(quickWand_.contourX,quickWand_.contourY,ux,uy);
+        if(!(c.diameterUm>0)){quickWand_={};quickWandErr_="No circle fits in the contour";return;}
+        quickCenter_=ImVec2(float((c.x+.5)/quickW_),float((c.y+.5)/quickH_));
+        quickDiameter_=std::clamp(float(c.diameterUm),kQuickMinDiameter,kQuickMaxDiameter);
+    }
+    // How the circle is made on Quick config's image; named as the ROI image's tools (addMode_).
+    void quickCircleTools() {
+        if(ImGui::RadioButton("Ellipse##quickcircle",&quickCircleMode_,0)){quickWand_={};quickWandErr_.clear();}
+        tip("Drag from a cell's center to its edge, or click to place a circle of the diameter below. A circle in um "
+            "(an ellipse in pixels if X and Y differ).",
+            "細胞の中心から縁までドラッグするか、クリックして下の Diameter の円を置きます。um で測った円です (X と Y "
+            "の画素が違えば画素上は楕円)。");
+        ImGui::SameLine();
+        ImGui::RadioButton("Magic wand##quickcircle",&quickCircleMode_,1);
+        tip("Click inside a cell: its contour is found, and Diameter becomes that of the largest circle inside the contour.\n"
+            "The slider still changes the diameter afterwards.",
+            "細胞の中をクリックすると輪郭を求め、その内側に入る最大の円の直径を Diameter に入れます。\n"
+            "入った値は、あとからスライダーで直せます。");
+        if(quickCircleMode_!=1)return;
+        bool changed=false;
+        ImGui::SetNextItemWidth(200*scale_);
+        if(ImGui::DragFloatRange2("##quickwanddia",&quickWandMin_,&quickWandMax_,.2f,1.f,120.f,quickPhysical_?"Min %.1f um":"Min %.1f px",
+                                  quickPhysical_?"Max %.1f um":"Max %.1f px",ImGuiSliderFlags_AlwaysClamp)){
+            quickWandMax_=std::max(quickWandMax_,quickWandMin_+.5f);changed=true;
+        }
+        tip("Minimum and maximum cell diameter for Magic wand. While a contour is shown, the wheel adjusts Max and Shift + wheel Min.",
+            "Magic wand の最小・最大直径。輪郭の表示中はホイールで最大直径、Shift + ホイールで最小直径を調整できます。");
+        ImGui::SameLine();
+        if(ImGui::SmallButton("Reset##quickwanddia")){resetQuickWand();changed=true;}
+        ImGui::SetNextItemWidth(95*scale_);
+        if(ImGui::SliderFloat("##quickwandsmooth",&quickWandSmooth_,0.f,1.f,"Smooth %.2f",ImGuiSliderFlags_AlwaysClamp))changed=true;
+        tip("Boundary smoothness (0 = follows fine irregularities, 1 = circular).","輪郭の滑らかさ（0: 細かい凹凸に追従、1: 円形）。");
+        ImGui::SameLine();ImGui::SetNextItemWidth(115*scale_);
+        const char* types[]={"Bright cell","Dark nucleus"};
+        if(ImGui::Combo("##quickwandtype",&quickWandType_,types,2))changed=true;
+        tip("Bright cell: filled bright soma on a darker background.\nDark nucleus: bright cytoplasmic ring surrounding a darker nucleus.",
+            "Bright cell: 暗い背景上の明るい細胞体。\nDark nucleus: 暗い核を囲む明るいリング状の細胞体。");
+        if(changed&&quickWand_.ok)runQuickWand(quickWand_.seedX,quickWand_.seedY);
+    }
+    // Below the image, so that the image stays in place when a cell is picked
+    void quickWandNote() {
+        if(quickWand_.ok){
+            ImGui::TextDisabled(quickPhysical_?"Contour: %zu px (equivalent diameter %.1f um)":"Contour: %zu px (equivalent diameter %.1f px)",
+                                quickWand_.xpix.size(),quickWand_.equivDiameterUm);
+            tip("Diameter of a circle with the contour's area. Diameter below is the largest circle inside the contour, "
+                "so it is smaller.",
+                "輪郭と同じ面積の円の直径。下の Diameter は輪郭の内側に入る最大の円の直径なので、それより小さくなります。");
+        }
+        if(!quickWandErr_.empty())ImGui::TextColored(ImVec4(1,.45f,.35f,1),"Magic wand: %s",quickWandErr_.c_str());
     }
     void openQuickConfig() {
         if(job_.joinable()||historyViewing())return;
@@ -946,67 +1107,107 @@ private:
             std::sqrt(ro_.detect.diameter[0]*ro_.detect.diameter[1]));
         quickCnnClassify_ = classifier_ == neo2p::kCnnClassifier;
         quickCnnClassifyChanged_ = false;
+        const bool maxSelected = neo2p::usesMax(ro_.detect.method);
+        quickCellposeImage_ = ro_.detect.cellposeImage, quickCellposeModel_ = ro_.detect.cellposeModel;
+        quickMaxDevice_ = maxSelected ? ro_.detect.cnnDevice : maxDevice_;
+        quickMaxModel_ = ro_.detect.cnnModel;
+        quickMaxWeights_ = ro_.detect.cnnWeights;
+        quickMaxHash_ = ro_.detect.cnnWeightsSha256;
+        quickMaxSearch_ = WeightSearch::Unchanged;
         quickMultiScale_ = ro_.detect.somaMultiScale;
-        quickProbe_=8;quickTarget_=0;quickMethod_=int(ro_.detect.method);quickCnnDevice_=ro_.detect.cnnDevice;quickCnnWand_=ro_.detect.cnnWand;quickSomaWand_=ro_.detect.somaWand;quickSave_=false;quickName_.clear();quickError_.clear();quickCenter_=ImVec2(.5f,.5f);quickView_.reset();quickDown_=quickDragged_=false;
+        quickProbe_=8;quickTarget_=0;quickMethod_=int(ro_.detect.method);quickCnnDevice_=maxSelected?lightDevice_:ro_.detect.cnnDevice;quickCnnWand_=ro_.detect.cnnWand;quickCnnMatchDiameter_=neo2p::usesCnn(ro_.detect.method)&&ro_.detect.cnnMatchDiameter;quickSomaWand_=ro_.detect.somaWand;quickName_.clear();quickError_.clear();quickCenter_=ImVec2(.5f,.5f);quickView_.reset();quickDown_=quickDragged_=false;
+        quickOpenDiameter_=quickDiameter_;resetQuickWand();
+        quickChannelsFromPlanes();
         quickOpen_=true;quickImageRefresh();
     }
     void quickImageRefresh() {
         quickTex_.release();quickW_=quickH_=0;quickAwaitPreview_=false;
+        quickImage_.clear();quickWand_={};quickWandErr_.clear();quickDown_=false;
         double ux=1,uy=1;pdUm(ux,uy);
         if(pd_.maxImg.size()==size_t(pd_.W)*pd_.H&&pd_.W>0)quickImage(pd_.maxImg,pd_.W,pd_.H,ux,uy,"Maximum projection");
         else if(pd_.meanImg.size()==size_t(pd_.W)*pd_.H&&pd_.W>0)quickImage(pd_.meanImg,pd_.W,pd_.H,ux,uy,"Mean image (maximum unavailable)");
         else {quickAwaitPreview_=true;startPreview();}
     }
+    // The Quick config... button: yellowish, to stand out , duller than problemColor. Change it here.
+    static constexpr ImVec4 kQuickColor{.60f, .53f, .12f, 1.f};
     void quickConfigWindow() {
         if(!quickOpen_)return;
         ImGui::SetNextWindowSize(ImVec2(870*scale_,820*scale_),ImGuiCond_FirstUseEver);
         if(!ImGui::Begin("Quick config",&quickOpen_)){ImGui::End();return;}
         // The settings scroll; the buttons below stay in view however small the window is .
-        const float quickFooter=ImGui::GetFrameHeight()*1.5f+ImGui::GetStyle().ItemSpacing.y*3+ImGui::GetStyle().SeparatorTextPadding.y+
-            (quickError_.empty()?0.f:ImGui::GetTextLineHeightWithSpacing()*2);
+        const float quickFooter=ImGui::GetFrameHeight()*2.5f+ImGui::GetStyle().ItemSpacing.y*4+ImGui::GetStyle().SeparatorTextPadding.y+
+            (quickError_.empty()?0.f:ImGui::GetTextLineHeightWithSpacing()*2)+
+            // Why the buttons are off, over them (known once the settings are drawn: the last frame's)
+            (quickReason_.empty()?0.f:ImGui::CalcTextSize(quickReason_.c_str(),nullptr,false,ImGui::GetContentRegionAvail().x).y+ImGui::GetStyle().ItemSpacing.y);
         ImGui::BeginChild("##quickbody",ImVec2(0,-quickFooter));
-        ImGui::TextUnformatted("1. Recordings  /  2. ROI size  /  3. Probe and frame rate  /  4. Target and detector  /  Review");
+        ImGui::TextUnformatted("1. Recordings and channels  /  2. ROI size  /  3. Probe and frame rate  /  4. Target and detector  /  Review");
         // The recordings here too ; a change carries Quick config's own entries over to the new session
         ImGui::SeparatorText("Recordings");
         if(found_.size()>=2&&foundOn_.size()==found_.size()){
             ImGui::BeginDisabled(job_.joinable());
+            const double fsBefore=info_.fs;
             if(recordingChecks("quickrecs",5)&&sessionErr_.empty()&&session_!=quickSession_){
                 const auto nb=quickBase_.at("nbinned"),bin=quickBase_.at("binSize");
                 quickBase_=currentSettings();quickBase_["nbinned"]=nb;quickBase_["binSize"]=bin;quickSession_=session_;
-                if(!(quickFs_>0)&&info_.fs>0)quickFs_=info_.fs;
+                if((!(quickFs_>0)||quickFs_==fsBefore)&&(info_.fs>0||!info_.ratesDiffer.empty()))quickFs_=info_.fs;
+                if(!quickChannelsChanged_)quickChannelsFromPlanes();
                 quickImageRefresh();
             }
             ImGui::EndDisabled();
         }else ImGui::TextWrapped("%s",session_.empty()?"No recording":session_.front().filename().u8string().c_str());
+        quickChannelOption();
         if(ImGui::BeginTable("##quicktop",2,ImGuiTableFlags_SizingStretchSame)){
             ImGui::TableNextColumn();
             if(quickTex_.srv){
                 ImGui::TextUnformatted(quickImageLabel_.c_str());
+                quickCircleTools();
                 const double imageX=quickPhysical_?quickImageX_:1.,imageY=quickPhysical_?quickImageY_:1.;
                 const float aspect=float(quickH_*imageY/(quickW_*imageX));
                 const float w=std::min(ImGui::GetContentRegionAvail().x,330*scale_/std::max(.01f,aspect)),h=w*aspect;
                 const ImVec2 p=ImGui::GetCursorScreenPos();
-                ImGui::InvisibleButton("##quickimage",ImVec2(w,h),ImGuiButtonFlags_MouseButtonLeft);
+                ImGui::InvisibleButton("##quickimage",ImVec2(w,h),ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight|ImGuiButtonFlags_MouseButtonMiddle);
                 ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
                 const bool hovered=ImGui::IsItemHovered();
                 const auto m=ImGui::GetMousePos();
                 const auto& io=ImGui::GetIO();
-                if(hovered && io.MouseWheel!=0)quickView_.wheel(io.MouseWheel,(m.x-p.x)/w,(m.y-p.y)/h);
+                // The mouse as on the ROI image: with a contour shown the wheel changes Max (Shift: Min), Ctrl + wheel zooms;
+                // a left-drag draws in Ellipse (Alt: pans) and pans in Magic wand; the middle button pans in both.
+                const bool wand=quickCircleMode_==1;
+                if(hovered && io.MouseWheel!=0){
+                    if(wand&&quickWand_.ok&&!io.KeyCtrl){
+                        const float factor=io.MouseWheel>0?1.1f:1/1.1f;
+                        if(io.KeyShift)quickWandMin_=std::clamp(quickWandMin_*factor,1.f,std::max(1.f,quickWandMax_-.5f));
+                        else quickWandMax_=std::clamp(quickWandMax_*factor,quickWandMin_+.5f,120.f);
+                        runQuickWand(quickWand_.seedX,quickWand_.seedY);
+                    }else quickView_.wheel(io.MouseWheel,(m.x-p.x)/w,(m.y-p.y)/h);
+                }
+                if(ImGui::IsItemActive()&&ImGui::IsMouseDragging(ImGuiMouseButton_Middle,0.f))quickView_.pan(io.MouseDelta.x/w,io.MouseDelta.y/h);
+                if(wand&&quickWand_.ok&&((hovered&&ImGui::IsMouseClicked(ImGuiMouseButton_Right))||
+                    (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)&&!io.WantTextInput&&!ImGui::IsAnyItemActive()&&ImGui::IsKeyPressed(ImGuiKey_Escape,false))))
+                    quickWand_={};
                 if(hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
-                    quickDown_=true;quickDragged_=false;quickStart_=quickLast_=m;
+                    quickDown_=true;quickDragged_=false;quickStart_=quickLast_=m;quickPan_=wand||io.KeyAlt;
                 }
                 if(quickDown_ && (ImGui::IsMouseDown(ImGuiMouseButton_Left)||ImGui::IsMouseReleased(ImGuiMouseButton_Left))){
                     const float dx=m.x-quickStart_.x,dy=m.y-quickStart_.y;
                     const bool wasDragging=quickDragged_;
                     if(dx*dx+dy*dy>=16*scale_*scale_)quickDragged_=true;
-                    if(quickDragged_){
+                    if(quickDragged_&&!quickPan_){  // from the center, where it was pressed, to the edge
+                        const ImVec2 a(float(quickView_.u((quickStart_.x-p.x)/w)),float(quickView_.v((quickStart_.y-p.y)/h)));
+                        const double rx=(quickView_.u((m.x-p.x)/w)-a.x)*quickW_*imageX,ry=(quickView_.v((m.y-p.y)/h)-a.y)*quickH_*imageY;
+                        quickCenter_=a;quickDiameter_=std::clamp(float(2*std::hypot(rx,ry)),kQuickMinDiameter,kQuickMaxDiameter);
+                    }else if(quickDragged_){
                         const ImVec2 from=wasDragging?quickLast_:quickStart_;
                         quickView_.pan((m.x-from.x)/w,(m.y-from.y)/h);
                     }
                     quickLast_=m;
                 }
                 if(quickDown_ && ImGui::IsMouseReleased(ImGuiMouseButton_Left)){
-                    if(hovered && !quickDragged_)quickCenter_=ImVec2(float(quickView_.u((m.x-p.x)/w)),float(quickView_.v((m.y-p.y)/h)));
+                    if(hovered && !quickDragged_){
+                        const double u=quickView_.u((m.x-p.x)/w),v=quickView_.v((m.y-p.y)/h);
+                        if(wand)runQuickWand(u*quickW_-.5,v*quickH_-.5);
+                        else quickCenter_=ImVec2(float(u),float(v));
+                    }
                     quickDown_=false;
                 }
                 const ImVec2 c(p.x+float((quickCenter_.x-quickView_.x)*quickView_.zoom*w),
@@ -1016,14 +1217,36 @@ private:
                 draw->AddImage(ImTextureID(quickTex_.srv),p,ImVec2(p.x+w,p.y+h),
                                ImVec2(float(quickView_.x),float(quickView_.y)),
                                ImVec2(float(quickView_.u(1)),float(quickView_.v(1))));
+                if(wand&&quickWand_.ok){  // the contour, colored as on the ROI image
+                    std::vector<ImVec2> line;
+                    for(size_t i=0;i<quickWand_.contourX.size();++i)
+                        line.emplace_back(p.x+float(((quickWand_.contourX[i]+.5)/quickW_-quickView_.x)*quickView_.zoom*w),
+                                          p.y+float(((quickWand_.contourY[i]+.5)/quickH_-quickView_.y)*quickView_.zoom*h));
+                    draw->AddPolyline(line.data(),int(line.size()),IM_COL32(60,240,255,255),ImDrawFlags_Closed,2.f*scale_);
+                }
                 draw->AddCircle(c,radius,IM_COL32(255,230,90,255),96,2.5f*scale_);draw->PopClipRect();
                 if(ImGui::SmallButton("Reset##quickimage"))quickView_.reset();
                 ImGui::SameLine();ImGui::Text("%.2fx",quickView_.zoom);
-                ImGui::TextDisabled("Wheel: zoom. Drag: pan. Click: place circle.");
+                ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::TextWrapped("%s",!wand?gui::scanText("Drag: draw circle from its center. Click: place circle. Wheel: zoom. Middle-drag or Alt + drag: pan.",
+                                                             "ドラッグ: 中心から円を描く。クリック: 円を置く。ホイール: 拡大 / 縮小。中ボタンのドラッグか Alt + ドラッグ: 移動。")
+                    :quickWand_.ok?gui::scanText("Click: pick another cell. Wheel: Max, Shift + wheel: Min. Ctrl + wheel: zoom. Drag: pan. Esc / right-click: clear contour.",
+                                                 "クリック: 別の細胞を選ぶ。ホイール: Max、Shift + ホイール: Min。Ctrl + ホイール: 拡大 / 縮小。ドラッグ: 移動。Esc / 右クリック: 輪郭を消す。")
+                                  :gui::scanText("Click: pick a cell. Wheel: zoom. Drag: pan.","クリック: 細胞を選ぶ。ホイール: 拡大 / 縮小。ドラッグ: 移動。"));
+                ImGui::PopStyleColor();
+                if(wand)quickWandNote();
             }else ImGui::TextWrapped(quickAwaitPreview_?"Loading a sampled mean image...":"No image available; check the pixel diameter manually.");
-            ImGui::SliderFloat(quickPhysical_?"Diameter [um]":"Diameter [px]",&quickDiameter_,1.f,100.f,"%.2f");
+            ImGui::SliderFloat(quickPhysical_?"Diameter [um]":"Diameter [px]",&quickDiameter_,kQuickMinDiameter,kQuickMaxDiameter,"%.2f");
             if(quickPhysical_)ImGui::Text("%.2f um = %.1f x %.1f px (Y, X)",quickDiameter_,quickDiameter_/quickUy_,quickDiameter_/quickUx_);
             else ImGui::TextWrapped("Unknown pixel size: pixels only; min_size in um stays off.");
+            if (ownMagnification(neo2p::DetectMethod(quickMethod_), quickMaxModel_)) {
+                quickCnnMatchDiameter_ = false;
+                ownMagnificationNote();
+            } else {
+                matchOption(quickCnnMatchDiameter_, neo2p::DetectMethod(quickMethod_), "Match CNN input to diameter (coarse imaging)##quick");
+                matchNote(neo2p::quick::matchHint(quickDiameter_, quickPhysical_, quickUx_, quickUy_, neo2p::quick::Target(quickTarget_),
+                                                  neo2p::DetectMethod(quickMethod_), quickCnnMatchDiameter_), quickTex_.srv != nullptr);
+            }
             ImGui::TableNextColumn();
             const auto& probes=neo2p::quick::probes();
             if(ImGui::BeginCombo("Probe",probes[size_t(quickProbe_)].name)){
@@ -1039,33 +1262,45 @@ private:
             const bool missingRate=!(quickFs_>0)||!std::isfinite(quickFs_);
             const char* rateHint=gui::scanText("Enter a positive recording frame rate in Hz.","記録のフレームレートを正の値で入力してください（Hz）。");
             gui::ProblemField fsField(missingRate?rateHint:"",scale_);
-            ImGui::InputDouble("fs [Hz]##quick",&quickFs_,0,0,"%.3f");
+            ImGui::InputDouble("fs [Hz]##quick",&quickFs_,0,0,"%.4f");
             fsField.finish();
             if(missingRate)ImGui::TextColored(gui::problemColor,"%s",gui::scanText("Frame rate is required.","フレームレートを入力してください。"));
+            if(!info_.ratesDiffer.empty())ImGui::TextColored(gui::problemColor,"%s",gui::scanText("The recordings' frame rates differ","記録どうしのフレームレートが違います")),tip(ratesDifferText());
+            else if(const std::string note=missingRate?std::string():neo2p::frameRateNote(quickFs_,info_.fs,info_.fsFrom);!note.empty())ImGui::TextColored(gui::problemColor,"%s",gui::scanText("fs differs from the TIFF's own","fs が TIFF の値と違います")),tip(note);
             int nb=quickBase_.at("nbinned"),bin=quickBase_.at("binSize");
             if(ImGui::InputInt("nbinned##quick",&nb))quickBase_["nbinned"]=std::max(1,nb);
-            if(ImGui::InputInt("bin (0: auto)##quick",&bin))quickBase_["binSize"]=std::max(0,bin);
+            if (!neo2p::usesMax(neo2p::DetectMethod(quickMethod_)) &&
+                ImGui::InputInt("bin (0: auto)##quick",&bin)) quickBase_["binSize"]=std::max(0,bin);
             if(quickFs_>0&&quickTau_>0&&std::isfinite(quickFs_)&&std::isfinite(quickTau_)&&quickFs_*quickTau_<1e8&&info_.T>0){
-                const int b=neo2p::detectionBinSize(neo2p::DetectMethod(quickMethod_),info_.T,quickBase_.at("nbinned"),quickTau_,quickFs_,quickBase_.at("binSize"));
-                ImGui::Text("Detection: %d frames/bin, %d bins",b,neo2p::binCount(info_.T,quickBase_.at("nbinned"),b));
+                detectionBins(neo2p::DetectMethod(quickMethod_),quickBase_.at("nbinned"),quickTau_,quickFs_,quickBase_.at("binSize"));
                 if (quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn))
-                    ImGui::TextWrapped("%s", gui::scanText("Automatic CNN bins are about 1 s, subject to the bin limit.",
-                                                          "CNN の自動ビン幅は約 1 秒です。ビン数の上限に合わせて調整します。"));
+                    ImGui::TextWrapped("%s", gui::scanText("Automatic neoSoma CNN 1.0 Light bins are about 1 s, subject to the bin limit.",
+                                                          "neoSoma CNN 1.0 Light の自動ビン幅は約 1 秒です。ビン数の上限に合わせて調整します。"));
+                else if (neo2p::usesMax(neo2p::DetectMethod(quickMethod_)))
+                    ImGui::TextWrapped("%s", gui::scanText("Max uses one-second bins. The limit caps the count only.",
+                                                          "Max は約 1 秒ごとにまとめます。上限はビン数にのみ適用します。"));
                 else ImGui::TextWrapped("Auto bin = max(1, frames / nbinned, round(tau * fs)); before unavailable frames are excluded.");
             }
             ImGui::EndTable();
         }
         ImGui::SeparatorText("Target");
         for(size_t i=0;i<neo2p::quick::targets().size();++i){if(i)ImGui::SameLine();ImGui::RadioButton(neo2p::quick::targets()[i].name,&quickTarget_,int(i));}
-        if (quickMethod_ != int(neo2p::DetectMethod::NeoSomaCnn))
+        if (!neo2p::usesCnn(neo2p::DetectMethod(quickMethod_)))
             ImGui::TextWrapped("%s",neo2p::quick::targets()[size_t(quickTarget_)].reason);
         ImGui::SetNextItemWidth(220*scale_);
-        ImGui::Combo("Detector##quick",&quickMethod_,kDetectorNames,IM_ARRAYSIZE(kDetectorNames));
+        if (detectorCombo("Detector##quick", quickMethod_) && neo2p::usesMax(neo2p::DetectMethod(quickMethod_)) &&
+            quickMaxModel_ == neo2p::CnnModel::Max10)
+            quickMaxSearch_ = findMaxWeights(quickMaxWeights_, quickMaxHash_);
         tip("For normal (soma), switching to neoSoma selects its classifier. Keeping the detector preserves your classifier.",
             "normal (soma) では、neoSoma に切り替えると専用分類器を選びます。検出器を変えなければ現在の分類器を維持します。");
         if (quickMethod_ == int(neo2p::DetectMethod::NeoSoma)) wandOption(quickSomaWand_);
         if (neo2p::supportsSomaScales(neo2p::DetectMethod(quickMethod_))) scaleOption(quickMultiScale_);
-        if (quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn)) {
+        const bool maxDetector = neo2p::usesMax(neo2p::DetectMethod(quickMethod_));
+        const bool cellposeDetector = neo2p::usesCellpose(neo2p::DetectMethod(quickMethod_));
+        if (cellposeDetector) cellposeOptions(quickCellposeImage_, quickCellposeModel_, neo2p::DetectMethod(quickMethod_), "quick");
+        if (maxDetector) {
+            maxOptions(quickMaxModel_, quickMaxDevice_, quickMaxWeights_, quickMaxHash_, quickMaxSearch_);
+        } else if (quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn)) {
             cnnDeviceCombo(quickCnnDevice_, "CNN device##quick");
             wandOption(quickCnnWand_);
             if (neo2p::quick::targets()[size_t(quickTarget_)].classifier) {
@@ -1073,36 +1308,54 @@ private:
             } else {
                 ImGui::TextDisabled("%s", gui::scanText("Classifier off for this target.", "この対象では分類器はオフです。"));
             }
-            ImGui::TextWrapped("%s", gui::scanText("The CNN was trained on Neurofinder and Allen somata.",
-                                                   "CNN は Neurofinder と Allen の細胞体で学習しています。"));
+            ImGui::TextWrapped("%s", gui::scanText("neoSoma CNN 1.0 Light was trained on Neurofinder and Allen somata.",
+                                                   "neoSoma CNN 1.0 Light は Neurofinder と Allen の細胞体で学習しています。"));
         }
         if(quickTarget_==3)ImGui::TextWrapped("This does not enable a dedicated one-photon registration pipeline.");
-        if (quickMethod_ != int(neo2p::DetectMethod::NeoSomaCnn))
+        if (!neo2p::usesCnn(neo2p::DetectMethod(quickMethod_)))
             ImGui::TextWrapped("Source: %s",neo2p::quick::source);
         nlohmann::json proposed;std::string validation;
         try{proposed=neo2p::quick::settings(quickBase_,quickDiameter_,quickPhysical_,quickUx_,quickUy_,quickTau_,quickFs_,neo2p::quick::Target(quickTarget_),
                                               neo2p::DetectMethod(quickMethod_),classifierBeforeSoma_);
+            if (quickFs_ == info_.fs) proposed["fs"] = 0;  // (the recording's own: the result says where it came from)
+            if (quickChannelsChanged_) proposed["planes"] = s2pview::channelPlanes(info_, quickChannels_);
             if (quickMethod_ == int(neo2p::DetectMethod::NeoSoma)) proposed["detection"]["somaWand"] = quickSomaWand_;
             if (neo2p::supportsSomaScales(neo2p::DetectMethod(quickMethod_)))
                 proposed["detection"]["somaMultiScale"] = quickMultiScale_;
-            if (quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn)) {
+            if (cellposeDetector) {
+                proposed["detection"]["cellposeImage"] = neo2p::cellposeImageName(quickCellposeImage_);
+                proposed["detection"]["cellposeModel"] = quickCellposeModel_;
+            }
+            if (maxDetector) {
+                proposed["detection"]["cnnDevice"] = neo2p::cnnDeviceName(quickMaxDevice_);
+                proposed["detection"]["cnnWeights"] = quickMaxWeights_;
+                if (quickMaxHash_.empty()) proposed["detection"].erase("cnnWeightsSha256");
+                else proposed["detection"]["cnnWeightsSha256"] = quickMaxHash_;
+                if (quickMaxModel_ == neo2p::CnnModel::Max10) proposed["detection"].erase("maxModel");
+                else proposed["detection"]["maxModel"] = neo2p::cnnModelId(quickMaxModel_);
+                if (quickCnnMatchDiameter_ || proposed["detection"].contains("cnnMatchDiameter"))
+                    proposed["detection"]["cnnMatchDiameter"] = quickCnnMatchDiameter_;
+            } else if (quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn)) {
                 proposed["detection"]["cnnDevice"] = neo2p::cnnDeviceName(quickCnnDevice_);
                 proposed["detection"]["cnnWand"] = quickCnnWand_;
+                proposed["detection"]["cnnMatchDiameter"] = quickCnnMatchDiameter_;
                 if (quickCnnClassifyChanged_ && neo2p::quick::targets()[size_t(quickTarget_)].classifier)
                     proposed["classifier"] = quickCnnClassify_ ? neo2p::kCnnClassifier : "";
             }
         }
         catch(const std::exception& e){validation=e.what();}
-        if (validation.empty() && info_.T > 0 && quickMethod_ == int(neo2p::DetectMethod::NeoSomaCnn)) {
+        if (validation.empty() && info_.T > 0 && neo2p::usesCnn(neo2p::DetectMethod(quickMethod_))) {
             const int bins = quickBase_.at("nbinned");
-            const int width = neo2p::detectionBinSize(neo2p::DetectMethod::NeoSomaCnn, info_.T, bins,
+            const int width = neo2p::detectionBinSize(neo2p::DetectMethod(quickMethod_), info_.T, bins,
                                                       quickTau_, quickFs_, quickBase_.at("binSize"));
-            if (neo2p::binCount(info_.T, bins, width) < 2)
-                validation = gui::scanText("CNN detection needs at least two time bins.", "CNN 検出には 2 ビン以上が必要です。");
+            const int count = neo2p::binCount(info_.T, bins, width);
+            if (maxDetector) validation = neo2p::maxBinsProblem(info_.T, bins, quickFs_, gui::japaneseTooltips());
+            else if (count < 2)
+                validation = gui::scanText("neoSoma CNN 1.0 Light needs at least two time bins.", "neoSoma CNN 1.0 Light の検出には 2 ビン以上が必要です。");
         }
         if(quickSession_!=session_)validation="Recording selection changed; reopen Quick config.";
-        ImGui::SeparatorText("Current settings -> proposed settings");
         if(validation.empty()){
+            ImGui::SeparatorText("Current settings -> proposed settings");
             const auto changes=neo2p::quick::differences(currentSettings(),proposed);
             ImGui::BeginChild("##quickdiff",ImVec2(0,190*scale_),ImGuiChildFlags_Borders);
             if(ImGui::BeginTable("##quickchanges",3,ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingStretchProp)){
@@ -1111,30 +1364,64 @@ private:
                 ImGui::EndTable();
             }
             if(changes.empty())ImGui::TextUnformatted("No parameter changes.");ImGui::EndChild();
-        }else ImGui::TextWrapped("%s",validation.c_str());
-        if(ImGui::Button("Save as preset..."))quickSave_=!quickSave_;
-        if(quickSave_){inputText("Preset name",quickName_);ImGui::TextUnformatted(quickPhysical_?"Saved with \"Use this configuration\"; geometry in micrometres.":"Saved with \"Use this configuration\"; unknown pixel size, geometry in pixels.");}
+        }
         ImGui::EndChild();
         ImGui::Separator();
-        ImGui::BeginDisabled(!validation.empty()||job_.joinable()||(quickSave_&&quickName_.empty()));
+        quickReason_=validation;
+        if(!validation.empty())problemText(validation);
+        else if(job_.joinable()){  // nothing to correct, only to wait for
+            quickReason_=jobKind_==kPreview?gui::scanText("Available once the image is loaded.","画像を読み終えると押せます。"):
+                                            gui::scanText("Available once the current job is done.","実行中の処理が終わると押せます。");
+            ImGui::TextDisabled("%s",quickReason_.c_str());
+        }
+        const neo2p::quick::Actions actions(validation, job_.joinable());
+        ImGui::BeginDisabled(!actions.enabled);
         ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.16f,.52f,.30f,1));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(.22f,.64f,.38f,1));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(.12f,.44f,.25f,1));
         ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(1,1,1,1));
         const bool useIt=ImGui::Button("Use this configuration",ImVec2(240*scale_,ImGui::GetFrameHeight()*1.5f));
         ImGui::PopStyleColor(4);
-        if(useIt){
-            bool saved=true;
-            if(quickSave_){
-                std::vector<fs::path> roots={fs::u8path(outDir_)};for(const auto& p:session_)roots.push_back(p.parent_path());
-                const auto portable=neo2p::portableSignalSettings(proposed,quickPhysical_,quickUx_,quickUy_,roots,neo2p::classifierFolders(exeDir()));
-                saved=neo2p::saveSignalPreset(errorlog::directory()/"presets",quickName_,portable,false,quickError_);
-                if(saved)presetsDirty_=true;
-            }
-            if(saved){if(historyViewing())newRun(false);if(applySettings(proposed))quickOpen_=false;else quickError_=historyNote_;}
-        }
+        tip("Apply the proposed settings without saving a preset or running extraction.",
+            "提案した設定を適用します。プリセットの保存や抽出の実行は行いません。");
         ImGui::EndDisabled();ImGui::SameLine();
         if(ImGui::Button("Cancel",ImVec2(90*scale_,ImGui::GetFrameHeight()*1.5f)))quickOpen_=false;
+        const float labels = ImGui::CalcTextSize("Preset name").x + ImGui::CalcTextSize("Save as preset...").x +
+                             ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x * 3;
+        ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - labels, 60 * scale_, 240 * scale_));
+        if (inputText("Preset name", quickName_)) quickError_.clear();
+        tip("Optional. Only needed when saving a preset.", "プリセットを保存するときだけ入力します。");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!actions.enabled);
+        const bool saveIt = ImGui::Button("Save as preset...");
+        tip(quickPhysical_ ? "Save the proposal in micrometres without applying it." :
+                             "Pixel size unknown. Save the proposal in pixels without applying it.",
+            quickPhysical_ ? "設定を適用せず、寸法を µm 単位で保存します。" :
+                             "画素サイズが不明です。設定を適用せず、寸法を画素単位で保存します。");
+        ImGui::EndDisabled();
+        actions.submit(useIt, saveIt, [&] {
+            if (historyViewing()) newRun(false);
+            if (applySettings(proposed)) quickOpen_ = false;
+            else quickError_ = historyNote_;
+        }, [&] {
+            if (quickName_.empty()) {
+                quickError_ = gui::scanText("Enter a name to save a preset.", "保存するプリセットの名前を入力してください。");
+                return;
+            }
+            try {
+                std::vector<fs::path> roots = {fs::u8path(outDir_)};
+                for (const auto& p : session_) roots.push_back(p.parent_path());
+                const auto portable = neo2p::portableSignalSettings(proposed, quickPhysical_, quickUx_, quickUy_,
+                                                                    roots, neo2p::classifierFolders(exeDir()));
+                if (neo2p::saveSignalPreset(errorlog::directory() / "presets", quickName_, portable, false, quickError_)) {
+                    presetsDirty_ = true;
+                    quickError_ = gui::scanText("Preset saved. Current settings are unchanged.",
+                                                "プリセットを保存しました。現在の設定は変更していません。");
+                }
+            } catch (const std::exception& e) {
+                quickError_ = e.what();
+            }
+        });
         if(!quickError_.empty())ImGui::TextWrapped("%s",quickError_.c_str());
         ImGui::End();
     }
@@ -1148,14 +1435,15 @@ private:
     int runW() const { return std::max(1, info_.W / std::max(1, std::abs(xbin_))); }
     const AreaStatus& areaStatus() {
         const int w = runW(), h = std::max(1, info_.H);
-        std::string key = nlohmann::json{ro_.detectArea.polygons, ro_.margin, w, h}.dump();
+        std::string key = nlohmann::json{ro_.detectArea.polygons, ro_.marginAuto, ro_.margin, w, h, int(ro_.detect.method)}.dump();
         if (key != areaStatus_.key) {
             AreaStatus s;
             s.key = std::move(key);
             neo2p::DetectRegion region;
             std::string err;
             if (w >= 16 && h >= 16) {
-                if (neo2p::detectRegion(h, w, 0, 0, ro_.margin, ro_.detectArea, region, err)) s.fraction = region.fraction;
+                if (neo2p::checkDetectRegion(h, w, handMargins(), ro_.detectArea, ro_.detect.method, err) &&
+                    neo2p::detectRegion(h, w, 0, 0, handMargins(), ro_.detectArea, region, err)) s.fraction = region.fraction;
                 else s.error = err;
             }
             const size_t n = ro_.detectArea.polygons.size();
@@ -1203,7 +1491,7 @@ private:
             std::vector<std::array<double, 2>> polygon;
             if (k == "poly" && neo2p::parseDetectPolygon(v, polygon)) ro_.detectArea.polygons.push_back(std::move(polygon));
             else if (k == "draft" && neo2p::parseDetectPolygon(v, polygon)) draft = std::move(polygon);
-            else if (k == "margins") std::sscanf(v.c_str(), "%d,%d,%d,%d", &ro_.margin[0], &ro_.margin[1], &ro_.margin[2], &ro_.margin[3]);
+            else if (k == "margins") ro_.marginAuto = false, std::sscanf(v.c_str(), "%d,%d,%d,%d", &ro_.margin[0], &ro_.margin[1], &ro_.margin[2], &ro_.margin[3]);
             else if (k == "tool") areaTool_ = std::clamp(std::atoi(v.c_str()), 0, 1);
             else if (k == "image") areaImage_ = std::clamp(std::atoi(v.c_str()), 0, 1);
             else if (k == "open") show = std::atoi(v.c_str()) != 0;
@@ -1329,9 +1617,10 @@ private:
             draw->PushClipRect(p, ImVec2(p.x + w, p.y + h), true);
             draw->AddImage(ImTextureID(areaTex_.srv), p, ImVec2(p.x + w, p.y + h), ImVec2(float(areaView_.x), float(areaView_.y)),
                            ImVec2(float(areaView_.u(1)), float(areaView_.v(1))));
-            // the margins (Detection): what they leave out darker, their rectangle outlined
-            const double mt = ro_.margin[0] / double(std::max(1, info_.H)), mb = ro_.margin[1] / double(std::max(1, info_.H));
-            const double ml = ro_.margin[2] / double(runW()), mr = ro_.margin[3] / double(runW());
+            // the margins given by hand (Detection): what they leave out darker, their rectangle outlined
+            const int* hand = handMargins();
+            const double mt = hand[0] / double(std::max(1, info_.H)), mb = hand[1] / double(std::max(1, info_.H));
+            const double ml = hand[2] / double(runW()), mr = hand[3] / double(runW());
             if (mt > 0 || mb > 0 || ml > 0 || mr > 0) {
                 const ImVec2 o0 = screen({0., 0.}), o1 = screen({1., 1.}), i0 = screen({ml, mt}), i1 = screen({1 - mr, 1 - mb});
                 const ImU32 dark = IM_COL32(0, 0, 0, 120), line = IM_COL32(255, 150, 40, 255);
@@ -1371,8 +1660,8 @@ private:
         }
         if (!status.error.empty()) ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", status.error.c_str());
         else ImGui::Text("%s%s", status.text.c_str(), polygons.empty() ? ": ROIs are looked for everywhere (inside the margins)" : ", ROIs are looked for there only");
-        ImGui::TextDisabled("%s", gui::scanText("Wheel: zoom. Middle-drag: pan. Orange: the margins (Detection). The motion's edges are left out at Run.",
-                                                 "ホイール: 拡大。中ボタンのドラッグ: 移動。橙: margins (Detection)。揺れ補正の縁は Run のときに除かれる"));
+        ImGui::TextDisabled("%s", gui::scanText("Wheel: zoom. Middle-drag: pan. Orange: margins given by hand (Detection). The motion's edges are left out at Run.",
+                                                 "ホイール: 拡大。中ボタンのドラッグ: 移動。橙: 手で指定した margins (Detection)。揺れ補正の縁は Run のときに除かれる"));
         if (locked) ImGui::TextDisabled("%s", gui::scanText("Shown only: a past run is selected, a job is running, or the recordings changed (open it again).",
                                                              "表示のみ: 過去の Run を選択中、処理中、または記録の選択が変わった (開き直す)"));
         ImGui::End();
@@ -1458,26 +1747,29 @@ private:
         if (category("Planes")) {
             if (info_.splittable) {  // Planes by frame, here too , with a look at what each plane is
                 ImGui::SetNextItemWidth(70 * scale_);
+                ImGui::BeginDisabled(addedCount() > 0);
                 if (ImGui::BeginCombo("Planes by frame", fmt("%d", info_.planesByFrame).c_str())) {
                     for (int k = 1; k <= 8; ++k)
                         if (ImGui::Selectable(fmt("%d", k).c_str(), k == info_.planesByFrame) && k != info_.planesByFrame) setPlanesByFrame(k);
                     ImGui::EndCombo();
                 }
-                tip("Number of planes cycled across frames (for piezo/focus-stepping recordings where frame t * N + k is plane k; 1 = off).\n"
-                    "Applies the same count to all checked recordings and saves it under each recording's _cached (shared with the main window's Planes by frame).\n"
-                    "Changing this changes the output folder (neo2p..._planes_by_frame_<n> for 1 recording, or the trailing 8-hex hash when joined).",
-                    "フレームが順にめぐる面の数 (ピエゾなどで 1 フレームごとに焦点を替えた記録: フレーム t x 面数 + k が面 k)。1 = 分けない。\n"
-                    "チェックした記録の全部に同じ数を入れ、各記録の _cached に残す (メインのウィンドウの Planes by frame と同じ設定)。\n"
-                    "変えると出力のフォルダも変わる (分け方ごとに別の結果: 記録 1 本なら neo2p..._planes_by_frame_<n>、つないだ記録なら末尾の 8 桁)");
+                ImGui::EndDisabled();
+                tip("Planes cycled across frames (frame t * N + k is plane k; 1 = off). Applied to all checked recordings. "
+                    "Changing it changes the output folder.",
+                    "フレームが順にめぐる面の数 (フレーム t x 面数 + k が面 k。1 = "
+            "分けない)。チェックした記録の全部に入れます。変えると出力のフォルダも変わります。");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Preview##planes")) startPreview();
-                tip("Show mean images of each plane with the current split side-by-side on the right (100 frames across the recording, no motion correction). Distinct images per plane confirm the split.",
-                    "いまの分け方で、各面の平均像 (記録全体から 100 フレーム、揺れ補正なし) を右に並べる。面ごとに違う像なら分け方が合っている");
+                tip("Show the mean image of each plane with the current split (100 frames, no motion correction). Different "
+                    "images per plane confirm the split.",
+                    "いまの分け方で各面の平均像を並べます (100 "
+            "フレーム、揺れ補正なし)。面ごとに違う像なら分け方が合っています。");
             }
             for (size_t k = 0; k < info_.planes.size(); ++k) {
                 bool on = planeOn_[k] != 0;
                 if (ImGui::Checkbox(fmt("%s##pl%zu", info_.planes[k].name.c_str(), k).c_str(), &on)) planeOn_[k] = on;
             }
+            timeGatedNote();
         }
         if (category("Presets")) {
             if (ImGui::SmallButton("RCaMP3")) {
@@ -1485,31 +1777,29 @@ private:
                 rcamp3();
                 presetClassifier({"rcamp3_classifier.json", "neo2p_classifier.json", "s2p_classifier.json"});
             }
-            tip("Preset for RCaMP3 recordings (tuned with suite2p 0.14.6): square pixels via x bin (1/2 = 1.39 µm on 512 x 512), tau 1.5, spatial_scale 1,\n"
-                "threshold_scaling 0.5, denoise, high_pass 50, margins 20 / 4 / 16 / 16, diameter 10 (at 1.39 µm/px; scaled to match µm when pixel size is known). Default when opened.",
-                "RCaMP3 の記録向けの設定 (suite2p 0.14.6 で調整): x は正方形の画素に (512 x 512 の記録で 1/2、1.39 µm)、tau 1.5、spatial_scale 1、\n"
-                "threshold_scaling 0.5、denoise、high_pass 50、margins 20 / 4 / 16 / 16、diameter 10 (1.39 µm の画素での数。画素の大きさが分かる記録では、同じ µm になる px に直す)。開いたときはこれ");
+            tip("Preset for RCaMP3 (the default): square pixels by x bin, tau 1.5, spatial_scale 1, threshold_scaling "
+                "0.5, denoise, high_pass 50, diameter 13.9 µm.",
+                "RCaMP3 用の設定 (既定): x ビンで正方形の画素、tau 1.5、spatial_scale 1、threshold_scaling "
+            "0.5、denoise、high_pass 50、diameter 13.9 µm。");
             ImGui::SameLine();
             if (ImGui::SmallButton("jGCaMP7f")) {
                 presetFilters_ = false;
                 rcamp3(true);
                 presetClassifier({"neo2p_classifier.json", "s2p_classifier.json"});
             }
-            tip("Preset for jGCaMP7f recordings (mainly Nikon ND2): suite2p defaults (no denoise, margins 0, threshold_scaling 1, estimated spatial_scale, high_pass 100) with\n"
-                "tau 0.7 (suite2p fast GCaMP value), diameter matching RCaMP3 physically (13.9 µm converted to px when pixel size is known),\n"
-                "x bin nearest to square pixels, and suite2p's classifier (neo2p_classifier.json beside the executable or in ~/.neo2p).",
-                "jGCaMP7f の記録 (主に Nikon の ND2) 用: suite2p の既定 (denoise なし、margins 0、threshold_scaling 1、spatial_scale 推定、high_pass 100) に、\n"
-                "tau 0.7 (suite2p が速い GCaMP に使う値)、diameter は RCaMP3 と同じ大きさ (13.9 µm を、画素の大きさが分かる記録ではその px に)。\n"
-                "x は正方形に一番近い数 (正方形の画素ならそのまま)。分類器は suite2p のもの (exe の隣か ~/.neo2p の neo2p_classifier.json) にする");
+            tip("Preset for jGCaMP7f: suite2p's defaults with tau 0.7, diameter 13.9 µm, the x bin nearest to square "
+                "pixels, and suite2p's classifier.",
+                "jGCaMP7f 用の設定: suite2p の既定に、tau 0.7、diameter 13.9 µm、正方形に一番近い x ビン、suite2p "
+            "の分類器。");
             ImGui::SameLine();
             if (ImGui::SmallButton("suite2p defaults")) {
                 classifier_ = neo2p::switchedClassifier(ro_.detect.method, neo2p::DetectMethod::Suite2p, classifier_, classifierBeforeSoma_);
                 presetFilters_ = false, ro_.detect = s2p::DetectOptions{}, ro_.extract = s2p::ExtractOptions{}, ro_.tau = 1, ro_.denoise = false;
                 ro_.detect.method = neo2p::DetectMethod::Suite2p;
-                std::fill(std::begin(ro_.margin), std::end(ro_.margin), 0), xbin_ = 1, xSquare_ = false, forgetX();
+                autoMargins(), xbin_ = 1, xSquare_ = false, forgetX();
             }
-            tip("suite2p defaults (no x bin, no denoise, threshold_scaling 1, estimated spatial_scale, high_pass 100, diameter 12)",
-                "suite2p の既定 (x はそのまま、denoise なし、threshold_scaling 1、spatial_scale 推定、high_pass 100、diameter 12)");
+            tip("suite2p defaults (no x bin, no denoise, threshold_scaling 1, estimated spatial_scale, high_pass 100, diameter 12, margins from the motion correction)",
+                "suite2p の既定 (x はそのまま、denoise なし、threshold_scaling 1、spatial_scale 推定、high_pass 100、diameter 12、margins は揺れ補正から)");
             ImGui::Spacing();  // a small gap between the categories
             presetControls();
         }
@@ -1524,17 +1814,15 @@ private:
                     if (ImGui::Selectable(xLabel(n).c_str(), !xSquare_ && xbin_ == n)) xSquare_ = false, setXbin(n);
                 ImGui::EndCombo();
             }
-            tip(fmt("Average adjacent pixels along x (currently %.2f x %.2f µm -> %.2f x %.2f µm). Square: choose divisor closest to square pixels\n"
-                    "(only when pixel size is known). 1/1, 1/2, 1/4: set manually (e.g., line-skipped data from other software).\n"
-                    "Changing this rescales diameter x and left/right margins in px to preserve µm, and updates spatial_scale (keeps 0 = auto).",
+            tip(fmt("Average adjacent pixels along x (%.2f x %.2f µm -> %.2f x %.2f µm). Square: nearest to square pixels. "
+                "Changing it rescales diameter and margins to keep µm.",
                     info_.umPerPxX, info_.umPerPxY, umX(), umY()),
-                fmt("x の隣り合う画素を平均する (いま %.2f x %.2f µm → %.2f x %.2f µm)。Square: 記録の画素の大きさから、正方形に一番近くなる数にする\n"
-                    "(画素の大きさが分かる記録だけ)。1/1、1/2、1/4: 手で決める (ほかのソフトでラインを間引いた記録など)。\n"
-                    "変えると、diameter の x と左右の margins を同じ µm になる px に直し、spatial_scale も数え直す (0 = 推定 はそのまま)",
+                fmt("x の隣り合う画素を平均します (%.2f x %.2f µm → %.2f x %.2f µm)。Square: 正方形に一番近い数。変えると "
+                    "diameter と margins を同じ µm になるよう直します。",
                     info_.umPerPxX, info_.umPerPxY, umX(), umY()));
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::InputDouble("tau [s]", &ro_.tau, 0, 0, "%.2f");
-            if (ro_.detect.method == neo2p::DetectMethod::NeoSomaCnn)
+            if (neo2p::usesCnn(ro_.detect.method))
                 tip("Indicator decay time for OASIS deconvolution. CNN binning is independent of tau.",
                     "OASIS で使う指示薬の減衰時定数です。CNN のビン幅には影響しません。");
             else tip("tau: indicator decay time constant [s]. Used for bin length (tau x fs frames) and OASIS deconvolution (GCaMP6f 0.7, 6m 1.0, 6s 1.25-1.5, jRGECO/RCaMP ~1).",
@@ -1543,12 +1831,8 @@ private:
             ImGui::EndDisabled();
             ImGui::BeginDisabled(busy || plane_ < 0);
             if (ImGui::SmallButton("Estimate##tau")) estimateTauNow(false);
-            tip("Estimate from cells in the result open on the right : isolated peaks exceeding 6 SD above dF/F (vs 20th percentile).\n"
-                "Measures decay time from 60% to 60%/e of peak on a ~0.3 s moving average (avoids noise bias).\n"
-                "Reports by amplitude class; uses the median of 6-20 SD (larger transients can include bursts and appear longer).",
-                "右で開いている結果の細胞から: dF/F (20 パーセンタイルに対して) の 6 SD を超える孤立した山の減衰の時間。\n"
-                "約 0.3 秒の移動平均をかけた波形で、山の 60 % から 60 % / e まで下がる時間を測る (雑音で短く出るのを避ける)。\n"
-                "振幅別に出し、6-20 SD の中央値を推定にする (大きい山は burst を含み長め)");
+            tip("Estimate tau from the cells of the open result: the median decay time of isolated dF/F peaks of 6-20 SD.",
+                "開いている結果の細胞から tau を推定します: dF/F の 6-20 SD の孤立した山の減衰時間の中央値。");
             ImGui::EndDisabled();
             // The same from the selected ROIs alone , on a line of its own (the column is narrow)
             ImGui::BeginDisabled(busy || plane_ < 0 || select_.chosen.empty());
@@ -1571,12 +1855,15 @@ private:
             // No frame rate in the recording and none typed (said before Run, not after the motion is
             // measured): the box outlined, a line under it, and Run does not start (startRun).
             const bool noFs = fsMissing();
-            gui::ProblemField fsField(noFs?gui::scanText(kNoFsText,"記録にフレームレートがありません。Run の前に Main の fs [Hz] を入力してください。"):"",scale_);
-            ImGui::InputDouble("fs [Hz]", &ro_.fs, 0, 0, ro_.fs > 0 ? "%.3f" : (info_.fs > 0 ? "auto" : "enter"));
+            gui::ProblemField fsField(noFs&&!info_.ratesDiffer.empty()?noFsText():std::string(noFs?gui::scanText(kNoFsText,"記録にフレームレートがありません。Run の前に Main の fs [Hz] を入力してください。"):""),scale_);
+            // The recording's rate shown as the value to start from; left as it is (or 0), ro_.fs stays 0: the recording's,
+            // and the result says where it came from (fs_from)
+            double fsShown = ro_.fs > 0 ? ro_.fs : info_.fs;
+            if (ImGui::InputDouble("fs [Hz]", &fsShown, 0, 0, fsShown > 0 ? "%.4f" : "enter")) ro_.fs = fsShown > 0 && fsShown != info_.fs ? fsShown : 0;
             fsField.finish();
-            if(!noFs)tip(fmt("fs: frames (volumes) per second. 0 uses the recording rate (%s)", info_.fs > 0 ? fmt("%.3f Hz", info_.fs).c_str() : "unknown: enter manually"),
-                fmt("fs: 1 秒のフレーム (ボリューム) 数。0 で記録から (%s)", info_.fs > 0 ? fmt("%.3f Hz", info_.fs).c_str() : "分からない: 入れる"));
-            drawFsWarning(fsMissing());
+            if(!noFs)tip(fmt("fs: frames (volumes) per second. 0 uses the recording rate (%s)", info_.fs > 0 ? fmt("%.4f Hz, %s", info_.fs, info_.fsFrom.c_str()).c_str() : "unknown: enter manually"),
+                fmt("fs: 1 秒のフレーム (ボリューム) 数。0 で記録から (%s)", info_.fs > 0 ? fmt("%.4f Hz、%s", info_.fs, info_.fsFrom.c_str()).c_str() : "分からない: 入れる"));
+            drawFsWarning(fsMissing(), neo2p::frameRateNote(ro_.fs, info_.fs, info_.fsFrom), ratesDifferText());
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::InputInt("nbinned", &ro_.nbinned);
             tip("nbinned: maximum number of time bins used for ROI detection", "nbinned: 検出に使うビンの数の上限");
@@ -1586,12 +1873,10 @@ private:
             const char* modes[] = {"Auto", "Measure", "File", "None", "Viewer cache"};
             ImGui::SetNextItemWidth(150 * scale_);
             ImGui::Combo("##mcmode", &mc_.mode, modes, IM_ARRAYSIZE(modes));
-            tip("Auto: use the main window's motion correction (_cached\\<name>_motion.json) if available, otherwise measure. With scan correction or a filter:\n"
-                "use a result or cache with matching measurement settings and scan values, otherwise measure. Viewer cache: only use saved shifts for these scan coordinates, even if measurement settings differ. Measure: recompute (time-multiplex splits direct and delayed,\n"
-                "and saves to _cached so view can also open it). File: use the selected planes' compatible result table; each required lane needs at least one measured shift (other frames are interpolated). If no selected reference, try a unique compatible other result, recording cache, then verified compatibility root. Incompatible references or different tables require Measure or a valid explicit file. None: no motion correction.",
-                "Auto: メインのウィンドウの揺れ補正 (_cached\\<名前>_motion.json) があれば使い、なければ測る。走査補正かフィルタがあるときは、\n"
-                "同じ設定・走査補正値で測った結果かキャッシュがあれば使い、なければ測る。Viewer cache: 計測設定が違っても同じ走査座標の保存済み補正だけを使い、再計測しない。Measure: 測り直す (time-multiplex は直進と\n"
-                "delayed を別々に。_cached に残すので view でも見られる)。File: 選択 plane の適合表を優先、必要 lane に測定済み shift が最低1つ必要（他は補間）。参照が無ければ他の適合表、記録キャッシュ、記録確認済みの直下互換表の順。不適合や異なる表なら Measure または適合ファイルの明示指定。None: 補正しない");
+            tip("Auto: use a matching saved motion correction, else measure. Measure: always recompute. File: the "
+                "selected table. Viewer cache: the main window's saved shifts. None: off.",
+                "Auto: 合う保存済みの揺れ補正があれば使い、なければ測ります。Measure: 必ず測り直す。File: "
+            "指定した表。Viewer cache: メインのウィンドウの保存済み補正。None: 補正しない。");
             ImGui::SameLine();
             if (scanPlanReady()) ImGui::TextDisabled(scanPlan_->plan.motionCacheFound ? "cache found" : "no cache at scan check");
             else ImGui::TextDisabled("checking cache...");
@@ -1603,8 +1888,9 @@ private:
                 if(!interpolation)mc_.interpolation.reset();
                 else mc_.interpolation=interpolation==2?neo2p::core::motion::Interpolation::Bicubic:neo2p::core::motion::Interpolation::Bilinear;
             }
-            tip("Saved / bilinear: replay the result's effective interpolation from ops (old results: bilinear), or the table's interpolation for a standalone file. Conflicting result modes require an explicit selection or Measure. Explicit override is recorded in the run.",
-                u8"保存値 / bilinear: 結果の ops に記録した実効補間を再現（旧結果は bilinear）、表を直接指定した時は表の補間を使用。結果の補間が競合する場合は明示選択または Measure。変更は run に記録します。");
+            tip("Saved / bilinear: the interpolation recorded with the result or table (old results: bilinear). Choosing "
+                "another is recorded in the run.",
+                u8"保存値 / bilinear: 結果や表に記録された補間を使います（旧結果は bilinear）。変更は run に記録します。");
             ImGui::EndDisabled();
             ImGui::BeginDisabled(mc_.mode == s2pview::Motion::kFile || mc_.mode == s2pview::Motion::kCache || mc_.mode == s2pview::Motion::kNone);
             ImGui::Checkbox("nonrigid", &mc_.nonrigid);
@@ -1621,13 +1907,11 @@ private:
             {
                 int bw = mc_.block, bh = mc_.block;
                 if (info_.scaleKnown) motion::blockShape(mc_.block, info_.umPerPxX, info_.umPerPxY, bw, bh);
-                tip(fmt("real scale: make blocks nearly square in physical length (shortens the side along the larger pixel axis by the pixel ratio; same as \"Square\" in view's Processing).\n"
-                        "Prevents vertically elongated blocks on line-skipped recordings. Computed from pixels before x binning. This recording: %d x %d px.\n"
-                        "Applies only when measuring, like block_size: in Auto mode with an existing motion file, the file's block size is kept (use Measure to recompute).",
+                tip(fmt("real scale: blocks nearly square in physical length (this recording: %d x %d px). Used only when the "
+                    "motion is measured (Measure).",
                         mc_.blockUm ? bw : mc_.block, mc_.blockUm ? bh : mc_.block),
-                    fmt("real scale: ブロックを実際の長さでほぼ正方形にする (画素の大きいほうの軸の辺を、画素の比だけ短くする。view の Processing の「Square」と同じ)。\n"
-                        "行を間引いた記録では、そのままだとブロックが縦に長くなる。x のビニングの前の画素で決める。この記録: %d x %d px。\n"
-                        "block_size と同じく測るときだけ効く: Auto で揺れのファイルがあるときはそのファイルのブロックのまま (Measure で測り直す)",
+                    fmt("real scale: ブロックを実際の長さでほぼ正方形にします (この記録: %d x %d px)。揺れを測るときだけ効きます "
+                        "(Measure)。",
                         mc_.blockUm ? bw : mc_.block, mc_.blockUm ? bh : mc_.block));
             }
             ImGui::EndDisabled();
@@ -1640,12 +1924,10 @@ private:
                 if (!area.error.empty()) ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", area.error.c_str());
                 else ImGui::TextUnformatted(area.text.c_str());
                 if (ImGui::Button("Draw area...")) openArea();
-                tip("The area ROIs are looked for in, drawn on the (motion-corrected) image: polygons or rectangles, their union. The detection\n"
-                    "reads that area only from the start (Suite2p: no candidate and no ROI pixel outside; LCCD, neoSoma and neoSoma CNN: no cell whose middle is outside),\n"
-                    "inside the margins below (Detection) and the motion's edges. No area: the whole image. Kept with the run, not in a preset.",
-                    "ROI を探す領域を (揺れ補正後の) 画像の上に描く: 多角形か矩形、いくつ描いてもその合わせた範囲。検出ははじめからそこだけを読む\n"
-                    "(Suite2p: 領域の外には候補も ROI の画素もできない。LCCD、neoSoma、neoSoma CNN: 中心が外にある細胞を作らない)。\n"
-                    "下の margins (Detection) と揺れ補正の縁の内側で。領域なし: 画像全体。Run の設定として残り、プリセットには入らない");
+                tip("Draw polygons or rectangles: ROIs are looked for only inside them, within the margins. No area: the "
+                    "whole image. Kept with the run, not in a preset.",
+                    "多角形か矩形を描きます。ROI はその中だけで探します (下の margins の内側)。領域なし: 画像全体。Run "
+            "の設定として残り、プリセットには入りません。");
                 ImGui::SameLine();
                 ImGui::BeginDisabled(ro_.detectArea.empty());
                 if (ImGui::Button("Clear##definearea")) ro_.detectArea = {}, areaDraft_.clear();
@@ -1655,34 +1937,60 @@ private:
         if (category("Detection")) {
             int methodIndex = int(ro_.detect.method);
             ImGui::SetNextItemWidth(200 * scale_);
-            if (ImGui::Combo("Detector", &methodIndex, kDetectorNames, IM_ARRAYSIZE(kDetectorNames))) {
+            if (detectorCombo("Detector", methodIndex)) {
                 const auto previous = ro_.detect.method;
                 const auto next = neo2p::DetectMethod(methodIndex);
                 rememberClassifier(next);
                 classifier_ = neo2p::switchedClassifier(previous, next, classifier_, classifierBeforeSoma_);
+                if (neo2p::usesMax(next) && neo2p::usesMax(previous)) {  // (Max with or without Cellpose-SAM: its settings stay)
+                } else if (neo2p::usesMax(next)) {
+                    previousBin_ = ro_.binSize;
+                    ro_.binSize = 0;
+                    if (ro_.detect.cnnModel == neo2p::CnnModel::Max10)
+                        maxSearch_ = findMaxWeights(ro_.detect.cnnWeights, ro_.detect.cnnWeightsSha256);
+                    lightDevice_ = ro_.detect.cnnDevice;
+                    ro_.detect.cnnDevice = maxDevice_;
+                } else if (neo2p::usesMax(previous)) {
+                    maxDevice_ = ro_.detect.cnnDevice;
+                    ro_.detect.cnnDevice = lightDevice_;
+                    ro_.binSize = previousBin_;
+                }
                 ro_.detect.method = next;
-                // Retain the LCCD/Hybrid radius while comparing either neoSoma detector.
+                // Retain the LCCD/Hybrid radius while comparing neoSoma detectors.
                 if (previous != neo2p::DetectMethod::NeoSoma && next != neo2p::DetectMethod::NeoSoma &&
-                    previous != neo2p::DetectMethod::NeoSomaCnn && next != neo2p::DetectMethod::NeoSomaCnn)
+                    !neo2p::usesCnn(previous) && !neo2p::usesCnn(next))
                     ro_.detect.lccdRadius = 0;
             }
             const bool somaOnly = ro_.detect.method == neo2p::DetectMethod::NeoSoma;
-            const bool cnn = ro_.detect.method == neo2p::DetectMethod::NeoSomaCnn;
-            tip("neoSoma uses anatomy and local activity with its own classifier. neoSoma CNN estimates centres and masks "
-                "and selects the highest ranked candidates. The additional classifier starts off for CNN.",
-                "neoSoma は形状と局所活動を使い、専用の分類器で判定します。neoSoma CNN は中心と輪郭を推定して"
-                "上位の候補を選びます。CNN の追加分類器は初期設定でオフです。");
-            if (cnn) {
+            const bool cnn = neo2p::usesCnn(ro_.detect.method);
+            const bool maxDetector = neo2p::usesMax(ro_.detect.method);
+            tip("neoSoma: anatomy and local activity. neoSoma CNN 1.0 Light: learned centres and masks. Cellpose-SAM: "
+                "cell shapes in one image, alone or added to Max's or Suite2p's ROIs.",
+                "neoSoma: 形状と局所活動。neoSoma CNN 1.0 Light: 学習した中心と輪郭。Cellpose-SAM: 画像 1 "
+            "枚から細胞の形で検出。Max や Suite2p との併用では、そのマスクを追加します。");
+            if (ro_.detect.method == neo2p::DetectMethod::Hybrid)
+                ImGui::TextWrapped("%s", gui::scanText(
+                    "Hybrid (LCCD with Suite2p) is retired: earlier settings still run. For new work choose Suite2p or LCCD "
+            "alone, or Suite2p x Cellpose-SAM.",
+                    "Hybrid（LCCD と Suite2p の併用）は廃止しました。以前の設定はそのまま実行できます。新しい解析では "
+            "Suite2p か LCCD の単独、または Suite2p × Cellpose-SAM を選んでください。"));
+            if (neo2p::usesCellpose(ro_.detect.method))
+                cellposeOptions(ro_.detect.cellposeImage, ro_.detect.cellposeModel, ro_.detect.method, "detection");
+            if (const double rate = runFs(ro_); info_.T > 0 && rate > 0 && ro_.tau > 0 && rate * ro_.tau < 1e8)
+                detectionBins(ro_.detect.method, ro_.nbinned, ro_.tau, rate, ro_.binSize);
+            if (maxDetector) {
+                maxOptions(ro_.detect.cnnModel, ro_.detect.cnnDevice, ro_.detect.cnnWeights, ro_.detect.cnnWeightsSha256, maxSearch_);
+            } else if (cnn) {
                 cnnDeviceCombo(ro_.detect.cnnDevice, "CNN device");
                 wandOption(ro_.detect.cnnWand);
                 scaleOption(ro_.detect.somaMultiScale);
                 bool useCnn = classifier_ == neo2p::kCnnClassifier;
                 if (cnnClassifierOption(useCnn)) setCnnClassifier(useCnn);
                 ImGui::TextWrapped("%s", gui::scanText(
-                    "CNN uses its training scale as the reference. Diameter affects ROI statistics only. "
-                    "Automatic bins are about 1 s. Detection needs at least two bins.",
-                    "CNN は学習時のスケールを基準に検出します。設定径は ROI 統計にのみ使います。"
-                    "自動設定では約 1 秒ごとにまとめます。検出には 2 ビン以上が必要です。"));
+                    "Diameter affects ROI statistics only, unless Match CNN input to diameter is on. Bins are about 1 s; "
+            "detection needs at least two.",
+                    "設定径は ROI 統計にのみ使います (Match CNN input to diameter がオンのときを除く)。ビンは約 1 "
+            "秒で、検出には 2 ビン以上が必要です。"));
             }
             if (neo2p::usesLccd(ro_.detect.method)) {
                 ImGui::SetNextItemWidth(120 * scale_);
@@ -1729,6 +2037,7 @@ private:
                 }
                 somaClassifierTip();
             }
+            pixelSizeNote(false);
             ImGui::SetNextItemWidth(160 * scale_);
             double d[2] = {ro_.detect.diameter[0], ro_.detect.diameter[1]};
             if (ImGui::InputScalarN("diameter [px]", ImGuiDataType_Double, d, 2, nullptr, nullptr, "%.0f"))
@@ -1737,13 +2046,16 @@ private:
                 fmt("diameter: 細胞の直径 y, x [px] (いま %.1f x %.1f µm)。既定は 10 µm", ro_.detect.diameter[0] * umY(), ro_.detect.diameter[1] * umX()));
             ImGui::SameLine();
             if (ImGui::SmallButton("Estimate##size")) estimateSize();  // (called Auto until 2026-11-30: one word for both estimates)
-            tip("Estimates median bright blob size (DoG 1-12 µm; excludes planes stuck at the minimum size as noise) from each selected plane's mean image\n"
-                "(uses output mean after Run, or reads 200 frames before Run), yielding diameter (y and x in px), spatial_scale (closest of 6/12/24/48 px), and min_size (half diameter).\n"
-                "Click Use to apply. After Run, also reports detected cell sizes.",
-                "選んだ plane それぞれの平均像 (Run した後はその出力、前は 200 フレームを読む) の明るい塊の大きさ (ガウスの差、1-12 µm) の中央値から\n"
-                "(いちばん小さい大きさに張り付いた plane は雑音として除く)、\n"
-                "diameter (y と x の画素それぞれ)、spatial_scale (6 / 12 / 24 / 48 px のうち diameter に近いもの)、min_size (直径の半分) を出す。\n"
-                "Use で入れる。Run した後は、見つかった細胞の大きさも出す");
+            tip("Estimate the cell size from each selected plane's mean image: gives diameter, spatial_scale and "
+                "min_size. Click Use to apply.",
+                "選んだ plane の平均像から細胞の大きさを推定し、diameter、spatial_scale、min_size を出します。Use "
+            "で入れます。");
+            // Another detector never keeps it: the run refuses the option outside the two CNN detectors.
+            if (!neo2p::usesCnn(ro_.detect.method)) ro_.detect.cnnMatchDiameter = false;
+            if (ownMagnification(ro_.detect.method, ro_.detect.cnnModel)) {
+                ro_.detect.cnnMatchDiameter = false;
+                ownMagnificationNote();
+            } else matchOption(ro_.detect.cnnMatchDiameter, ro_.detect.method, "Match CNN input to diameter (coarse imaging)");
             // From the selected ROIs alone: the median of their sizes (as the table's), no image read
             ImGui::BeginDisabled(plane_ < 0 || select_.chosen.empty() || job_.joinable());
             if (ImGui::SmallButton("Estimate from selected ROIs##size")) estimateSizeSelected();
@@ -1766,13 +2078,11 @@ private:
                     }
                     {
                         const s2p::AutoSettings a = s2p::autoSettings(sizeUm_, umY(), umX());
-                        tip(fmt("Apply diameter %.0f x %.0f px, spatial_scale %d, spatial_hp_detect %d px (twice the diameter), min_size %.1f µm,\n"
-                                "and lccd_radius 0 (half the diameter) (at current pixel size %.2f x %.2f µm).\n"
-                                "spatial_scale also sets the detection's threshold (the larger, the stricter).",
+                        tip(fmt("Apply diameter %.0f x %.0f px, spatial_scale %d, spatial_hp_detect %d px, min_size %.1f µm and "
+                            "lccd_radius 0 (pixel size %.2f x %.2f µm).",
                                 a.diameterPx[0], a.diameterPx[1], a.spatialScale, a.spatialHpDetect, a.minDiameterUm, umY(), umX()),
-                            fmt("diameter %.0f x %.0f px、spatial_scale %d、spatial_hp_detect %d px (直径の 2 倍)、min_size %.1f µm、\n"
-                                "lccd_radius 0 (直径の半分) を入れる (いまの画素 %.2f x %.2f µm で)。\n"
-                                "spatial_scale は検出のしきい値も決める (大きいほど厳しい)",
+                            fmt("diameter %.0f x %.0f px、spatial_scale %d、spatial_hp_detect %d px、min_size %.1f µm、lccd_radius 0 "
+                                "を入れます (画素 %.2f x %.2f µm)。",
                                 a.diameterPx[0], a.diameterPx[1], a.spatialScale, a.spatialHpDetect, a.minDiameterUm, umY(), umX()));
                     }
                 }
@@ -1782,21 +2092,17 @@ private:
                 ImGui::SetNextItemWidth(120 * scale_);
                 ImGui::InputInt("spatial_scale", &ro_.detect.spatialScale);
                 ro_.detect.spatialScale = std::clamp(ro_.detect.spatialScale, 0, 4);
-                tip("spatial_scale: 1-4 = 6 / 12 / 24 / 48 px; it also sets the detection's threshold (threshold_scaling x 5 x spatial_scale).\n"
-                    "0 = estimated from the data (the scale most of the 50 strongest blobs are strongest at; run.txt gives the votes).\n"
-                    "Set it when the estimate splits from one recording to the next.",
-                    "spatial_scale: 1-4 で 6 / 12 / 24 / 48 px。検出のしきい値も決める (threshold_scaling x 5 x spatial_scale)。\n"
-                    "0 はデータから推定 (いちばん強い 50 個の塊がいちばん強く出る大きさの多数決。run.txt に票)。\n"
-                    "記録ごとに推定が割れるときは決めて入れる");
+                tip("spatial_scale: 1-4 = 6 / 12 / 24 / 48 px; 0 = estimated from the data. It also sets the detection's "
+                    "threshold (the larger, the stricter).",
+                    "spatial_scale: 1-4 で 6 / 12 / 24 / 48 px、0 はデータから推定。検出のしきい値も決めます "
+            "(大きいほど厳しい)。");
                 ImGui::EndDisabled();
             }
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::InputDouble("min_size [µm]", &ro_.minDiameterUm, 0, 0, ro_.minDiameterUm > 0 ? "%.1f" : "off");
             ro_.minDiameterUm = std::max(0.0, ro_.minDiameterUm);
-            tip("min_size: marks ROIs smaller than this soma diameter (from pixel area) as Not a cell after Run (does not delete; 0 = disabled).\n"
-                "Original classifier predictions are preserved in iscell_classifier.npy.",
-                "min_size: 細胞体の大きさ (面積からの直径) がこれより小さい ROI を、Run の後に Not a cell にする (消さない。0 で何もしない)。\n"
-                "分類器の判定は iscell_classifier.npy に残る");
+            tip("min_size: after Run, ROIs with a smaller soma diameter become Not a cell (not deleted; 0 = off).",
+                "min_size: 細胞体の直径がこれより小さい ROI を、Run の後に Not a cell にします (消しません。0 でオフ)。");
             ImGui::SameLine();
             ImGui::EndDisabled();
             ImGui::BeginDisabled(busy || plane_ < 0 || !(ro_.minDiameterUm > 0));
@@ -1813,13 +2119,15 @@ private:
                 tip("threshold_scaling: higher values keep fewer, stronger ROIs", "threshold_scaling: 大きいほど少なく、強い ROI だけ");
                 ImGui::EndDisabled();
             }
-            ImGui::SetNextItemWidth(120 * scale_);
-            ImGui::InputDouble("max_overlap", &ro_.detect.maxOverlap, 0, 0, "%.2f");
-            if (somaOnly)
-                tip("max_overlap: maximum overlapping pixel fraction per ROI (NeoSoma also suppresses near duplicates, with an upper limit of 0.5).",
-                    "max_overlap: ROI ごとの重複画素割合の上限です（NeoSoma は重複候補を除くため、最大でも 0.5）。");
-            else
-                tip("max_overlap: discard ROIs whose overlapping pixel fraction exceeds this value", "max_overlap: ほかと重なる画素がこの割合を超える ROI は捨てる");
+            if (!maxDetector) {
+                ImGui::SetNextItemWidth(120 * scale_);
+                ImGui::InputDouble("max_overlap", &ro_.detect.maxOverlap, 0, 0, "%.2f");
+                if (somaOnly)
+                    tip("max_overlap: maximum overlapping pixel fraction per ROI (NeoSoma also suppresses near duplicates, with an upper limit of 0.5).",
+                        "max_overlap: ROI ごとの重複画素割合の上限です（NeoSoma は重複候補を除くため、最大でも 0.5）。");
+                else
+                    tip("max_overlap: discard ROIs whose overlapping pixel fraction exceeds this value", "max_overlap: ほかと重なる画素がこの割合を超える ROI は捨てる");
+            }
             if (!cnn) {
                 ImGui::SetNextItemWidth(120 * scale_);
                 if (ImGui::InputInt("high_pass", &ro_.detect.highpassTime)) ro_.detect.highpassTime = std::max(1, ro_.detect.highpassTime);
@@ -1827,8 +2135,10 @@ private:
                     tip("NeoSoma: centred temporal baseline window in bins (at least eight decay times); used only for detection.",
                         "NeoSoma: 検出時だけ、時間方向の中心化移動平均を引く窓のビン数（少なくとも tau の約 8 倍）です。");
                 else
-                    tip("high_pass: temporal high-pass filter (subtracts the mean of each run of this many bins; below 10, as suite2p, the bins smoothed by a Gaussian of this many bins (sigma): for one-photon recordings)",
-                        "high_pass: 時間方向の高域通過 (この数のビンごとの平均を引く。10 未満では suite2p と同じく、この数のビンを σ とするガウスで平滑化したものを引く: 1-photon の記録向け)");
+                    tip("high_pass: temporal high-pass in bins (subtracts a running mean). Below 10, a Gaussian of this sigma "
+                        "instead, for one-photon recordings.",
+                        "high_pass: 時間方向の高域通過 (このビン数の移動平均を引く)。10 未満では、この σ "
+            "のガウスで平滑化したものを引きます (1-photon 向け)。");
                 ImGui::SetNextItemWidth(120 * scale_);
                 ImGui::InputInt("spatial_hp_detect", &ro_.detect.highpassNeuropil);
                 if (somaOnly)
@@ -1852,25 +2162,21 @@ private:
                 if (somaOnly)
                     tip("NeoSoma always keeps a connected foreground; checked: 4-connected instead of 8-connected.",
                         "NeoSoma は常に連結した前景を使います。チェックすると 8 近傍ではなく 4 近傍で連結します。");
-                else tip("connected: keep only pixels 4-connected to the peak-lambda pixel (suite2p's get_connected).\n"
-                    "In suite2p this applies only when sparse_mode is off (so not with its sparse_mode default); here it runs after detection.",
-                    "connected: ROI を、λ が最大の画素とつながった部分だけにする (4 近傍、suite2p の get_connected)。\n"
-                    "suite2p は sparse_mode を切ったときだけ使い、既定の sparse_mode では効いていない。ここでは検出の後に使う");
+                else tip("connected: keep only the pixels 4-connected to the ROI's strongest pixel (suite2p's get_connected), "
+                    "after detection.",
+                    "connected: ROI を、λ が最大の画素とつながった部分だけにします (4 近傍、suite2p の "
+            "get_connected)。検出の後に使います。");
                 const bool noPca = !neo2p::usesSuite2p(ro_.detect.method) || !prepPath_.empty() || (presetFilters_ && ro_.preprocessing.filters.active());
                 bool denoise = ro_.denoise && !noPca;
                 ImGui::BeginDisabled(noPca);
                 if (ImGui::Checkbox("denoise", &denoise)) ro_.denoise = denoise;
-                tip("PCA-smooth the binned movie in 64 px blocks for Suite2p. In Hybrid this applies to the Suite2p branch only.\n"
-                    "Denoise is unavailable with LCCD and NeoSoma (NeoSoma has its own detection-only filters). It can reduce structured noise such as vertical stripes.",
-                    "Suite2p の検出前にビン動画を 64 px ごとに PCA で平滑化します。Hybrid では Suite2p 側だけに適用します。\n"
-                    "LCCD と NeoSoma では適用されません（NeoSoma は独自の検出用フィルタを使います）。縦縞のような構造的なノイズを減らせることがあります。");
+                tip("PCA-smooth the binned movie before Suite2p's detection; it can reduce structured noise such as stripes. "
+                    "Not used by LCCD or NeoSoma.",
+                    "Suite2p の検出前にビン動画を PCA "
+            "で平滑化します。縦縞のような構造的なノイズを減らせることがあります。LCCD と NeoSoma では使いません。");
                 ImGui::EndDisabled();
             }
-            ImGui::SetNextItemWidth(200 * scale_);
-            ImGui::InputInt4("margins [px]", ro_.margin);
-            for (int& m : ro_.margin) m = std::max(0, m);
-            tip("Edges excluded from detection: top, bottom, left, right (in Run pixels, i.e., after x binning; suite2p yrange/xrange). Takes max with motion-correction margin.",
-                "検出で除く縁: 上、下、左、右 (Run の画素で、x を 1/2 にしたらその後の画素。suite2p の yrange / xrange)。揺れ補正の縁と大きいほう");
+            marginSettings();
         }
         if (category("Extraction")) {
             ImGui::SetNextItemWidth(120 * scale_);
@@ -1898,7 +2204,7 @@ private:
             const bool cnnDetector = ro_.detect.method == neo2p::DetectMethod::NeoSomaCnn;
             const bool custom = !classifier_.empty() && classifier_ != neo2p::kBuiltinClassifier && !neo2p::detectorClassifier(classifier_);
             const char* preview = custom ? "Custom JSON" : classifier_.empty() ? "Off" :
-                                  classifier_ == neo2p::kCnnClassifier ? "neoSoma CNN (beta)" :
+                                  classifier_ == neo2p::kCnnClassifier ? "neoSoma CNN 1.0 Light" :
                                   classifier_ == neo2p::kSomaClassifier ? "neoSoma (Neurofinder, beta)" : "Suite2p (built-in)";
             ImGui::SetNextItemWidth(220 * scale_);
             if (ImGui::BeginCombo("Classifier", preview)) {
@@ -1913,7 +2219,7 @@ private:
                 ImGui::EndDisabled();
                 if (somaDetector) somaClassifierTip();
                 ImGui::BeginDisabled(!cnnDetector);
-                if (ImGui::Selectable("neoSoma CNN (beta)", classifier_ == neo2p::kCnnClassifier)) setCnnClassifier(true);
+                if (ImGui::Selectable("neoSoma CNN 1.0 Light", classifier_ == neo2p::kCnnClassifier)) setCnnClassifier(true);
                 ImGui::EndDisabled();
                 if (cnnDetector) cnnClassifierTip();
                 if (ImGui::Selectable("Custom JSON...", custom)) chooseFile(classifier_, L"json\0*.json\0");
@@ -1934,12 +2240,10 @@ private:
             ImGui::BeginDisabled(planes_.empty());
             if (ImGui::SmallButton("Make classifier from this run")) makeClassifier();
             ImGui::EndDisabled();
-            tip("Fit a classifier to every plane's ROIs of this output as they are labelled now (Cell / Not a cell, after your curation), from skew, compact, npix_norm and snr, as suite2p fits its own.\n"
-                "Written as neo2p_classifier.json in the output folder and put in the box above. Needs 200 ROIs or more, and 10 or more of each label.\n"
-                "To make it the default, copy it beside the executable or into ~/.neo2p.",
-                "この出力の全部の plane の ROI と、いまのラベル (Cell / Not a cell、手で直した後のもの) に分類器を当てはめる (skew、compact、npix_norm、snr から。suite2p が自分の分類器を作るのと同じ計算)。\n"
-                "出力のフォルダに neo2p_classifier.json として書き、上の欄に入れる。ROI が 200 個以上、どちらのラベルも 10 個以上要る。\n"
-                "既定にするには、exe の隣か ~/.neo2p にコピーする");
+            tip("Fit a classifier to this output's ROIs as labelled now, as suite2p does. Needs 200 ROIs and 10 of each "
+                "label. Saved as neo2p_classifier.json in the output folder.",
+                "この出力の ROI と今のラベルから、suite2p と同じ計算で分類器を作ります。ROI 200 個以上、各ラベル 10 "
+            "個以上が必要です。出力フォルダの neo2p_classifier.json に保存します。");
             if (!clsNote_.empty()) ImGui::TextWrapped("%s", clsNote_.c_str());
             ImGui::BeginDisabled(planes_.empty() || job_.joinable());
             if (ImGui::SmallButton("Make NeoProb classifier")) makeRichClassifier();
@@ -1961,22 +2265,24 @@ private:
             if (!richNote_.empty()) ImGui::TextWrapped("%s", richNote_.c_str());
         }
         if (category("Output")) {
+            ImGui::BeginDisabled(addedCount() > 0);
             ImGui::SetNextItemWidth(-60 * scale_);
             if (inputText("##out", outDir_)) outputEdited_ = true;
             if (outputEdited_ && ImGui::IsItemDeactivatedAfterEdit()) { outputEdited_ = false; loadPlanes(); }
-            tip("save_path: per plane<k>, writes F.npy, Fneu.npy, spks.npy, iscell.npy, stat.npy (suite2p format), stat.json, meanImg/maxImg.npy, and ops.json\n"
-                "(checking data.bin (suite2p) also writes registered frames to data.bin).",
-                "save_path: plane<k> ごとに F.npy、Fneu.npy、spks.npy、iscell.npy、stat.npy (suite2p と同じ形)、stat.json、meanImg / maxImg.npy、ops.json\n"
-                "(data.bin (suite2p) を選ぶと、揺れ補正したフレームの data.bin も)");
+            tip("save_path: each plane<k> gets F, Fneu, spks, iscell and stat in suite2p's format, plus stat.json, the "
+                "images and ops.json.",
+                "save_path: plane<k> ごとに F、Fneu、spks、iscell、stat を suite2p の形式で、さらに "
+            "stat.json、画像、ops.json を書きます。");
             ImGui::SameLine();
             if (ImGui::SmallButton("...##out") && chooseFolder(outDir_)) loadPlanes();
+            ImGui::EndDisabled();
             ImGui::Checkbox("keep binned.npy", &ro_.keepBinned);
             ImGui::SameLine();
             ImGui::Checkbox("data.bin (suite2p)", &ro_.writeBin);
-            tip("plane<k>\\data.bin: registered int16 frames (with AD zero subtracted, after x binning). Compatible with suite2p's registered binary\n"
-                "(reg_file in ops), allowing playback or custom ROI trace extraction in suite2p GUI. Size: Ly x Lx x 2 bytes per frame.",
-                "plane<k>\\data.bin: 揺れ補正したフレームを int16 で (AD のゼロを引いた値、x のビンの後)。suite2p の registered binary\n"
-                "(ops の reg_file) なので、suite2p の GUI で動画を見たり、描いた ROI の時系列を出したりできる。1 フレーム Ly x Lx x 2 バイト");
+            tip("Also write the registered frames as plane<k>\\data.bin (int16), suite2p's registered binary. Size: Ly x "
+                "Lx x 2 bytes per frame.",
+                "揺れ補正したフレームを plane<k>\\data.bin (int16、suite2p の registered binary) にも書きます。1 "
+            "フレーム Ly x Lx x 2 バイト。");
         }
         categoryEnd();  // the last category's box
         ImGui::EndDisabled();
@@ -1990,13 +2296,17 @@ private:
             else if(scanPlanReady()&&scanPlan_->plan.options.filters.active()&&scanPlan_->plan.options.filters.deepcad.enabled&&scanPlan_->plan.options.filters.deepcad.device=="cpu")
                 ImGui::TextWrapped("%s",gui::scanText(neo2p::preprocess::deepCadCpuWarning(),"警告: CPU で DeepCAD を実行します。学習は非常に遅く、推論にも長時間かかる場合があります。"));
             ImGui::BeginDisabled(!sessionErr_.empty()||!prepErr_.empty()||!scanPlanReady()||!deviceOk);  // the recordings ticked cannot be joined
-            drawFsWarning(fsMissing());  // beside Run too: fs is far above
+            drawFsWarning(fsMissing(), neo2p::frameRateNote(ro_.fs, info_.fs, info_.fsFrom), ratesDifferText());  // beside Run too: fs is far above
             {  // Run in the accent's colour (brighter), a separator before what works on a result there
                 const ImVec4 ac = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ac.x, ac.y, ac.z, 0.70f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(ac.x, ac.y, ac.z, 0.85f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(ac.x, ac.y, ac.z, 1.f));
-                ImGui::BeginDisabled(!deviceOk);
+                if (const std::string few = maxBinsShort(ro_); !few.empty()) problemText(few);
+                if (addedCount())
+                    ImGui::TextWrapped("%s", gui::scanText("Cell labels and Re-deconvolve apply only to saved ROIs.",
+                                                           "Cell の変更と Re-deconvolve は保存済みの ROI だけに適用されます。"));
+                ImGui::BeginDisabled(!deviceOk || !areaStatus().error.empty() || addedCount() > 0);
                 if (ImGui::Button("Run", ImVec2(-1, ImGui::GetFrameHeight() * 1.3f))) startRun(ro_);
                 ImGui::EndDisabled();
                 ImGui::PopStyleColor(3);
@@ -2004,6 +2314,7 @@ private:
             tip("Registration -> single-pass binning -> detection -> traces (re-reads per plane) -> OASIS -> classifier",
                 "揺れ補正 (Registration) → 1 回の読みでビン → 検出 → 時系列 (plane ごとにもう一度読む) → OASIS → 分類器");
             runWaitNote();
+            pixelSizeNote(true);
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
@@ -2012,25 +2323,23 @@ private:
             ImGui::EndDisabled();
             tip("Recompute spks for every plane in the output using this tau (keeps detected ROIs and raw traces; takes a few seconds)",
                 "出力のすべての plane の spks を、この tau で作り直す (検出と時系列はそのまま。数秒)");
-            if (ro_.detect.method != neo2p::DetectMethod::NeoSomaCnn) {
+            if (!neo2p::fixedDetection(ro_.detect.method)) {
                 // The settings from the result open on the right, then Run again
-                ImGui::BeginDisabled(plane_ < 0 || !sessionErr_.empty() || !scanPlanReady() || (scanPlanReady() && scanPlan_->plan.options.filters.active()) || (presetFilters_ && ro_.preprocessing.filters.active()));
+                ImGui::BeginDisabled(plane_ < 0 || addedCount() > 0 || otherReading_ || !sessionErr_.empty() || !areaStatus().error.empty() || !scanPlanReady() || (scanPlanReady() && scanPlan_->plan.options.filters.active()) || (presetFilters_ && ro_.preprocessing.filters.active()));
                 if (ImGui::Button("Auto-optimize and re-run (beta)##autoopt", ImVec2(-1, 0))) autoOptimizeRun();
                 ImGui::EndDisabled();
-                tip("Estimate tau and size from the selected ROIs or cells. Tune the selected detector on one plane's bins,\n"
-                    "then run all selected planes with the winning settings. Hybrid tunes both detectors.\n"
-                    "NeoSoma keeps the chosen outer diameter and tunes its Z threshold.",
-                    "選択 ROI または細胞から tau とサイズを推定し、1 面のビン動画で選択中の検出器を最適化します。\n"
-                    "Hybrid は両方の検出器を最適化します。採用設定で選択した全平面を実行します。\n"
-                    "NeoSoma は指定した細胞体外径を維持し、Z 閾値を最適化します。");
+                tip("Estimate tau and size from the selected ROIs or cells, tune the detector on one plane, then run all "
+                    "selected planes with the best settings.",
+                    "選択した ROI または細胞から tau とサイズを推定し、1 "
+            "面で検出器を最適化してから、その設定で選択した全平面を実行します。");
                 if (scanPlanReady() && scanPlan_->plan.options.filters.active()) ImGui::TextWrapped("%s",gui::scanText("Auto-optimize searches unfiltered bins (including PCA). Clear the filter preset first.","Auto-optimize はフィルタなしのビン（PCAを含む）を探索します。先にフィルタ設定を解除してください。"));
                 // The number of trials ("the rounds should be given"), typed or by - / + (a drag was not plain)
                 ImGui::InputInt("trials (0: all)##opttrials", &ro_.optimizeTrials);
                 ro_.optimizeTrials = std::clamp(ro_.optimizeTrials, 0, 30);
-                tip("Auto-optimize: at most this many detection trials per detector, the current settings first (0: all, up to 7 for NeoSoma, 12 to 15 otherwise).\n"
-                    "Each trial is one detection on the plane's bins (at most 1000 of them, from the middle of the run).",
-                    "Auto-optimize: 検出器ごとの試行の数の上限 (今の設定から。0: すべて、NeoSoma は最大 7 回、その他は 12-15 回)。\n"
-                    "1 回の試行は、その面のビン (中ほどの最大 1000 個) での検出 1 回。");
+                tip("Auto-optimize: the most detection trials per detector (0: all, up to 7 for NeoSoma, 12 to 15 "
+                    "otherwise). Each trial is one detection on one plane.",
+                    "Auto-optimize: 検出器ごとの試行回数の上限 (0: すべて、NeoSoma は最大 7 回、その他は 12-15 回)。1 "
+            "回の試行は 1 面での検出 1 回です。");
             }
             ImGui::EndDisabled();
         } else if (job_.joinable()) {
@@ -2200,7 +2509,7 @@ private:
         neo2p::preprocess::Options p;nlohmann::json identity;
         if(!neo2p::preprocess::readPreviewPreset(fs::u8path(file),p,identity,prepErr_))return;
         std::vector<neo2p::Member> members;
-        if(!neo2p::openSession(session_,0,members,prepErr_))return;
+        if(!neo2p::openSession(session_,0,members,prepErr_,false,true))return;
         try{
             if(identity!=neo2p::preprocess::previewPresetIdentity(members)){prepErr_="Settings recording identity differs";return;}
             prepPath_=file;const auto j=neo2p::preprocess::settings(p,"");
@@ -2229,13 +2538,46 @@ private:
     bool fsMissing() const { return sessionErr_.empty() && !info_.planes.empty() && !(ro_.fs > 0) && !(info_.fs > 0); }
     static constexpr ImVec4 kNoFs=gui::problemColor;
     static constexpr const char* kNoFsText = "No frame rate in the recording: enter fs [Hz] (Main) before Run";
+    // A session's recordings of several frame rates: which, in the window's language ("": not so)
+    std::string ratesDifferText() const {
+        if (info_.ratesDiffer.empty() || !gui::japaneseTooltips()) return info_.ratesDiffer;
+        const auto one = [&](int k) { return info_.rateNames[k] + fmt(" (%.3f Hz", info_.rates[k]) + (info_.ratesFrom[k].empty() ? "" : "、" + info_.ratesFrom[k]) + ")"; };
+        return one(1) + " と " + one(0) + " のフレームレートが違います" + (info_.ratesFrom[0].empty() ? "" : " (値の出どころが別)");
+    }
+    std::string noFsText() const {
+        if (info_.ratesDiffer.empty()) return kNoFsText;
+        return ratesDifferText() + gui::scanText(": enter one fs [Hz] for all (Main) before Run", "。Run の前に、全部の記録に使う fs [Hz] を Main に入力してください。");
+    }
     // Keep both warning slots at the same height after fs is entered, so
     // neither the remaining controls nor Run move underneath the pointer.
-    static void drawFsWarning(bool missing) {
-        if (missing) {
+    static void drawFsWarning(bool missing, const std::string& differs, const std::string& apart) {
+        if (!apart.empty()) {  // a session's recordings of several frame rates
+            ImGui::TextColored(kNoFs, "%s", missing ? gui::scanText("Frame rates differ: enter fs [Hz] (Main)","記録のフレームレートが不一致: Main の fs [Hz] を入力")
+                                                    : gui::scanText("The recordings' frame rates differ","記録どうしのフレームレートが違います"));
+            tip(apart);
+        } else if (missing) {
             ImGui::TextColored(kNoFs, "%s", gui::scanText("No frame rate: enter fs [Hz] (Main)","フレームレートなし: Main の fs [Hz] を入力"));
             gui::scanTip(kNoFsText,"記録にフレームレートがありません。Run の前に Main の fs [Hz] を入力してください。");
+        } else if (!differs.empty()) {
+            ImGui::TextColored(kNoFs, "%s", gui::scanText("fs differs from the TIFF's own","fs が TIFF の値と違います"));
+            tip(differs);
         } else ImGui::Dummy(ImVec2(0,ImGui::GetTextLineHeight()));
+    }
+    static void problemText(const std::string& text) {
+        ImGui::PushStyleColor(ImGuiCol_Text, gui::problemColor);
+        ImGui::TextWrapped("%s", text.c_str());
+        ImGui::PopStyleColor();
+    }
+    double runFs(const s2p::RunOptions& o) const { return o.fs > 0 ? o.fs : info_.fs; }
+    // The bins the detection will have, in Quick config and in Detection
+    void detectionBins(neo2p::DetectMethod method, int nbinned, double tau, double rate, int given) const {
+        const int b = neo2p::detectionBinSize(method, info_.T, nbinned, tau, rate, given);
+        ImGui::Text("Detection: %d frames/bin, %d bins", b, neo2p::binCount(info_.T, nbinned, b));
+    }
+    // Max without the bins it needs ("": enough, or another detector): said beside Run, which does not start (startRun)
+    std::string maxBinsShort(const s2p::RunOptions& o) const {
+        if (!neo2p::usesMax(o.detect.method) || !sessionErr_.empty()) return "";
+        return neo2p::maxBinsProblem(info_.T, o.nbinned, runFs(o), gui::japaneseTooltips());
     }
     struct ScanPlanJob {
         std::thread thread;std::atomic<bool> cancel{false},done{false};
@@ -2261,6 +2603,8 @@ private:
                 why=fmt(gui::scanText("Waiting: scan check before Run, scan direction %d / %d recordings (%.0f s)...","待機中: Run 前の走査確認、走査方向 %d / %d 記録 (%.0f 秒)..."),k,n,s);
             else why=fmt(gui::scanText("Waiting: scan check before Run, calibrating the scan correction of %d recordings (%.0f s)...","待機中: Run 前の走査確認、%d 記録の走査補正を校正中 (%.0f 秒)..."),n,s);
         }
+        else if(!areaStatus().error.empty())
+            why=gui::scanText("Cannot run: ","実行できません: ")+areaStatus().error+gui::scanText(". Change margins [px] (Detection) or the area.","。Detection の margins [px] か、検出の領域を変えてください。");
         if(why.empty())return;
         const ImGuiContext& g=*ImGui::GetCurrentContext();  // full strength, though Run's disabled block is around it
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha,g.DisabledStackSize>0?g.DisabledAlphaBackup:ImGui::GetStyle().Alpha);
@@ -2355,7 +2699,9 @@ private:
         const auto expected=prep.value("scan_preview",nlohmann::json::array());
         if(actual.is_array()&&!actual.empty()){
             ImGui::SeparatorText(gui::scanText("Actual (last result)","実際の値（前回結果）"));
-            gui::scanTip("Recorded scan values actually used for the last displayed plane result, from its ops.json. These can belong to a different member selection than the current plan.","表示中の前回 plane 結果に実際に適用した走査値です。その ops.json から表示するため、現在選択している記録の予定値とは別の場合があります。");
+            gui::scanTip("The scan values used for the last displayed plane result (from its ops.json). They can belong to "
+                "another member selection than the current plan.","表示中の前回 plane 結果に使った走査値です (その ops.json "
+                    "から)。現在の選択の予定値とは別の場合があります。");
             bool anyMismatch=false;
             if(expected.is_array()&&!expected.empty()){
                 anyMismatch=expected.size()!=actual.size();
@@ -2364,7 +2710,8 @@ private:
             }
             if(anyMismatch){
                 ImGui::TextColored(ImVec4(1,.36f,.25f,1),"%s",gui::scanText("WARNING: actual values differ from pre-run plan","警告: 実行前と実際の値が違います"));
-                gui::scanTip("One or more recorded member values differ from the plan displayed before this Run. Compare the recorded values below; the actual values are authoritative for this result.","この Run の実行前に表示した予定値と、実際に記録された値が一部異なります。以下の値を比較してください。この結果では実際の値が正です。");
+                gui::scanTip("Some recorded values differ from the plan shown before this Run. The actual values below are the ones "
+                    "this result used.","一部の記録値が、この Run の前に表示した予定値と異なります。この結果に使われたのは下の実際の値です。");
             }
             ImGui::PushID("actual_scan");
             gui::drawScanSummary(actual);
@@ -2379,10 +2726,12 @@ private:
                     const bool equal=haveExpected&&neo2p::preprocess::sameScanValues(expected[i],e);
                     if(haveExpected&&!equal){
                         ImGui::TextColored(ImVec4(1,.36f,.25f,1),"%s",gui::scanText("DIFFERS from displayed plan","実行前の表示と異なる"));
-                        gui::scanTip("This member's saved status, geometry, origin or correction values differ from the recorded pre-run plan. Expand Recorded pre-run values to compare; the actual values are those used.","この記録の保存済み判定・走査形状・出どころ・補正値などが実行前の予定値と異なります。「保存された実行前の値」を開いて比較できます。実際の値が適用値です。");
+                        gui::scanTip("This member's saved values differ from the pre-run plan. Expand Recorded pre-run values to compare; the "
+                            "actual values were used.","この記録の保存値は実行前の予定値と異なります。「保存された実行前の値」を開くと比較できます。使われたのは実際の値です。");
                     }else if(equal){
                         ImGui::TextColored(ImVec4(.44f,.9f,.6f,1),"%s",gui::scanText("Matches pre-run plan","実行前と一致"));
-                        gui::scanTip("This member's recorded status, geometry, origin and correction values match the pre-run plan. This confirms matching settings/values, not independently verified physical accuracy.","この記録の判定・走査形状・出どころ・補正値などが実行前の予定値と一致しています。表示した値との一致の確認であり、物理的な精度を独立に検証した意味ではありません。");
+                        gui::scanTip("This member's recorded values match the pre-run plan. That confirms the settings, not their physical "
+                            "accuracy.","この記録の値は実行前の予定値と一致しています。設定の確認であり、物理的な精度の検証ではありません。");
                     }
                     gui::drawScanValues(e);
                     if(haveExpected&&!equal&&ImGui::TreeNode(gui::scanText("Recorded pre-run values","保存された実行前の値"))){
@@ -2399,7 +2748,22 @@ private:
     }
     void startRun(s2p::RunOptions o, int optimizePlane = -1, double estimatedSize = 0) {
         if(historyViewing())return;
+        if(addedCount())return void(jobErr_=addedNoteText());  // (the run would replace the result they are drawn on)
         if(!scanPlanReady())return;
+        if(!areaStatus().error.empty())return void(jobErr_=areaStatus().error);  // before the recording is read, not after
+        // Before the scan's question, the calibration and the motion. The numbers are over Run already.
+        if(!maxBinsShort(o).empty())return void(jobErr_=gui::scanText("Run did not start: too few one-second bins for neoSoma CNN 1.0 Max.",
+                                                                      "Run を始めませんでした。neoSoma CNN 1.0 Max に必要なビンが足りません。"));
+        if(info_.T>0&&!neo2p::validateCnnBins(o.detect.method,info_.T,o.nbinned,o.tau,runFs(o),o.binSize,jobErr_))return;
+        // Cellpose-SAM's model: the file given or the downloaded one; else the download, once it has been agreed to.
+        if(neo2p::usesCellpose(o.detect.method)){
+            const bool agreed=std::exchange(cellposeAgreed_,false);
+            o.detect.cellposeDownload=false;
+            if(o.detect.cellposeModel.empty()&&cellposeStatus(true).found!=neo2p::cellpose::Found::Ready){
+                if(!agreed){cellposePending_=std::make_unique<PendingRun>(PendingRun{o,optimizePlane,estimatedSize});return;}
+                o.detect.cellposeDownload=true;
+            }
+        }
         auto& p=scanPlan_->plan;
         const auto& filters=presetFilters_?o.preprocessing.filters:p.options.filters;
         if(!neo2p::preprocess::validateDeepCadSelection(filters.deepcad,filters.active(),jobErr_))return;
@@ -2416,7 +2780,7 @@ private:
         prog_.clearStages(), clearRunLog();
         cancel_ = false;
         autoRunOptions_.reset();
-        if (fsMissing()) return void(jobErr_ = kNoFsText);
+        if (fsMissing()) return void(jobErr_ = noFsText());
         o.planes.clear();
         for (size_t k = 0; k < planeOn_.size(); ++k)
             if (planeOn_[k]) o.planes.push_back(int(k));
@@ -2447,7 +2811,7 @@ private:
         }
         logOpenOnce_ = true;  // the stages seen as they go, the Log open as Run is pressed 
         const int xb = xbin_;
-        job_ = gui::jobThread("Extraction", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, o, mc, out, xb, optimizePlane, paths = session_, dir = outDir_, preset=prepPath_, fsHz=info_.fs,
+        job_ = gui::jobThread("Extraction", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, o, mc, out, xb, optimizePlane, paths = session_, dir = outDir_, preset=prepPath_, fsHz=info_.fs, fsFrom=info_.fsFrom,
                 scanMembers=std::move(scanMembers),preflight=std::move(preflight),expected=std::move(expected),hasPreset,newCorrection]() mutable {
             std::string report, err;
             auto src = std::make_shared<s2p::Source>();
@@ -2462,7 +2826,7 @@ private:
             o.preprocessing=std::move(preflight);o.preprocessing.scanPreview=expected;
             if(!hasPreset&&corrected){
                 const auto& r=*scanMembers->front().r;
-                src->rawMembers=scanMembers;src->xbin=xb;src->fs=fsHz;src->T=scanMembers->back().t0+scanMembers->back().r->T;
+                src->rawMembers=scanMembers;src->xbin=xb;src->fs=fsHz;src->fsFrom=fsFrom;src->T=scanMembers->back().t0+scanMembers->back().r->T;
                 // Auto: the current result's table when measured with these settings and scan values, else measured
                 // (Auto measured again every time on this path)
                 o.rawMotion=mc.mode==s2pview::Motion::kNone?s2p::RunOptions::RawMotion::None:
@@ -2496,7 +2860,7 @@ private:
                 if (ok&&identity!=neo2p::preprocess::previewPresetIdentity(*members))ok=false,err="Settings recording identity differs";
                 if (!ok&&err.empty()) err="Settings require their original recording";
                 if (ok) {
-                    src->rawMembers=members;src->xbin=xb;src->fs=fsHz;src->T=members->back().t0+members->back().r->T;
+                    src->rawMembers=members;src->xbin=xb;src->fs=fsHz;src->fsFrom=fsFrom;src->T=members->back().t0+members->back().r->T;
                     o.denoise=false;o.rawMotion=o.preprocessing.sessionPreset&&o.preprocessing.sessionMotionMeasure?s2p::RunOptions::RawMotion::Measure:o.preprocessing.motionFile.empty()?s2p::RunOptions::RawMotion::None:s2p::RunOptions::RawMotion::File;
                     if(newCorrection){
                         if(o.rawMotion==s2p::RunOptions::RawMotion::File){
@@ -2531,6 +2895,7 @@ private:
         job_.join();
         jobDone_ = false;
         log_ = jobReport_, jobErr_ = jobResult_;
+        if (jobKind_ == kRun && !jobErr_.empty() && !cancel_) errorlog::write("neo2p-view", "ERROR extraction: " + jobErr_);
         if (jobKind_ == kRun) ++resultRevision_;  // the scan plan again with the new result's calibration
         if (jobKind_ == kRun) {  // the stages' times kept with the run's log
             runStages_ = prog_.stages(), runEnd_ = prog_.elapsed(), logOpenOnce_ = true;
@@ -2608,12 +2973,7 @@ private:
             }
             previewMeans_.clear();
         } else {
-            stopMeasures();
-            pd_ = std::move(added_);
-            dirty_ = true;
-            if (jobErr_.empty() && !pd_.stat.empty()) select_.click(int(pd_.stat.size()) - 1, rows_);
-            scrollTo_ = select_.active;
-            updateStd();
+            finishAdded();
         }
     }
 
@@ -2621,6 +2981,8 @@ private:
     // adopt: a session's result opened (its recordings taken from its filelist); false after the ticks changed: the
     // recordings ticked stay.
     void loadPlanes(bool adopt = true) {
+        if (addedCount()) return void(addErr_ = addedNoteText());
+        addErr_.clear();
         if (!historyViewing()) historyDirty_ = true;
         labelsValid_ = false;
         stopMeasures();
@@ -2629,10 +2991,13 @@ private:
         const fs::path wanted = !project_ ? fs::path() : plane_ >= 0 && plane_ < int(planes_.size()) ? planes_[size_t(plane_)] : projectPlane_;
         planes_.clear(), planeRuns_.clear(), plane_ = -1, pd_ = s2p::PlaneData{}, dirty_ = true;
         tauText_.clear(), tauEst_ = 0;
-        select_.clear();
+        select_.clear(), selects_.clear(), list_.reset({}), planesErr_.clear();
         std::error_code ec;
-        if(historyViewing()&&!selectedEntry_.value("results_complete",false))return;
         const fs::path out = resultRoot();
+        if (historyViewing() && !selectedEntry_.value("results_complete", false)) {
+            postLink_.show(session_, out, {});  // don't silently open the current result in Post-process
+            return;
+        }
         if (project_) {  // suite2p's files read (the first time, and again where suite2p changed them since)
             std::string report;
             projectErr_.clear(), movieFor_ = -2;
@@ -2647,6 +3012,8 @@ private:
         for (int k = 0; k < 64; ++k)
             if (neo2p::runPathExists(out / fs::u8path(fmt("plane%d", k)) / "ops.json", ec)) planes_.push_back(out / fs::u8path(fmt("plane%d", k)));
         for (const auto& dir : planes_) planeRuns_.push_back(s2p::planeRunRef(dir));
+        slots_ = std::vector<planeslots::Slot>(planes_.size()), staleTiles();
+        selects_.assign(planes_.size(), {}), planeHidden_.assign(planes_.size(), 0);
         // A session's result (its ops.json's filelist): those recordings, so adding a ROI reads the frames it was made of
         const std::vector<fs::path> files = s2pview::sessionFiles(out);
         if (adopt && !historyViewing() && !files.empty() && !sameFiles(files, session_)) adoptSession(files);  // (the Source kept when only the spelling differs)
@@ -2657,7 +3024,22 @@ private:
             if (it != planes_.end()) first = int(it - planes_.begin());
             else projectErr_ = name + " could not be read; " + planes_[0].filename().u8string() + " is shown instead.";
         }
+        otherReading_ = false;
         if (!planes_.empty()) openPlane(first);
+        else if (!project_ && (historyViewing() || outDir_ != (info_.folder / fs::u8path(info_.outName)).u8string()))
+            postLink_.show(session_, out, {});
+        else postLink_.clear();
+    }
+    // The plane shown was made with the recording's pages taken as other slices and frames (before 2026-12-22)
+    bool otherReading_ = false;
+    void otherReadingNote() {
+        if (!otherReading_) return;
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .5f, .3f, 1));
+        ImGui::TextWrapped("%s", fmt(gui::scanText("This result was made with the recording read as other slices: its planes mix slices. The recording is "
+            "now %zu planes x %d frames. Run again (in another output folder to keep this one).",
+                                                   "この結果は記録を別のスライス数として読んだときのもので、平面に別のスライスが混ざっています。今の読み方は "
+            "%zu plane × %d フレームです。Run をやり直してください (残すなら別の出力フォルダに)。"), info_.planes.size(), info_.T).c_str());
+        ImGui::PopStyleColor();
     }
     void adoptSession(const std::vector<fs::path>& files) {
         s2pview::Info info;
@@ -2702,56 +3084,94 @@ private:
                                         d[2] > 0 ? IM_COL32(255, 220, 90, 255) : IM_COL32(120, 230, 210, 255));
                 dl->AddText(ImVec2(o.x + icon + 8 * scale_, at.y + (bh - ImGui::GetTextLineHeight()) / 2), ink, label);
             }
-            tip("Multi-D feature view (a floating window): every ROI as a point, by two principal components of its measures, by UMAP, by LDA, or by two measures chosen;\n"
-                "drag a range or draw a polygon on it to select or label its ROIs. Click again to close it.",
-                "Multi-D feature view (別の小さいウィンドウ): ROI を 1 点ずつ、特徴量の主成分 2 つ、UMAP、LDA、または選んだ特徴量 2 つで描く。\n"
-                "図の上で範囲や多角形を描いて、その ROI を選んだりラベルを付けたりできる。もう一度押すと閉じる");
+            tip("Multi-D feature view: every ROI as a point (PCA, UMAP, LDA or two measures). Drag a range or draw a "
+                "polygon to select or label ROIs.",
+                "Multi-D feature view: ROI を 1 点ずつ描きます (主成分、UMAP、LDA、または特徴量 2 "
+            "つ)。範囲や多角形を描いて ROI を選んだりラベルを付けたりできます。");
             return bottom;
     }
     void clearScatterRange() { scatterRange_ = scatterDrag_ = polyClosed_ = scatterRangeSelected_ = false, poly_.clear(); }
     // No ROI selected (the scatter plot's click on nothing, Esc, Clear range)
     void deselectAll() {
-        if (select_.chosen.empty() && select_.active < 0) return;
-        select_.clear(), dirty_ = true;
+        const auto all = joined();
+        if (all.chosen.empty() && all.active < 0) return;
+        setSelection({});
     }
     void openPlane(int k) {
+        const bool within = tilesShown() && plane_ >= 0;  // (All planes: from one tile to another, the zoom kept)
+        const bool moved = within && plane_ != k;         // (and the selection, the Multi-D feature view's plot and range, of every plane)
+        if (within) {
+            stopMeasures();
+            planeslots::Slot& from = slots_[size_t(plane_)];
+            if (plane_ == k) slots_ = std::vector<planeslots::Slot>(planes_.size()), staleTiles();  // (the result was changed: every plane again)
+            else if (labelsValid_) planeslots::put(from, std::move(pd_), planeStamp_);
+            else from = planeslots::Slot{}, from.state = planeslots::Slot::Failed, from.err = curErr_;
+            if (moved) selects_[size_t(plane_)] = std::move(select_), selects_[size_t(plane_)].active = -1;  // (the active ROI is the framed plane's)
+            else selects_.assign(planes_.size(), {});
+            staleTile(plane_), staleTile(k);
+            imgPolyPts_.clear(), movieFrame_.clear();  // (of the plane left)
+        }
         plane_ = k, dirty_ = true;
-        clearScatterRange();  // (in another plane's coordinates)
-        scatterView_.reset(), scatterPan_ = false;
-        pcaFor_ = -2, umap_.reset();  // (of the plane read before: the same number and count of ROIs need not be the same ROIs)
+        if (!moved) {
+            clearScatterRange();  // (in another plane's coordinates)
+            scatterView_.reset(), scatterPan_ = false;
+            pcaFor_ = -2, umap_.reset();  // (of the plane read before: the same number and count of ROIs need not be the same ROIs)
+        }
         tauText_.clear(), tauEst_ = 0;  // (it was the plane open before's)
         select_.clear();
+        if (moved) std::swap(select_, selects_[size_t(k)]);
         rows_.clear();
-        view_.reset();
+        if (!within) view_.reset();
         imageDown_ = imageDragged_ = imageAlt_ = imageChord_ = false;
         scrollTo_ = -1, junkSel_ = -1;
         clearWandCandidate();
         wandDemoResults_.clear();
         std::string err;
         stopMeasures();
-        if (!s2p::loadPlane(planes_[size_t(k)], pd_, err)) pd_ = s2p::PlaneData{}, curErr_ = err, labelsValid_ = false;
+        planeslots::Fresh fresh = planeslots::Kept;
+        if (!planeslots::take(slots_[size_t(k)], planes_[size_t(k)], pd_, planeStamp_, err, &fresh)) pd_ = s2p::PlaneData{}, curErr_ = err, labelsValid_ = false;
         else {
             labelsValid_ = pd_.iscell.size() == pd_.stat.size() * 2;
             curErr_ = labelsValid_ ? "" : "Invalid iscell.npy shape.";
             if (!labelsValid_) pd_ = s2p::PlaneData{};
         }
+        if (fresh != planeslots::Kept) pcaFor_ = -2, umap_.reset();
+        if (fresh == planeslots::OtherRois || !labelsValid_) select_.clear();  // (its numbers were of other ROIs)
+        if (select_.active < 0 && !select_.chosen.empty()) select_.active = *select_.chosen.begin();
+        listRois();
+        if (!project_) {
+            const auto& plane = planeRuns_[size_t(k)];
+            const auto id = labelsValid_ && pd_.ops.contains("run_id") && pd_.ops["run_id"].is_string()
+                ? pd_.ops["run_id"].get<std::string>() : plane.id.value_or("");
+            postLink_.show(session_, plane.dir.parent_path(), id);
+        }
+        otherReading_ = !project_ && pd_.ops.is_object() && !s2pview::samePageOrders(resultRoot(), pd_.ops, info_.pageOrders);
         updateStd();
         resetWandDefaults();
         applyWandDemo();
         // Offscreen-only demo hook (as NEO2P_WAND_DEMO; never writes): NEO2P_MOVIE_DEMO=<frame> shows the Movie playing from it.
         if (const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN"); off && *off && pd_.T > 0)
             if (const wchar_t* m = _wgetenv(L"NEO2P_MOVIE_DEMO"); m && *m)
-                bg_ = 6, movieT_ = std::clamp(int(std::wcstol(m, nullptr, 10)), 0, pd_.T - 1), moviePlaying_ = true, movieLast_ = 0, dirty_ = true;
-        // (the same, NEO2P_QUICK_DEMO=1: Quick config open)
+                bg_ = 6, playback_.frame = std::clamp(int(std::wcstol(m, nullptr, 10)), 0, pd_.T - 1), playback_.playing = true, playback_.last = 0, dirty_ = true;
+        // (the same, NEO2P_QUICK_DEMO=1: Quick config open; 1,<detector number>,<diameter>,<match 0|1>: with these)
         if (const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN"); off && *off && !quickOpen_)
-            if (const wchar_t* q = _wgetenv(L"NEO2P_QUICK_DEMO"); q && *q == L'1') openQuickConfig();
+            if (const wchar_t* q = _wgetenv(L"NEO2P_QUICK_DEMO"); q && *q == L'1') {
+                openQuickConfig();
+                int method = 0, match = 0;
+                float diameter = 0;
+                if (std::swscanf(q, L"1,%d,%f,%d", &method, &diameter, &match) == 3)
+                    quickMethod_ = std::clamp(method, 0, int(IM_ARRAYSIZE(kDetectorNames)) - 1), quickDiameter_ = diameter, quickCnnMatchDiameter_ = match != 0;
+            }
     }
     void pollMeasures() {
         if(!measuresThread_.joinable()||!measuresDone_.load())return;
         measuresThread_.join();
         if(!measuresCancel_.load()&&measuresError_.empty()) {
+            if(measuresSlot_>=0){slots_[size_t(measuresSlot_)].pd.stat=std::move(measuresResult_.stat);staleTile(measuresSlot_);pcaFor_=-2;umap_.reset();}
+            else {
             pd_.stat=std::move(measuresResult_.stat);
             dirty_=true;pcaFor_=-2;umap_.reset();
+            }
         }
         measuresResult_={};measuresDone_=false;
     }
@@ -2762,18 +3182,20 @@ private:
         }
         measuresResult_={};measuresDone_=false;measuresError_.clear();
     }
-    void startMeasures(bool advanced) {
+    // slot: All planes' other plane (slots_), -1 the one being curated
+    void startMeasures(bool advanced,int slot=-1) {
+        measuresSlot_=slot;const s2p::PlaneData* plane=slot<0?&pd_:&slots_[size_t(slot)].pd;
         measuresCancel_=false;measuresDone_=false;measuresAdvanced_=advanced;
         const auto classifier=richClassifier_?std::make_shared<neo2p::Classifier>(*richClassifier_):nullptr;
-        measuresThread_=std::thread([this,advanced,classifier] {
-            try {measuresResult_=s2p::calculateRoiMeasures(pd_,advanced,classifier.get(),&measuresCancel_);}
+        measuresThread_=std::thread([this,plane,advanced,classifier] {
+            try {measuresResult_=s2p::calculateRoiMeasures(*plane,advanced,classifier.get(),&measuresCancel_);}
             catch(const std::exception& e){measuresError_=e.what();}
             catch(...){measuresError_="Unknown calculation failure";}
             measuresDone_=true;
         });
     }
     void updateStd() {
-        scatterMeanTex_.release();
+        scatterMeanTex_.clear();
         invalidateTraceDisplay();
         hasStd_ = std::any_of(pd_.stdImg.begin(), pd_.stdImg.end(), [](float v) { return std::isfinite(v) && v != 0; });
         if (!hasStd_ && bg_ == 2) bg_ = 0;
@@ -2797,27 +3219,150 @@ private:
             wandSource_ = 0;
     }
     bool isCell(int i) const { return pd_.iscell[size_t(2 * i)] > 0.5; }
-    void setCell(int i, bool cell) {
-        if (pastRunAsked()) return;
-        if (!labelsValid_ || (job_.joinable() && jobKind_ != kSize)) return;
-        std::string err;
-        if (!s2p::setCellLabel(pd_, i, cell, err)) {
-            curErr_ = err;
-            return;
+    // ---- The ROIs the table and the Multi-D feature view show (plane_rois.h): the plane's, or in All planes every plane's
+    // read. A place is one's index in list_, of one plane alone its number; statAt .. roiName take places. The selection of
+    // the framed plane is select_, of the others selects_, by their own numbers; joined is all of it by places.
+    const s2p::PlaneData& planeOf(int k) const { return k == plane_ ? pd_ : slots_[size_t(k)].pd; }
+    void listRois() {
+        std::vector<int> counts(planes_.size(), 0);
+        for (int k = 0; k < int(counts.size()); ++k)
+            if (k == plane_ || tilesShown()) counts[size_t(k)] = int(planeOf(k).stat.size());
+        list_.reset(counts);
+    }
+    int placeHere(int roi) const { return list_.index(plane_, roi); }  // of the framed plane's ROI
+    const s2p::RoiStat& statAt(int i) const {
+        const auto r = list_.at(i);
+        return planeOf(r.plane).stat[size_t(r.roi)];
+    }
+    bool cellAt(int i) const {
+        const auto r = list_.at(i);
+        return planeOf(r.plane).iscell[size_t(2 * r.roi)] > 0.5;
+    }
+    double valueAt(int i, s2p::curation::Column column) const {
+        const auto r = list_.at(i);
+        const s2p::PlaneData& p = planeOf(r.plane);
+        return s2p::curation::value(p.stat, p.iscell, r.roi, column);
+    }
+    bool chosenAt(int i) const {
+        const auto r = list_.at(i);
+        return (r.plane == plane_ ? select_ : selects_[size_t(r.plane)]).has(r.roi);
+    }
+    std::string planeName(int k) const { return planes_[size_t(k)].filename().u8string(); }
+    std::string roiName(int i) const {
+        const auto r = list_.at(i);
+        return (tilesShown() ? planeName(r.plane) + " " : std::string()) + fmt("ROI %d", r.roi);
+    }
+    std::vector<const std::vector<s2p::RoiStat>*> listedStats() const {
+        std::vector<const std::vector<s2p::RoiStat>*> v;
+        for (int k = 0; k < list_.planes(); ++k)
+            if (list_.count(k)) v.push_back(&planeOf(k).stat);
+        return v;
+    }
+    s2p::curation::Selection joined() const {
+        std::vector<const s2p::curation::Selection*> v;
+        for (int k = 0; k < list_.planes(); ++k) v.push_back(k == plane_ ? &select_ : &selects_[size_t(k)]);
+        return planerois::join(list_, v);
+    }
+    bool noneSelected() const {
+        if (!select_.chosen.empty()) return false;
+        return std::all_of(selects_.begin(), selects_.end(), [](const auto& s) { return s.chosen.empty(); });
+    }
+    // The active ROI (the last one picked) is in the framed plane: picked in another, that one is framed from the next frame.
+    void setSelection(const s2p::curation::Selection& all) {
+        auto planes = planerois::split(list_, all);
+        for (int k = 0; k < int(planes.size()); ++k) {
+            if (k != plane_ && selects_[size_t(k)].chosen != planes[size_t(k)].chosen) staleTile(k);
+            (k == plane_ ? select_ : selects_[size_t(k)]) = std::move(planes[size_t(k)]);
         }
-        curErr_.clear();
+        const int p = list_.at(all.active).plane;
+        goPlane_ = p >= 0 && p != plane_ ? p : -1;
         dirty_ = true;
     }
-    // These ROIs the selection (the histogram's range; as the chat's select): the list on the tab that holds them.
+    bool labelsReady() const { return labelsValid_ || (tilesShown() && pd_.stat.empty()); }  // (a framed plane that cannot be read: the others' can)
+    bool planesReading() const {  // All planes: some not read yet
+        if (!tilesShown()) return false;
+        for (int k = 0; k < int(slots_.size()); ++k)
+            if (k != plane_ && slots_[size_t(k)].state == planeslots::Slot::Empty) return true;
+        return false;
+    }
+    // Planes edited, each by write(its data, its ROIs' numbers here, err) and so in its own folder. The others' files are
+    // checked before anything is written: if one no longer has the ROIs shown, nothing is.
+    template <class Write> bool editPlanes(const std::map<int, std::vector<int>>& rois, Write&& write) {
+        std::string failed, saved;
+        if (std::any_of(rois.begin(), rois.end(), [&](const auto& e) { return e.first != plane_; })) {
+            stopMeasures();
+            for (const auto& entry : rois) {
+                const int k = entry.first;
+                if (k == plane_) continue;
+                const auto fresh = planeslots::refresh(slots_[size_t(k)], planes_[size_t(k)]);
+                staleTile(k);
+                if (fresh != planeslots::Kept) pcaFor_ = -2, umap_.reset(), invalidateTraceDisplay();
+                if (fresh == planeslots::OtherRois || fresh == planeslots::Unreadable) selects_[size_t(k)].clear(), failed += (failed.empty() ? "" : ", ") + planeName(k);
+            }
+            listRois();
+            if (!failed.empty()) {
+                planesErr_ = "Nothing was saved: the files of " + failed + " have changed and were read again. Select the ROIs again.";
+                return false;
+            }
+        }
+        for (const auto& entry : rois) {
+            const int k = entry.first;
+            const std::vector<int>& which = entry.second;
+            std::string err;
+            bool ok = false;
+            if (k == plane_) {
+                const bool own = tilesShown() && planeslots::stampOf(planes_[size_t(k)]) == planeStamp_;
+                ok = write(pd_, which, err);
+                if (own) planeStamp_ = planeslots::stampOf(planes_[size_t(k)]);  // (these files are the ones pd_ is of)
+                dirty_ = true;
+            } else
+                ok = planeslots::edit(slots_[size_t(k)], planes_[size_t(k)], [&](s2p::PlaneData& p, std::string& e) { return write(p, which, e); }, err);
+            if (ok) saved += (saved.empty() ? "" : ", ") + planeName(k);
+            else failed += (failed.empty() ? "" : "; ") + (tilesShown() ? planeName(k) + ": " : std::string()) + err;
+        }
+        listRois();
+        if (!tilesShown()) curErr_ = failed;
+        else {
+            planesErr_ = failed.empty() ? "" : "Not saved: " + failed + (saved.empty() ? "" : " (saved: " + saved + ")");
+            if (labelsValid_ && failed.empty()) curErr_.clear();
+        }
+        return failed.empty();
+    }
+    void setCell(int i, bool cell) {
+        if (pastRunAsked()) return;
+        if (!labelsReady() || (job_.joinable() && jobKind_ != kSize)) return;
+        editPlanes(planerois::byPlane(list_, {i}), [&](s2p::PlaneData& p, const std::vector<int>& rois, std::string& err) {
+            return s2p::setCellLabel(p, rois.front(), cell, err);
+        });
+    }
+    // A label or score rule applied to whole planes: in All planes, whose table is of every plane, to every plane that has
+    // the scores, which its button says.
+    template <class Has> std::map<int, std::vector<int>> planesWith(Has&& has) const {
+        std::map<int, std::vector<int>> m;
+        for (int k = 0; k < list_.planes(); ++k)
+            if (list_.count(k) && has(planeOf(k))) m[k];
+        return m;
+    }
+    std::string toPlanes(size_t n) const { return tilesShown() ? fmt(" to %zu planes", n) : std::string(); }
+    void applyTip(const std::map<int, std::vector<int>>& planes, const std::string& en, const std::string& ja) {
+        if (!tilesShown()) return tip(en, ja);
+        std::string names;
+        for (const auto& e : planes) names += (names.empty() ? "" : ", ") + planeName(e.first);
+        tip("All planes: applied to " + names + ", each saved in its own folder. For one plane only, show it alone.\n" + en,
+            "All planes: " + names + " のすべてに効き、それぞれの plane のフォルダに保存する。1 つの plane だけに効かせるときは、その plane だけを表示する。\n" + ja);
+    }
+    // These ROIs (places) the selection (the histogram's range; as the chat's select): the list on the tab that holds them.
     void selectRois(const std::vector<int>& rois, bool followSelection = true) {
-        select_.clear();
+        s2p::curation::Selection all;
         int cells = 0, others = 0;
         for (int i : rois)
-            if (i >= 0 && i < int(pd_.stat.size())) select_.chosen.insert(i), ++(isCell(i) ? cells : others);
+            if (i >= 0 && i < list_.size()) all.chosen.insert(i), ++(cellAt(i) ? cells : others);
         if (followSelection && (cells || others)) show_ = !others ? 0 : !cells ? 1 : 2;
         rebuildRows();
-        if (!select_.chosen.empty()) select_.active = select_.anchor = *select_.chosen.begin(), scrollTo_ = select_.active;
-        dirty_ = true;
+        // The first of them active: of the framed plane's when it has some
+        const auto here = std::find_if(all.chosen.begin(), all.chosen.end(), [&](int i) { return list_.at(i).plane == plane_; });
+        if (!all.chosen.empty()) all.active = all.anchor = here != all.chosen.end() ? *here : *all.chosen.begin(), scrollTo_ = all.active;
+        setSelection(all);
     }
     // min_size on the open plane's result: its cells smaller than it made not cells.
     void applyMinSize() {
@@ -2840,41 +3385,42 @@ private:
     }
     // Every selected ROI taken out (detected ones too), the files written once.
     void removeSelected() {
-        if (!labelsValid_ || job_.joinable() || select_.chosen.empty()) return;
+        if (!labelsReady() || job_.joinable() || noneSelected()) return;
         if (pastRunAsked()) return;
-        const std::set<int> chosen = select_.chosen;
-        std::string err;
         invalidateTraceDisplay();
         stopMeasures();
-        const bool ok = s2p::removeRois(pd_, std::vector<int>(chosen.begin(), chosen.end()), err);
-        if (ok) {
-            select_.removed(std::vector<int>(chosen.begin(), chosen.end()));
-            s2p::computeNeoProb(pd_, richClassifier_.get());
-        } else
-            curErr_ = err;
+        editPlanes(planerois::byPlane(list_, joined().chosen), [&](s2p::PlaneData& p, const std::vector<int>& rois, std::string& err) {
+            if (!s2p::removeRois(p, rois, err)) return false;
+            for (int k = 0; k < list_.planes(); ++k)
+                if (&planeOf(k) == &p) (k == plane_ ? select_ : selects_[size_t(k)]).removed(rois);
+            s2p::computeNeoProb(p, richClassifier_.get());
+            return true;
+        });
         dirty_ = true;
     }
     // Apply one label to the whole selection, saving once .
     bool labelSelected(bool cell) {
-        if (!labelsValid_ || (job_.joinable() && jobKind_ != kSize)) return false;
-        if (select_.chosen.empty()) return false;
+        if (!labelsReady() || (job_.joinable() && jobKind_ != kSize)) return false;
+        if (noneSelected()) return false;
         if (pastRunAsked()) return false;
         // The row to go on to (not back to the top; s2p::curation::nextAfterLabel).
-        const int next = s2p::curation::nextAfterLabel(rows_, select_.chosen);
-        int changed = 0;
-        std::string err;
-        if (!s2p::setCellLabels(pd_, std::vector<int>(select_.chosen.begin(), select_.chosen.end()), cell, changed, err)) {
-            curErr_ = err;
+        const std::set<int> chosen = joined().chosen;
+        const int next = s2p::curation::nextAfterLabel(rows_, chosen);
+        if (!editPlanes(planerois::byPlane(list_, chosen), [&](s2p::PlaneData& p, const std::vector<int>& rois, std::string& err) {
+                int changed = 0;
+                return s2p::setCellLabels(p, rois, cell, changed, err);
+            }))
             return false;
-        }
-        curErr_.clear();
         rebuildRows();
-        if (next >= 0) select_.click(next, rows_), scrollTo_ = next;
+        if (next >= 0) {
+            s2p::curation::Selection one;
+            one.click(next, rows_), setSelection(one), scrollTo_ = next;
+        }
         dirty_ = true;
         return true;
     }
     void labelWithOptionalRange(bool cell, const std::vector<int>* range) {
-        const auto prevSelect = select_;
+        const auto prevSelect = joined();
         const int prevShow = show_, prevScroll = scrollTo_;
         const bool prevRangeSelected = scatterRangeSelected_;
         const bool hadRange = range && !range->empty();
@@ -2883,7 +3429,7 @@ private:
             scatterRangeSelected_ = true;
         }
         if (!labelSelected(cell) && hadRange) {
-            select_ = prevSelect;
+            setSelection(prevSelect);
             show_ = prevShow;
             scrollTo_ = prevScroll;
             scatterRangeSelected_ = prevRangeSelected;
@@ -2913,26 +3459,25 @@ private:
     // The selected ROIs' type set at once (for all the selected ROIs at once); "" clears it. Saved to stat.json now.
     void typeSelected(const std::string& type) {
         stopMeasures();
-        if (!labelsValid_ || job_.joinable() || select_.chosen.empty()) return;
+        if (!labelsReady() || job_.joinable() || noneSelected()) return;
         if (pastRunAsked()) return;
-        std::string err;
-        if (!s2p::setCellTypes(pd_, std::vector<int>(select_.chosen.begin(), select_.chosen.end()), type, err)) {
-            curErr_ = err;
+        if (!editPlanes(planerois::byPlane(list_, joined().chosen), [&](s2p::PlaneData& p, const std::vector<int>& rois, std::string& err) {
+                if (!s2p::setCellTypes(p, rois, type, err)) return false;
+                errorlog::write("neo2p-view", fmt("extraction: type [%s] for %zu ROIs (%s)", type.c_str(), rois.size(), p.dir.u8string().c_str()));
+                return true;
+            }))
             return;
-        }
-        curErr_.clear();
-        errorlog::write("neo2p-view", fmt("extraction: type [%s] for %zu ROIs (%s)", type.c_str(), select_.chosen.size(), pd_.dir.u8string().c_str()));
         rebuildRows();
         dirty_ = true;
     }
     void typeControls() {
-        const bool busy = !labelsValid_ || job_.joinable();
+        const bool busy = !labelsReady() || job_.joinable();
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Type");
         ImGui::SameLine();
         std::vector<std::string> choices = types_;
         // types in this plane not in the list: offered too
-        for (const auto& st : pd_.stat)
+        for (const auto* stats : listedStats()) for (const auto& st : *stats)
             if (!st.type.empty() && std::find(choices.begin(), choices.end(), st.type) == choices.end()) choices.push_back(st.type);
         // The choice by its name (a review: an index moved to another name when the list changed); gone: (none).
         if (!typePick_.empty() && std::find(choices.begin(), choices.end(), typePick_) == choices.end()) typePick_.clear();
@@ -2945,7 +3490,7 @@ private:
         }
         tip("The type to give (Set): from the list (Types...); (none) clears it", "付ける Type (Set で)。一覧 (Types...) から。(none) は消す");
         ImGui::SameLine();
-        ImGui::BeginDisabled(busy || select_.chosen.empty());
+        ImGui::BeginDisabled(busy || noneSelected());
         if (ImGui::Button("Set")) typeSelected(typePick_);
         ImGui::EndDisabled();
         tip("Give all the selected ROIs this type (saved to stat.json now)", "選択した ROI 全部にこの Type を付ける (stat.json にすぐ保存)");
@@ -2983,7 +3528,7 @@ private:
         const bool cell = ImGui::IsKeyPressed(ImGuiKey_G, false);
         const bool notCell = ImGui::IsKeyPressed(ImGuiKey_B, false);
         const bool junk = ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_X, false);
-        const bool useRange = range && !range->empty() && !scatterRangeSelected_ && labelsValid_ && !job_.joinable();
+        const bool useRange = range && !range->empty() && !scatterRangeSelected_ && labelsReady() && !job_.joinable();
         if (!range || useRange || scatterRangeSelected_) {
             if (cell) labelWithOptionalRange(true, useRange ? range : nullptr);
             if (notCell) labelWithOptionalRange(false, useRange ? range : nullptr);
@@ -2995,25 +3540,31 @@ private:
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) show_ = show_ == 0 ? 1 : 0, dirty_ = true;  // from All: Cells
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) showRois_ = !showRois_, dirty_ = true;
     }
-    // A manual ROI added from its pixel mask (ellipse or Magic wand), extracted on a thread.
-    void addRoiStat(s2p::RoiStat roi) {
-        if (historyViewing()) return;
-        if (!labelsValid_ || job_.joinable() || plane_ < 0 || roi.xpix.empty()) return;
+    // ---- The ROIs added by hand (Ellipse, Magic wand): drawn at once, without reading the recording; the traces of all of
+    // them extracted together (Extract), the recording read once a plane.
+    // How the frames of a ROI added to a plane are read: as its result was made. Kept with the plane's added ROIs, as that
+    // plane may not be the one shown when they are extracted.
+    struct AddedFrom {
+        int plane = 0, W = 0, H = 0, T = 0;
+        bool project = false, replay = false, known = false;
+        int path = 0, xb = 1;
+        std::string motionFile, run;
+        neo2p::core::motion::Interpolation interpolation = neo2p::core::motion::Interpolation::Bilinear;
+        nlohmann::json ops;  // (replay)
+        bool matches(const s2p::PlaneData& p) const {
+            return W == p.W && H == p.H && T == p.T && run == p.ops.value("run_id", std::string());
+        }
+    };
+    // Of the plane shown. False + err: a ROI cannot be added to this result (said when it is drawn, not after the wait).
+    bool addedFrom(AddedFrom& a, std::string& err) const {
+        a = {};
+        a.plane = planeIndex(), a.W = pd_.W, a.H = pd_.H, a.T = pd_.T;
+        a.run = pd_.ops.value("run_id", std::string());
+        if (!s2p::canAddRois(pd_, err)) return false;
         if (project_) {  // a suite2p project: the frames suite2p's own traces are of (its registered data.bin)
-            jobErr_.clear(), cancel_ = false, jobKind_ = kAdd;
-            stopMeasures();
-            added_ = pd_;
-            const int planeNo = planeIndex();
-            job_ = gui::jobThread("Adding the ROI", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; },
-                                  [this, roi = std::move(roi), planeNo] {
-                std::string err;
-                s2p::Source src;
-                bool ok = s2p::projectSource(added_, planeNo, src, err);
-                if (ok) ok = s2p::addRoi(added_, roi, src, planeNo, err, cancel_, &prog_);
-                jobReport_ = ok ? fmt("Added ROI %zu (%zu px), from suite2p's data.bin", added_.stat.size(), roi.xpix.size()) : "", jobResult_ = ok ? "" : err;
-                jobDone_ = true;
-            });
-            return;
+            s2p::Source src;
+            a.project = true;
+            return s2p::projectSource(pd_, a.plane, src, err);
         }
         // The frames read as the result was made: its recordings (a session's are taken
         // from its filelist when it opens), its correction (ops.json's motion_file: that file, read as it is or not at all;
@@ -3021,83 +3572,331 @@ private:
         // as before; a session's is refused (which correction it had cannot be told).
         const std::vector<fs::path> made = s2pview::sessionFiles(neo2p::ioPath(fs::u8path(outDir_),48));
         if (made.empty() ? session_.size() > 1 : !sameFiles(made, session_))
-            return void(jobErr_ = made.empty() ? "This result is from a single recording: select only that recording to add ROIs"
-                                               : "The recording for this result is not open: cannot add ROIs");
+            return err = made.empty() ? "This result is from a single recording: select only that recording to add ROIs"
+                                      : "The recording for this result is not open: cannot add ROIs", false;
         // A scan-corrected or aligned result (Magic wand could not add on one): its recording replayed
         // with the Run's chain (s2pview::prepareResultSource), kept for further ROIs of the same Run.
         const auto prep = pd_.ops.value("preprocessing", nlohmann::json::object());
         if (!prep.value("scan_fingerprint", std::string()).empty() || !prep.value("align_file", std::string()).empty() ||
-            !prep.value("align_reference", std::string()).empty()) {
-            const std::string run = pd_.ops.value("run_id", std::string());
-            if (src_ && (srcFor_ != outDir_ || src_->replayedRun.empty() || src_->replayedRun != run)) src_.reset();
-            jobErr_.clear(), cancel_ = false, jobKind_ = kAdd;
-            stopMeasures();
-            added_ = pd_;
-            const int planeNo = planeIndex();
-            job_ = gui::jobThread("Adding the ROI", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; },
-                                  [this, roi = std::move(roi), planeNo, paths = session_, dir = outDir_, ops = pd_.ops] {
-                std::string report, err;
-                bool ok = true;
-                if (!src_) {
-                    auto src = std::make_shared<s2p::Source>();
-                    ok = s2pview::prepareResultSource(paths, neo2p::ioPath(fs::u8path(dir), 48), ops, planeNo, *src, report, err, cancel_, &prog_);
-                    if (ok) src_ = src, srcFor_ = dir, srcPath_ = -1;
-                }
-                if (ok && src_->T != added_.T) ok = false, err = fmt("Recording frame count (%d) differs from this result (%d): cannot add ROI", src_->T, added_.T);
-                if (ok) ok = s2p::addRoi(added_, roi, *src_, planeNo, err, cancel_, &prog_);
-                jobReport_ = ok ? fmt("Added ROI %zu (%zu px)", added_.stat.size(), roi.xpix.size()) : "", jobResult_ = ok ? "" : err;
-                jobDone_ = true;
-            });
-            return;
-        }
-        const bool known = pd_.ops.contains("run_id")||(pd_.ops.contains("motion_file") && pd_.ops["motion_file"].is_string());
-        neo2p::core::motion::Interpolation interpolation;
-        if (!s2pview::resultInterpolation(pd_.ops, interpolation, jobErr_)) return;
+            !prep.value("align_reference", std::string()).empty())
+            return a.replay = true, a.ops = pd_.ops, true;
+        a.known = pd_.ops.contains("run_id")||(pd_.ops.contains("motion_file") && pd_.ops["motion_file"].is_string());
+        if (!s2pview::resultInterpolation(pd_.ops, a.interpolation, err)) return false;
         fs::path correction;
-        if(known&&!neo2p::resolveResultArtifact(pd_.ops,neo2p::ioPath(fs::u8path(outDir_),48),"motion_file",correction))
-            return void(jobErr_="Invalid motion artifact reference in result index");
-        const std::string motionFile=correction.u8string();
-        if (!known && session_.size() > 1) return void(jobErr_ = "This result has no recorded motion info: Run again to add ROIs");
-        const int xb = pd_.ops.value("xbin", 1);  // as the result was made
-        const int planeNo = planeIndex();
+        if(a.known&&!neo2p::resolveResultArtifact(pd_.ops,neo2p::ioPath(fs::u8path(outDir_),48),"motion_file",correction))
+            return err="Invalid motion artifact reference in result index",false;
+        a.motionFile=correction.u8string();
+        if (!a.known && session_.size() > 1) return err = "This result has no recorded motion info: Run again to add ROIs", false;
+        a.xb = pd_.ops.value("xbin", 1);  // as the result was made
         // Only this plane's path needs its correction in the file (a run of some paths keeps only theirs)
-        const int path = planeNo >= 0 && planeNo < int(info_.planes.size()) ? info_.planes[size_t(planeNo)].path : pd_.ops.value("path", 0);
-        // The Source kept (from the run, or the ROI before) only when it was made for this output, the same way: by this
-        // motion_file, holding this path's correction (else made again, which stops when the file lacks it); an
-        // old result's (no motion_file) only for the path it was made for, as its usual file may hold some paths and not
-        // others (one path's fall-back to none is not another's)
-        const auto holds = [this](int p) { return std::find(src_->motionPaths.begin(), src_->motionPaths.end(), p) != src_->motionPaths.end(); };
-        if (src_ && (srcFor_ != outDir_ || !src_->replayedRun.empty() || src_->interpolation != interpolation || src_->xbin != std::clamp(std::abs(xb), 1, 4) ||
-                     (known ? src_->motionFile != motionFile || (!motionFile.empty() && !holds(path)) : srcPath_ != path)))
-            src_.reset();
-        jobErr_.clear(), cancel_ = false, jobKind_ = kAdd;
-        stopMeasures();
-        added_ = pd_;
-        const bool fallback = !known;  // (one recording here)
-        const s2pview::Motion mc = {known && motionFile.empty() ? s2pview::Motion::kNone : s2pview::Motion::kFile, true, 128, {path},
-                                    fs::u8path(motionFile), false, interpolation};
-        job_ = gui::jobThread("Adding the ROI", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; }, [this, roi = std::move(roi), planeNo, mc, xb, fallback, path, paths = session_, dir = outDir_] {
-            std::string report, err;
-            bool ok = true;
+        a.path = a.plane >= 0 && a.plane < int(info_.planes.size()) ? info_.planes[size_t(a.plane)].path : pd_.ops.value("path", 0);
+        return true;
+    }
+    // src_ made for these frames (on the job's thread): the one kept from the run, or from the ROIs before, when it was made
+    // for this output the same way, else opened again.
+    bool openAdded(const AddedFrom& a, const std::vector<fs::path>& paths, const std::string& dir, std::string& err) {
+        std::string report;
+        if (a.replay) {
+            if (src_ && (srcFor_ != dir || src_->replayedRun.empty() || src_->replayedRun != a.run)) src_.reset();
+            if (!src_) {
+                auto src = std::make_shared<s2p::Source>();
+                if (!s2pview::prepareResultSource(paths, neo2p::ioPath(fs::u8path(dir), 48), a.ops, a.plane, *src, report, err, cancel_, &prog_)) return false;
+                src_ = src, srcFor_ = dir, srcPath_ = -1;
+            }
+        } else {
+            // By this motion_file, holding this path's correction (else made again, which stops when the file lacks it); an
+            // old result's (no motion_file) only for the path it was made for, as its usual file may hold some paths and not
+            // others (one path's fall-back to none is not another's)
+            const auto holds = [this](int p) { return std::find(src_->motionPaths.begin(), src_->motionPaths.end(), p) != src_->motionPaths.end(); };
+            if (src_ && (srcFor_ != dir || !src_->replayedRun.empty() || src_->interpolation != a.interpolation || src_->xbin != std::clamp(std::abs(a.xb), 1, 4) ||
+                         (a.known ? src_->motionFile != a.motionFile || (!a.motionFile.empty() && !holds(a.path)) : srcPath_ != a.path)))
+                src_.reset();
             if (!src_) {  // the recording opened once, its correction from the file the run kept
+                const bool fallback = !a.known;  // (one recording here)
+                const s2pview::Motion mc = {a.known && a.motionFile.empty() ? s2pview::Motion::kNone : s2pview::Motion::kFile, true, 128, {a.path},
+                                            fs::u8path(a.motionFile), false, a.interpolation};
                 auto src = std::make_shared<s2p::Source>();
                 bool motionErr = false;
-                ok = s2pview::prepareSession(paths, mc, *src, report, err, cancel_, &prog_, xb, &motionErr);
+                bool ok = s2pview::prepareSession(paths, mc, *src, report, err, cancel_, &prog_, a.xb, &motionErr);
                 if (!ok && fallback && motionErr) {
                     report.clear(), err.clear();
-                    ok = s2pview::prepareSession(paths, s2pview::Motion{s2pview::Motion::kNone, true, 128, {}}, *src, report, err, cancel_, &prog_, xb);
+                    ok = s2pview::prepareSession(paths, s2pview::Motion{s2pview::Motion::kNone, true, 128, {}}, *src, report, err, cancel_, &prog_, a.xb);
                 }
-                if (ok) src_ = src, srcFor_ = dir, srcPath_ = fallback ? path : -1;  // (a new result's is not an old one's)
+                if (!ok) return false;
+                src_ = src, srcFor_ = dir, srcPath_ = fallback ? a.path : -1;  // (a new result's is not an old one's)
             }
-            if (ok && src_->T != added_.T) ok = false, err = fmt("Recording frame count (%d) differs from this result (%d): cannot add ROI", src_->T, added_.T);
-            if (ok) ok = s2p::addRoi(added_, roi, *src_, planeNo, err, cancel_, &prog_);
-            jobReport_ = ok ? fmt("Added ROI %zu (%zu px)", added_.stat.size(), roi.xpix.size()) : "", jobResult_ = ok ? "" : err;
+        }
+        if (src_->T != a.T) return err = fmt("Recording frame count (%d) differs from this result (%d): cannot add ROI", src_->T, a.T), false;
+        return true;
+    }
+    int addedCount() const {
+        size_t n = 0;
+        for (const auto& e : toExtract_) n += e.second.rois.size();
+        return int(n);
+    }
+    bool canAdd() const { return labelsValid_ && plane_ >= 0 && !job_.joinable(); }
+    // A ROI added from its pixel mask (ellipse or Magic wand) to the plane shown.
+    bool addRoiStat(s2p::RoiStat roi) {
+        if (historyViewing() || !canAdd() || roi.xpix.empty()) return false;
+        auto it = toExtract_.find(plane_);
+        if (it == toExtract_.end()) {
+            AddedFrom from;
+            if (!addedFrom(from, addErr_)) return false;
+            it = toExtract_.try_emplace(plane_).first;
+            it->second.from = std::move(from);
+        } else if (!it->second.from.matches(pd_)) {
+            return addErr_ = "The Run has changed. Remove the old outlines before adding ROIs.", false;
+        }
+        addErr_.clear();
+        AddedRoi a;
+        std::set<std::pair<int, int>> in;
+        for (size_t k = 0; k < roi.xpix.size(); ++k) in.insert({roi.xpix[k], roi.ypix[k]});
+        for (const auto& [x, y] : in) {
+            if (!in.count({x - 1, y})) a.edges.push_back({x, y, x, y + 1});
+            if (!in.count({x + 1, y})) a.edges.push_back({x + 1, y, x + 1, y + 1});
+            if (!in.count({x, y - 1})) a.edges.push_back({x, y, x + 1, y});
+            if (!in.count({x, y + 1})) a.edges.push_back({x, y + 1, x + 1, y + 1});
+        }
+        a.roi = std::move(roi);
+        it->second.rois.push_back(std::move(a));
+        showAdded_ = plane_;
+        scrollAdded_ = false;
+        if (extractWhenAdded_) extractAdded();
+        return true;
+    }
+    void removeAdded(int plane, int i) {
+        const auto it = toExtract_.find(plane);
+        if (it == toExtract_.end() || i < 0 || i >= int(it->second.rois.size()) || (job_.joinable() && jobKind_ == kAdd)) return;
+        it->second.rois.erase(it->second.rois.begin() + i);
+        if (it->second.rois.empty()) {
+            toExtract_.erase(it);
+            if (showAdded_ == plane) showAdded_ = -1;
+        }
+        if (toExtract_.empty()) addErr_.clear();
+    }
+    // Every added ROI's traces: a plane after another, each read once and saved with all its ROIs (s2p::addRois). A plane that
+    // fails, or that is not reached (Cancel), keeps its ROIs here.
+    void extractAdded() {
+        if (historyViewing() || job_.joinable() || !addedCount()) return;
+        jobErr_.clear(), addErr_.clear(), cancel_ = false, jobKind_ = kAdd;
+        stopMeasures();
+        parts_.clear();
+        for (const auto& [k, added] : toExtract_) {
+            AddedPart part;
+            part.plane = k, part.dir = planes_[size_t(k)], part.from = added.from;
+            for (const auto& a : added.rois) part.rois.push_back(a.roi);
+            part.framed = k == plane_;
+            if (part.framed && labelsValid_ && planeslots::stampOf(part.dir) == planeStamp_) part.pd = pd_;
+            parts_.push_back(std::move(part));
+        }
+        job_ = gui::jobThread("Adding the ROI", [this](const std::string& e) { jobReport_.clear(), jobResult_ = e, jobDone_ = true; },
+                              [this, paths = session_, dir = outDir_] {
+            std::string report, failed;
+            for (AddedPart& part : parts_) {
+                if (cancel_) break;
+                std::string err;
+                // Another plane, or labels edited since opening it: use the current files, but never apply outlines
+                // drawn on an earlier Run to its replacement.
+                bool ok = part.pd.loadedFromDisk || s2p::loadPlane(part.dir, part.pd, err);
+                if (ok && !part.from.matches(part.pd)) ok = false, err = "The Run on disk has changed. Reopen the result before editing.";
+                if (ok && part.pd.iscell.size() != part.pd.stat.size() * 2) ok = false, err = "Invalid iscell.npy shape.";
+                part.before = int(part.pd.stat.size());
+                if (ok && part.from.project) {
+                    s2p::Source src;
+                    ok = s2p::projectSource(part.pd, part.from.plane, src, err) && s2p::addRois(part.pd, part.rois, src, part.from.plane, err, cancel_, &prog_);
+                } else if (ok) ok = openAdded(part.from, paths, dir, err) && s2p::addRois(part.pd, part.rois, *src_, part.from.plane, err, cancel_, &prog_);
+                part.saved = ok;
+                const std::string name = parts_.size() > 1 || !part.framed ? part.dir.filename().u8string() + " " : std::string();
+                if (ok) {
+                    const int n = int(part.rois.size());
+                    report += (report.empty() ? "Added " : ", ") + name + (n == 1 ? fmt("ROI %d (%zu px)", part.before, part.rois[0].xpix.size())
+                                                                                  : fmt("ROI %d-%d", part.before, part.before + n - 1));
+                    if (part.from.project) report += ", from suite2p's data.bin";
+                } else if (!cancel_) failed += (failed.empty() ? "" : "; ") + name + err;
+                if (!part.framed) part.pd = s2p::PlaneData{};  // (read again when it is shown)
+            }
+            if (cancel_ && std::any_of(parts_.begin(), parts_.end(), [](const auto& p) { return !p.saved; })) failed += (failed.empty() ? "" : "; ") + std::string("Canceled");
+            jobReport_ = report, jobResult_ = failed;
             jobDone_ = true;
         });
     }
-    // A ROI added by hand at image pixel (x, y): an ellipse addUm_ across (as the viewer's), on a thread.
+    void finishAdded() {
+        stopMeasures();
+        bool here = false;
+        for (AddedPart& part : parts_) {
+            if (!part.saved) continue;
+            toExtract_.erase(part.plane);
+            std::vector<int> rois(part.rois.size());
+            for (size_t i = 0; i < rois.size(); ++i) rois[i] = part.before + int(i);
+            if (part.framed) {
+                here = true;
+                pd_ = std::move(part.pd);
+                planeStamp_ = planeslots::stampOf(part.dir);
+                labelsValid_ = true;
+                select_.clear();
+                select_.chosen.insert(rois.begin(), rois.end()), select_.active = select_.anchor = rois.back();
+            } else if (tilesShown()) {
+                slots_[size_t(part.plane)] = planeslots::Slot{}, staleTile(part.plane);
+                selects_[size_t(part.plane)].clear(), selects_[size_t(part.plane)].chosen.insert(rois.begin(), rois.end());
+                pcaFor_ = -2, umap_.reset();
+            }
+        }
+        parts_.clear();
+        addErr_ = jobErr_;
+        dirty_ = true;
+        listRois();
+        // On a partial failure keep the unsaved rows in view, even when another plane was saved.
+        showAdded_ = -1;
+        if (!toExtract_.empty() && (tilesShown() || toExtract_.count(plane_))) {
+            showAdded_ = tilesShown() ? toExtract_.begin()->first : plane_;
+            scrollTo_ = -1, scrollAdded_ = false;
+        } else if (here) scrollTo_ = placeHere(select_.active), scrollAdded_ = tilesShown();
+        updateStd();
+    }
+    // The added ROIs without traces: how many, their extraction, taken back.
+    void addedControls() {
+        const int n = addedCount();
+        const bool extracting = job_.joinable() && jobKind_ == kAdd;
+        std::string planes;
+        for (const auto& [k, added] : toExtract_) planes += "\n" + planeName(k) + fmt(": %zu", added.rois.size());
+        if (extracting) {
+            if (ImGui::Button("Cancel##added")) cancel_ = true;
+            tip("Stop reading. A plane not saved yet keeps its added ROIs here, without traces.", "読み込みをやめる。まだ保存していない plane の追加した ROI は、時系列のないままここに残る");
+            ImGui::SameLine();
+            ImGui::TextDisabled(n == 1 ? "Extracting %d added ROI" : "Extracting %d added ROIs", n);
+        } else {
+            const ImVec4 ac = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+            ImGui::BeginDisabled(!n || job_.joinable());
+            if (n) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ac.x, ac.y, ac.z, 0.70f));
+            const std::string label = !n ? std::string("Extract added ROIs") : fmt(n == 1 ? "Extract %d added ROI" : "Extract %d added ROIs", n) +
+                                                (toExtract_.size() > 1 ? fmt(" (%zu planes)", toExtract_.size()) : std::string());
+            const bool pressed = ImGui::Button((label + "##added").c_str());
+            if (n) ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            tip("Read the recording once per plane and save every added ROI with its traces, spks and Prob. ROIs marked "
+                "\"no traces\" are not saved yet." + planes,
+                "記録を plane ごとに 1 回だけ読み、追加した ROI 全部を時系列、spks、Prob とともに保存します。「no "
+            "traces」の ROI はまだ保存されていません。" + planes);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!n);
+            const bool drop = ImGui::Button("Remove all##added");
+            ImGui::EndDisabled();
+            tip("Remove the added ROIs that have no traces yet (one only: right-click it on the image, or x in the table)",
+                "まだ時系列のない、追加した ROI を全部取り消す (1 つだけなら、像の上で右クリックするか、table の x)");
+            ImGui::SameLine();
+            ImGui::Checkbox("Extract when added", &extractWhenAdded_);
+            tip("Read the recording after each addition to see its traces before adding the next ROI.\n"
+                "The next addition also extracts any ROIs still waiting.",
+                "ROI を足すたびに記録を読み、次を足す前に時系列を確認できます。\n"
+                "すでに追加した時系列のない ROI も、次に足したときにまとめて抽出します。");
+            if (pressed) extractAdded();
+            if (drop) toExtract_.clear(), addErr_.clear(), showAdded_ = -1;
+        }
+        if (!addErr_.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.45f, 0.35f, 1));
+            ImGui::TextWrapped("%s", (addErr_ + (n ? fmt(n == 1 ? " (%d added ROI kept, without traces)" : " (%d added ROIs kept, without traces)", n) : std::string())).c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    std::string addedNoteText() const {
+        if (project_) return gui::scanText("Extract or remove the added ROIs before reading the folder again.",
+                                           "フォルダを読み直す前に、追加した ROI を Extract で抽出するか取り消してください。");
+        return gui::scanText("Extract or remove the added ROIs before using Run or changing the run history, recordings or output folder.",
+                             "Run の実行、過去の run、記録、出力フォルダの変更は、追加した ROI を Extract で抽出するか取り消してから行えます。");
+    }
+    void addedNote() const {
+        if (!addedCount()) return;
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kAddedColor));
+        ImGui::TextWrapped("%s", addedNoteText().c_str());
+        ImGui::PopStyleColor();
+    }
+    static constexpr ImU32 kAddedColor = IM_COL32(80, 255, 160, 255);
+    // Outlines only, over the picture: the others are filled.
+    void drawAdded(int k, const s2p::PlaneData& p, const ImVec2& p0, float w, float h) const {
+        const auto it = toExtract_.find(k);
+        if (it == toExtract_.end() || p.W <= 0 || p.H <= 0) return;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->PushClipRect(p0, ImVec2(p0.x + w, p0.y + h), true);
+        const auto at = [&](int x, int y) {
+            return ImVec2(p0.x + float((double(x) / p.W - view_.x) * view_.zoom * w), p0.y + float((double(y) / p.H - view_.y) * view_.zoom * h));
+        };
+        for (const auto& a : it->second.rois)
+            for (const auto& e : a.edges) dl->AddLine(at(e[0], e[1]), at(e[2], e[3]), kAddedColor, 1.5f * scale_);
+        dl->PopClipRect();
+    }
+    int addedAt(int k, int x, int y) const {  // the one drawn last on top; -1 none
+        const auto it = toExtract_.find(k);
+        if (it == toExtract_.end()) return -1;
+        for (int i = int(it->second.rois.size()) - 1; i >= 0; --i) {
+            const auto& r = it->second.rois[size_t(i)].roi;
+            for (size_t j = 0; j < r.xpix.size(); ++j)
+                if (r.xpix[j] == x && r.ypix[j] == y) return i;
+        }
+        return -1;
+    }
+    // The number it gets when it is extracted, as the table's # and M.
+    std::string addedNumber(int k, int i) const { return fmt("%zu M", planeOf(k).stat.size() + size_t(i)); }
+    std::string addedText(int k, int x, int y, bool removable) const {
+        const int i = addedAt(k, x, y);
+        if (i < 0) return {};
+        return "  ROI " + addedNumber(k, i) + (removable ? gui::scanText(": no traces yet (right-click: remove)", ": 時系列はまだない (右クリック: 取り消す)")
+                                                         : gui::scanText(": no traces yet", ": 時系列はまだない"));
+    }
+    // Their rows, over the table's others whatever it is sorted by or shows (Cells / Not cells).
+    void addedRows(bool tiled, const std::vector<int>& columns) {
+        int removePlane = -1, remove = -1;
+        const bool extracting = job_.joinable() && jobKind_ == kAdd;
+        for (const auto& [k, added] : toExtract_) {
+            if (!tiled && k != plane_) continue;
+            for (int i = 0; i < int(added.rois.size()); ++i) {
+                const s2p::RoiStat& roi = added.rois[size_t(i)].roi;
+                ImGui::PushID(k), ImGui::PushID(i);
+                ImGui::TableNextRow();
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, (kAddedColor & 0x00FFFFFF) | (ImU32(28) << 24));
+                ImGui::TableNextColumn();
+                const std::string number = addedNumber(k, i);
+                if (ImGui::Selectable(((tiled ? planeName(k) : number) + "##added").c_str(), false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap))
+                    zoomTo(planeOf(k), roi);
+                if (k == showAdded_ && i + 1 == int(added.rois.size())) ImGui::SetScrollHereY(), showAdded_ = -1;
+                if (tiled) ImGui::TableNextColumn(), ImGui::TextUnformatted(number.c_str());
+                ImGui::TableNextColumn();
+                ImGui::BeginDisabled(extracting);
+                if (ImGui::SmallButton("x")) removePlane = k, remove = i;
+                ImGui::EndDisabled();
+                tip("Remove this added ROI (it has no traces yet; the recording is not read)", "この追加した ROI を取り消す (時系列はまだなく、記録は読まない)");
+                ImGui::TableNextColumn();
+                ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kAddedColor), "no traces");
+                for (int col : columns) {
+                    if (col < s2p::curation::Prob) continue;
+                    ImGui::TableNextColumn();
+                    if (col == s2p::curation::Npix) ImGui::Text("%zu", roi.xpix.size());
+                    else ImGui::TextUnformatted("-");
+                }
+                ImGui::PopID(), ImGui::PopID();
+            }
+        }
+        if (remove >= 0) removeAdded(removePlane, remove);
+    }
+    void closeDialog() {
+        if (std::exchange(askClose_, false)) ImGui::OpenPopup("Close the window?");
+        if (!ImGui::BeginPopupModal("Close the window?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        const int n = addedCount();
+        if (!n) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }  // (extracted meanwhile)
+        ImGui::TextUnformatted(fmt(gui::scanText(n == 1 ? "%d added ROI has no traces yet. Closing will discard it."
+                                                       : "%d added ROIs have no traces yet. Closing will discard them.",
+                                                 "追加した ROI %d 個は、時系列がまだなく、保存されていません。\nウィンドウを閉じると失われます。"), n).c_str());
+        ImGui::BeginDisabled(job_.joinable());
+        if (ImGui::Button(gui::scanText("Extract them", "抽出する"))) extractAdded(), ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button(gui::scanText("Close without them", "保存せずに閉じる"))) gui::quit();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(gui::scanText("Cancel", "キャンセル"))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // A ROI added by hand at image pixel (x, y): an ellipse addUm_ across (as the viewer's).
     void addAt(float x, float y) {
-        if (!labelsValid_ || job_.joinable() || plane_ < 0 || pastRunAsked()) return;
+        if (!canAdd() || pastRunAsked()) return;
         s2p::RoiStat roi;
         double ux = 1, uy = 1;
         pdUm(ux, uy);
@@ -3174,7 +3973,7 @@ private:
     void confirmWand() {
         if (!wandHasCandidate_ || !wandRes_.ok || wandRes_.xpix.empty()) return;
         // Keep the candidate when it cannot be added now (a past run shown, another job running): Enter must not drop it.
-        if (!labelsValid_ || job_.joinable() || plane_ < 0) {
+        if (!canAdd()) {
             wandErr_ = "Cannot add now (another job is running); the candidate is kept";
             return;
         }
@@ -3183,8 +3982,7 @@ private:
         roi.xpix = wandRes_.xpix;
         roi.ypix = wandRes_.ypix;
         roi.lam = wandRes_.lam;
-        clearWandCandidate();
-        addRoiStat(std::move(roi));
+        if (addRoiStat(std::move(roi))) clearWandCandidate();
     }
     // Offscreen-only read-only demo hook for automated visual evidence (never writes to disk).
     // Format of NEO2P_WAND_DEMO: "bg=<0..5>;src=<0..7>;type=<0|1>;smooth=<f>;min=<f>;max=<f>;rois=<0|1>;pts=x1,y1;x2,y2;..."
@@ -3257,14 +4055,24 @@ private:
             previews();
             return;
         }
+        if (leaveTiles_) showAllPlanes(false);  // (asked for on a tile: before any is drawn again)
+        if (const int go = std::exchange(goPlane_, -1); go >= 0 && go != plane_ && tilesShown() && !(job_.joinable() && jobKind_ == kAdd)) {
+            const int to = scrollTo_;
+            openPlane(go), scrollTo_ = to;  // (an ROI of that plane was picked)
+        }
+        otherReadingNote();
         pollMeasures();
         const bool advancedNeeded=advanced_ || (scatterOn_ &&
             ((scatterMode_==1 && (scatterCol_[0]>=s2p::curation::MeanRingZ || scatterCol_[1]>=s2p::curation::MeanRingZ)) ||
              (scatterMode_!=1 && (featureMask_&s2p::curation::advancedFeatures()))));
         if(measuresThread_.joinable()&&measuresAdvanced_&&!advancedNeeded)stopMeasures();
         if(plane_>=0&&!job_.joinable()&&!measuresThread_.joinable()&&measuresError_.empty()) {
-            const bool need=std::any_of(pd_.stat.begin(),pd_.stat.end(),[&](const auto& st){return !st.measured||(advancedNeeded&&(!st.advancedMeasured||!st.advancedImageMeasured));});
+            const auto needs=[](const s2p::PlaneData& p,bool more){return std::any_of(p.stat.begin(),p.stat.end(),[&](const auto& st){return !st.measured||(more&&(!st.advancedMeasured||!st.advancedImageMeasured));});};
+            const bool need=needs(pd_,advancedNeeded);
             if(need)startMeasures(advancedNeeded);
+            else if(tilesShown())  // the other planes' (the table, Color, the Multi-D feature view), one plane at a time
+                for(size_t k=0;k<slots_.size()&&!measuresThread_.joinable();++k)
+                    if(slots_[k].state==planeslots::Slot::Loaded&&needs(slots_[k].pd,advancedNeeded))startMeasures(advancedNeeded,int(k));
         }
         if(measuresThread_.joinable())ImGui::TextDisabled("Computing ROI measures in background...");
         if(!measuresThread_.joinable()&&!measuresError_.empty()) {
@@ -3282,8 +4090,8 @@ private:
             }
             if (pd_.ops.value("cnn_peak_limit_reached", false)) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1,.65f,.21f,1));
-                ImGui::TextWrapped(gui::scanText("CNN evaluated the %d strongest candidates. Some ROIs may be missing.",
-                                                "CNN の候補が上限に達し、上位 %d 件を評価しました。未検出の ROI が残る可能性があります。"),
+                ImGui::TextWrapped(gui::scanText("neoSoma CNN 1.0 Light evaluated the %d strongest candidates. Some ROIs may be missing.",
+                                                "neoSoma CNN 1.0 Light の候補が上限に達し、上位 %d 件を評価しました。未検出の ROI が残る可能性があります。"),
                                    pd_.ops.value("cnn_peak_count", 0));
                 ImGui::PopStyleColor();
             }
@@ -3322,15 +4130,24 @@ private:
         boxRow();
         boxBegin();
         ImGui::SetNextItemWidth(260 * scale_);
-        const std::string cur = plane_ >= 0 ? planes_[size_t(plane_)].filename().u8string() + "  " + pd_.name : "";
+        const std::string cur = (tilesShown() ? "All planes: " : "") + (plane_ >= 0 ? planes_[size_t(plane_)].filename().u8string() + "  " + pd_.name : std::string());
         ImGui::BeginDisabled(job_.joinable() && jobKind_ == kAdd);
         if (ImGui::BeginCombo("##plane", cur.c_str())) {
+            if (planes_.size() > 1 && ImGui::Selectable("All planes", tilesShown())) showAllPlanes(true);
             for (int k = 0; k < int(planes_.size()); ++k) {
                 const std::string l = planes_[size_t(k)].filename().u8string();
-                if (ImGui::Selectable(l.c_str(), k == plane_)) openPlane(k);
+                if (ImGui::Selectable(l.c_str(), k == plane_ && !tilesShown())) {
+                    if (k != plane_ || !tilesShown()) openPlane(k);
+                    showAllPlanes(false);  // (after it: read already)
+                }
             }
             ImGui::EndCombo();
         }
+        if (planes_.size() > 1)
+            tip("All planes: every plane side by side. The table, Multi-D view and labels cover every plane. Adding ROIs "
+                "and the settings use the framed plane: click a tile to frame it.",
+                "All planes: 全部の plane を並べて表示します。table、Multi-D view、ラベルは全 plane が対象です。ROI "
+            "の追加と左の設定は枠の付いた plane を使います (タイルをクリック)。");
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::RadioButton("ROIs", &bg_, 3)) dirty_ = true;
@@ -3354,28 +4171,27 @@ private:
         ImGui::BeginDisabled(!hasMaxMin_);
         if (ImGui::RadioButton("Max-Min", &bg_, 5)) dirty_ = true;
         ImGui::EndDisabled();
-        tip(hasMaxMin_ ? "Max - Min of the binned movie (each pixel's maximum less its minimum over the bins): what stays the same in every bin, such as a one-photon recording's background, cancels"
+        tip(hasMaxMin_ ? "Max - Min of the binned movie (each pixel's maximum less its minimum): a constant background, as in "
+            "one-photon recordings, cancels"
                        : "No minImg.npy (a result made before 2026-12-09); re-extract to generate it",
             hasMaxMin_ ? "ビン化した動画の Max - Min (各画素のビンの中の最大から最小を引いたもの)。1-photon の記録の背景のように、どのビンでも変わらない明るさは消える"
                        : "minImg.npy がない (2026-12-09 より前の結果)。再抽出すると保存される");
         ImGui::SameLine();
-        if (ImGui::RadioButton("Movie", &bg_, 6)) dirty_ = true, movieLast_ = ImGui::GetTime();
-        tip("The motion-corrected, unfiltered frames of this result (as the correlation map reads them), with the ROIs over them.\n"
-            "Opens the recording the first time; the display range is fixed from the mean and max images (LUT beside).\n"
-            "Click a trace below to jump to that frame and pause.",
-            "この結果の揺れ補正済み・フィルタなしのフレームを ROI と重ねて再生する (相関マップと同じ読み方)。\n"
-            "最初に記録を開く。表示範囲は平均像と最大像から決めて固定する (横の LUT で調整)。\n"
-            "下のトレースをクリックすると、そのフレームへ移動して一時停止する。");
+        if (ImGui::RadioButton("Movie", &bg_, 6)) dirty_ = true, playback_.last = ImGui::GetTime();
+        tip("The motion-corrected, unfiltered frames of this result under the ROIs. Opens the recording the first "
+            "time. Click a trace to seek.",
+            "この結果の揺れ補正済み・フィルタなしのフレームを ROI "
+            "と重ねて再生します。最初に記録を開きます。トレースをクリックするとその時刻に移動します。");
         if (bg_ != 3) {  // the background's LUT ("mean / max / std saturate too much")
             ImGui::SameLine();
             ImGui::SetNextItemWidth(170 * scale_);
             if (ImGui::DragFloatRange2("##lut", &lutLo_[bg_], &lutHi_[bg_], 0.05f, 0.f, 100.f, "%.1f %%", "%.2f %%",
                                        ImGuiSliderFlags_AlwaysClamp))
                 lutHi_[bg_] = std::max(lutHi_[bg_], lutLo_[bg_] + 0.01f), dirty_ = true;
-            tip("Background LUT: black and white percentiles [%] from this image's pixel distribution (remembered per image).\n"
-                "Raise the upper bound if too bright/saturated. Double-click to type a value.",
-                "背景の LUT: 黒にするパーセンタイルと白にするパーセンタイル [%]。この像の画素の分布から (像ごとに覚える)。\n"
-                "白が多い (サチる) ときは右を上げる。ダブルクリックで数値を入力");
+            tip("Background LUT: black and white percentiles [%] of this image (remembered per image). Raise the upper "
+                "one if saturated. Double-click to type.",
+                "背景の LUT: 黒と白にするパーセンタイル [%] "
+            "(像ごとに覚えます)。サチるときは右を上げます。ダブルクリックで数値を入力。");
             ImGui::SameLine();
             ImGui::SetNextItemWidth(70 * scale_);
             if (ImGui::DragFloat("##gamma", &lutGamma_[bg_], 0.01f, 0.2f, 5.f, "Gamma %.2f", ImGuiSliderFlags_AlwaysClamp)) dirty_ = true;
@@ -3399,7 +4215,8 @@ private:
             "Cells / Not cells の絞り込み (V で Cells と Not cells を切り替え)。All は全 ROI (Random のとき、細胞でないものはマゼンタ)");
         gui::sameLineIfFits(ImGui::CalcTextSize("ROIs").x + ImGui::GetFrameHeight() * 2);
         if (ImGui::Checkbox("ROIs##show", &showRois_)) dirty_ = true;
-        tip("Show ROIs on image (Space)", "像に ROI を描く (Space)");
+        tip("Show saved ROIs on the image (Space). Added ROIs without traces stay visible.",
+            "保存済みの ROI を画像に表示します (Space)。まだ時系列のない ROI の輪郭は常に表示します。");
         ImGui::SameLine();
         if (ImGui::Checkbox(fmt("Junk (%zu)##junk", pd_.junk.stat.size()).c_str(), &showJunk_)) dirty_ = true, junkSel_ = -1;
         tip("Show deleted ROIs (from plane's junk\\ folder) as dashed gray outlines. Click on empty area over one to select and click Restore.",
@@ -3413,16 +4230,18 @@ private:
         colors[0] = "Random";
         for (int k = 1; k < IM_ARRAYSIZE(colorColumns_); ++k) colors[k] = s2p::curation::columnName(colorColumns_[k]);
         if (ImGui::Combo("Color", &color_, colors, advanced_ ? IM_ARRAYSIZE(colors) : IM_ARRAYSIZE(colors) - 4)) dirty_ = true;
-        tip(color_ ? (colorRange_ ? fmt("5th-95th percentile of finite values across all ROIs in this plane (cells and not cells): %.4g - %.4g\nBlue -> Cyan -> Yellow; out-of-range uses endpoint colors, missing values are gray", colorLo_, colorHi_)
+        tip(color_ ? (colorRange_ ? fmt("5th-95th percentile across all ROIs in this plane: %.4g - %.4g\nBlue -> Cyan -> Yellow; out of range: "
+            "the end colors; missing: gray", colorLo_, colorHi_)
                                  : "No finite values in visible ROIs; shown in gray")
                    : "Cells colored by ROI number; non-cells are magenta with a solid outline",
             color_ ? (colorRange_ ? fmt("この平面の全 ROI (cell と not a cell の両方) の有限な値の 5–95 パーセンタイル: %.4g – %.4g\n青 → シアン → 黄。範囲外は端の色、値がない ROI は灰色", colorLo_, colorHi_)
                                  : "表示中の ROI に有限な値がない。灰色で表示")
                    : "Cell は ROI 番号で決まる色、Not a cell はマゼンタの色と実線の輪郭");
         int cells = 0;
-        for (int i = 0; i < int(pd_.stat.size()); ++i) cells += isCell(i);
+        listRois();
+        for (int i = 0; i < list_.size(); ++i) cells += cellAt(i);
         ImGui::SameLine();
-        ImGui::TextDisabled("%d / %zu cells", cells, pd_.stat.size());
+        ImGui::TextDisabled("%d / %d cells", cells, list_.size());
         boxEnd();
         boxRow();
         boxBegin();
@@ -3431,16 +4250,16 @@ private:
             "手動 ROI 追加 (楕円): 像の上で Alt + 左クリックすると、指定した直径の楕円 ROI を足す");
         ImGui::SameLine();
         if (ImGui::RadioButton("Magic wand##addmode", &addMode_, 1)) imgSel_ = kSelSingle, imgPolyPts_.clear();
-        tip("Cell Magic Wand mode: click inside a cell on the image to preview its contour, adjust min/max diameter with the mouse wheel,\n"
-            "and press Enter or click Confirm to add as a manual ROI (Esc or right-click to cancel).",
-            "Cell Magic Wand モード: 像の上で細胞の中をクリックして輪郭候補を表示し、ホイールで直径範囲を調整、\n"
-            "Enter または Confirm で手動 ROI として追加 (Esc または右クリックで取り消し)。");
+        tip("Magic wand: click inside a cell to preview its contour, adjust the diameter range with the wheel, then "
+            "Enter or Confirm to add it (Esc: cancel).",
+            "Magic wand: 細胞の中をクリックして輪郭の候補を表示し、ホイールで直径の範囲を調整、Enter または Confirm "
+            "で追加します (Esc: 取り消し)。");
         if (addMode_ == 0) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(110 * scale_);
             ImGui::SliderFloat("##addum", &addUm_, 2, 40, "Add %.0f µm");
-            tip("Alt + left-click on the image to add an elliptical ROI of this diameter (re-reads the recording to extract traces)",
-                "像の上で Alt + 左クリックすると、この直径の ROI を足す (楕円。時系列は記録をもう一度読んで計算する)");
+            tip("Alt + left-click on the image to add an elliptical ROI of this diameter. Its traces are extracted with the button below.",
+                "像の上で Alt + 左クリックすると、この直径の ROI を足す (楕円)。時系列は下のボタンでまとめて抽出する");
             ImGui::SameLine();
             if (ImGui::SmallButton("Size##addum")) {  // from the cells as they are now 
                 double ux = 1, uy = 1;
@@ -3463,10 +4282,9 @@ private:
                 wandMaxUm_ = std::max(wandMaxUm_, wandMinUm_ + 0.5f);
                 wandChanged = true;
             }
-            tip("Minimum and maximum cell diameter [µm] for Magic wand (default: 0.5x to 2x of the configured diameter).\n"
-                "While a candidate is shown, scroll wheel adjusts Max diameter and Shift+wheel adjusts Min diameter.",
-                "Magic wand の最小・最大直径 [µm]（既定: 設定 diameter の 0.5〜2 倍）。\n"
-                "候補の表示中はホイールで最大直径、Shift+ホイールで最小直径を調整できます。");
+            tip("Minimum and maximum cell diameter [µm] for Magic wand. With a candidate shown: wheel changes Max, "
+                "Shift+wheel changes Min.",
+                "Magic wand の最小・最大直径 [µm]。候補の表示中はホイールで最大、Shift+ホイールで最小を変えます。");
             ImGui::SameLine();
             if (ImGui::SmallButton("Reset##wanddia")) resetWandDefaults(), wandChanged = true;
             tip("Reset min/max diameter to 0.5x - 2x of the plane's configured diameter",
@@ -3501,11 +4319,11 @@ private:
             if (wandChanged && wandHasCandidate_) runWandAt(wandSeedX_, wandSeedY_);
             if (wandHasCandidate_) {
                 ImGui::SameLine();
-                ImGui::BeginDisabled(!labelsValid_ || job_.joinable());
+                ImGui::BeginDisabled(!canAdd());
                 if (ImGui::SmallButton("Confirm##wand")) confirmWand();
                 ImGui::EndDisabled();
-                tip("Add the candidate contour as a manual ROI (Enter); extracts traces and computes ROI measures",
-                    "候補の輪郭を手動 ROI として追加 (Enter)。時系列の抽出と特徴量の計算を行います");
+                tip("Add the candidate contour as a manual ROI (Enter). Its traces are extracted with the button below.",
+                    "候補の輪郭を手動 ROI として追加 (Enter)。時系列は下のボタンでまとめて抽出します");
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Cancel##wand")) clearWandCandidate();
                 tip("Discard the current Magic wand candidate (Esc / right-click)", "現在の Magic wand 候補を取り消す (Esc / 右クリック)");
@@ -3515,23 +4333,33 @@ private:
             if (!wandErr_.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "Magic wand: %s", wandErr_.c_str());
         }
         boxEnd();
+        boxRow();  // (a row of its own: the image under it does not move as the controls of Magic wand come and go)
+        boxBegin();
+        addedControls();
+        boxEnd();
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0));
         ImGui::Dummy(ImVec2(1, pad));  // the image below the last box's line, one ItemSpacing as between the rows
         ImGui::PopStyleVar();
-        if (!curErr_.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", curErr_.c_str());
-        if (plane_ < 0 || pd_.W <= 0) return;
+        const bool tiled = tilesShown();
+        if (!curErr_.empty() && !(tiled && pd_.W <= 0))  // (a plane that cannot be read: said in its tile, the tiles staying where they are)
+            ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", curErr_.c_str());
+        if (tiled && !planesErr_.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", planesErr_.c_str());
+        if (plane_ < 0 || (pd_.W <= 0 && !tiled)) return;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float listW = std::min(520 * scale_, avail.x * 0.52f), traceH = 310 * scale_;
         double ux = 1, uy = 1;
         pdUm(ux, uy);
         const float below = ImGui::GetFrameHeightWithSpacing() + 2 * pad;  // the selection's box under the image
-        const auto fit = s2p::curation::View::fit(pd_.W, pd_.H, ux, uy, std::max(40.f, avail.x - listW - 8 * scale_),
-                                                 std::max(80.f, avail.y - traceH - below));
-        const float w = float(fit.x), h = float(fit.y);
-        rebuildRows();
-        if (dirty_) render();
+        const ImVec2 area(std::max(40.f, avail.x - listW - 8 * scale_), std::max(80.f, avail.y - traceH - below));
         ImGui::BeginGroup();
-        imagePanel(w, h);
+        if (tiled) tilesPanel(area);
+        else {
+            const auto fit = s2p::curation::View::fit(pd_.W, pd_.H, ux, uy, area.x, area.y);
+            const float w = float(fit.x), h = float(fit.y);
+            rebuildRows();
+            if (dirty_) render();
+            imagePanel(w, h);
+        }
         // How ROIs are selected on the image, under it: Single (a click), Rect (a box dragged), Polygon
         boxRow();
         boxBegin();
@@ -3544,16 +4372,16 @@ private:
             "像の上の ROI をクリックで選ぶ (Ctrl: 追加 / 解除、Shift: 一覧の順で範囲)。左ドラッグ: 移動");
         ImGui::SameLine();
         ImGui::RadioButton("Rect##imgsel", &imgSel_, kSelRect);
-        tip("Drag a rectangle on the image: the ROIs whose centres are inside are selected (Ctrl held: added to the selection).\n"
-            "A click still selects one ROI. Middle-drag: pan.",
-            "像の上で四角をドラッグ: 中心が中にある ROI を選ぶ (Ctrl を押していれば今の選択に足す)。\n"
-            "クリックは 1 つの ROI を選ぶ。中ボタンのドラッグ: 移動");
+        tip("Drag a rectangle: the ROIs whose centres are inside are selected (Ctrl: add to the selection). A click "
+            "still selects one ROI. Middle-drag: pan.",
+            "四角をドラッグ: 中心が中にある ROI を選びます (Ctrl: 選択に足す)。クリックは 1 つの ROI "
+            "を選びます。中ボタンのドラッグ: 移動");
         ImGui::SameLine();
         ImGui::RadioButton("Polygon##imgsel", &imgSel_, kSelPolygon);
-        tip("Select ROIs on the image by a polygon: click its corners; close it by clicking its first corner, a double click,\n"
-            "a right click or Enter (Ctrl held: added to the selection). The ROIs whose centres are inside are selected. Esc: drop it.",
-            "像の上で多角形で ROI を選ぶ: 角をクリックで置き、最初の角のクリック、ダブルクリック、右クリック、Enter で閉じる\n"
-            "(Ctrl を押していれば今の選択に足す)。中心が中にある ROI を選ぶ。Esc: やめる");
+        tip("Click the corners of a polygon; close it with a double click, a right click or Enter. The ROIs whose "
+            "centres are inside are selected (Ctrl: add). Esc: drop it.",
+            "多角形の角をクリックで置き、ダブルクリック、右クリック、Enter で閉じます。中心が中にある ROI を選びます "
+            "(Ctrl: 今の選択に足す)。Esc: やめる。");
         if (imgSel_ != selBefore) {
             imgPolyPts_.clear();
             if (imgSel_ != kSelSingle) addMode_ = 0, clearWandCandidate();  // (a click in Magic wand adds a contour)
@@ -3563,46 +4391,192 @@ private:
         const float columnH = ImGui::GetItemRectSize().y;
         ImGui::SameLine();
         ImGui::BeginChild("rois", ImVec2(0, columnH), ImGuiChildFlags_None);
-        roiPanel();
+        if (pd_.W > 0 || tiled) roiPanel();
         ImGui::EndChild();
-        traces();
+        if (pd_.W > 0) traces();
+    }
+    // ---- All planes: every plane of the result in a grid of tiles (as suite2p's combined view shows them). One of them, the
+    // framed one, is plane_ / pd_, as when it is shown alone. A press on another tile frames that one first, so the same
+    // press selects, labels or adds there. The ROI table and the Multi-D feature view are of every plane (list_).
+    bool tilesShown() const { return allPlanes_ && planes_.size() > 1; }
+    void staleTile(int k) { if (k >= 0 && k < int(tiles_.size())) tiles_[size_t(k)]->key.clear(); }
+    void staleTiles() { for (auto& t : tiles_) t->key.clear(); }
+    void showAllPlanes(bool on) {
+        leaveTiles_ = false;
+        if (on == allPlanes_) return;
+        allPlanes_ = on, goPlane_ = -1, planesErr_.clear();
+        clearScatterRange(), scatterView_.reset(), scatterPan_ = false;
+        pcaFor_ = -2, umap_.reset(), invalidateTraceDisplay();
+        selects_.assign(planes_.size(), {});
+        listRois();
+        if (on) return;
+        stopMeasures();
+        slots_ = std::vector<planeslots::Slot>(planes_.size());  // (the other planes' traces let go)
+        tiles_.clear();
+    }
+    void tilesPanel(const ImVec2& area) {
+        const int n = int(planes_.size());
+        while (int(tiles_.size()) < n) tiles_.push_back(std::make_unique<PlaneTile>());
+        const auto plane = [&](int k) -> const s2p::PlaneData& { return k == plane_ ? pd_ : slots_[size_t(k)].pd; };
+        double aspect = 0;  // the tallest plane's, on the sample
+        for (int k = 0; k < n; ++k)
+            if (const s2p::PlaneData& p = plane(k); p.W > 0 && p.H > 0) {
+                double ux = 1, uy = 1;
+                umOf(p, ux, uy);
+                aspect = std::max(aspect, p.H * uy / (p.W * ux));
+            }
+        const float gap = 6 * scale_;
+        const auto t = planeslots::tiles(n, area.x, area.y, aspect, gap, gap, ImGui::GetTextLineHeight() + 4 * scale_);
+        const ImVec2 o = ImGui::GetCursorScreenPos(), m = ImGui::GetMousePos();
+        const int over = ImGui::IsWindowHovered() ? t.at(m.x - o.x, m.y - o.y) : -1;
+        const bool label = over >= 0 && m.y - o.y < t.y(over) + t.labelH;
+        const bool adding = job_.joinable() && jobKind_ == kAdd;
+        if (over >= 0 && over != plane_ && !adding &&
+            (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsMouseClicked(ImGuiMouseButton_Middle)))
+            openPlane(over);
+        if (label && over == plane_ && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) leaveTiles_ = true;
+        rebuildRows();
+        if (dirty_ && pd_.W > 0) render();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled), text = ImGui::GetColorU32(ImGuiCol_Text);
+        int toRead = -1;
+        for (int k = 0; k < n; ++k) {
+            const s2p::PlaneData& p = plane(k);
+            const planeslots::Slot& slot = slots_[size_t(k)];
+            const bool current = k == plane_;
+            const ImVec2 at(o.x + t.x(k), o.y + t.y(k)), pic(at.x, at.y + t.labelH), end(at.x + t.grid.w, pic.y + t.grid.h);
+            std::string line = planes_[size_t(k)].filename().u8string();
+            if (p.W > 0) {
+                size_t cells = 0;
+                for (size_t i = 0; i < p.stat.size(); ++i) cells += p.iscell[2 * i] > 0.5;
+                line += fmt("  %s  %zu / %zu cells", p.name.c_str(), cells, p.stat.size());
+            }
+            dl->PushClipRect(at, end, true);
+            dl->AddText(ImVec2(at.x + 3 * scale_, at.y + 2 * scale_), current ? text : dim, line.c_str());
+            dl->PopClipRect();
+            if (p.W <= 0 || p.H <= 0) {
+                const bool failed = current || slot.state == planeslots::Slot::Failed;
+                const std::string& why = current ? curErr_ : slot.err;
+                dl->AddText(nullptr, 0.f, ImVec2(pic.x + 6 * scale_, pic.y + 6 * scale_), failed ? IM_COL32(255, 115, 90, 255) : dim,
+                            failed ? why.c_str() : "Reading...", nullptr, std::max(20.f, t.grid.w - 12 * scale_));
+                if (!failed && toRead < 0) toRead = k;
+            } else {
+                double ux = 1, uy = 1;
+                umOf(p, ux, uy);
+                const auto fit = s2p::curation::View::fit(p.W, p.H, ux, uy, t.grid.w, t.grid.h);
+                ImGui::PushID(k);
+                ImGui::SetCursorScreenPos(pic);
+                if (current) imagePanel(float(fit.x), float(fit.y));
+                else tileImage(k, p, float(fit.x), float(fit.y), adding);
+                ImGui::PopID();
+            }
+            dl->AddRect(ImVec2(at.x - 1, at.y - 1), ImVec2(end.x + 1, end.y + 1),
+                        current ? ImGui::GetColorU32(ImGuiCol_CheckMark) : ImGui::GetColorU32(ImGuiCol_Border), 0, 0, (current ? 2.f : 1.f) * scale_);
+        }
+        ImGui::SetCursorScreenPos(o);
+        ImGui::Dummy(ImVec2(t.width(), t.height()));  // (the ROI list beside them)
+        if (label && !ImGui::IsAnyMouseDown())
+            ImGui::SetTooltip("%s", gui::pickText(gui::japaneseTooltips(), "Click: curate this plane. Double-click: show it alone.",
+                                                  "クリック: この plane を curation する。ダブルクリック: この plane だけを表示する。"));
+        // The others read one a frame, so that each appears when it is there; not while a Run writes them
+        if (toRead >= 0 && !(job_.joinable() && jobKind_ == kRun)) {
+            planeslots::load(slots_[size_t(toRead)], planes_[size_t(toRead)]), staleTile(toRead);
+            invalidateTraceDisplay(), listRois();  // (the places after it have moved)
+        } else if (toRead < 0 && std::exchange(scrollAdded_, false) && select_.active >= 0) scrollTo_ = placeHere(select_.active);
+    }
+    // Another plane's tile: its picture as the image is shown now. Only looked at and zoomed here: a press has made it the
+    // plane being curated before this (tilesPanel).
+    void tileImage(int k, const s2p::PlaneData& p, float w, float h, bool adding) {
+        PlaneTile& tile = *tiles_[size_t(k)];
+        const int b = std::clamp(bg_, 0, 6);
+        const std::string key = fmt("%d %d %d %d %d %d %g %g %g", bg_, show_, int(showRois_), int(showJunk_), int(selectedOnly_), color_, lutLo_[b], lutHi_[b], lutGamma_[b]);
+        if (tile.key != key) {
+            ColorRange range;
+            renderPlane(p, selects_[size_t(k)], -1, nullptr, tile.tex, tile.map, tile.junkMap, range);
+            tile.key = key;
+        }
+        const ImVec2 p0 = ImGui::GetCursorScreenPos(), m = ImGui::GetMousePos();
+        ImGui::InvisibleButton("##roiimage", ImVec2(w, h));
+        ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+        const bool hovered = ImGui::IsItemHovered();
+        const double sx = (m.x - p0.x) / w, sy = (m.y - p0.y) / h;
+        if (hovered && ImGui::GetIO().MouseWheel != 0) view_.wheel(ImGui::GetIO().MouseWheel, sx, sy);
+        ImGui::GetWindowDrawList()->AddImage(ImTextureID(tile.tex.srv), p0, ImVec2(p0.x + w, p0.y + h),
+                                           ImVec2(float(view_.x), float(view_.y)), ImVec2(float(view_.u(1)), float(view_.v(1))));
+        drawDetectArea(p, p0, w, h);
+        drawAdded(k, p, p0, w, h);
+        if (!hovered) return;
+        const auto pixel = view_.pixel(m.x - p0.x, m.y - p0.y, w, h, p.W, p.H);
+        const int x = std::clamp(int(std::floor(pixel.x)), 0, p.W - 1), y = std::clamp(int(std::floor(pixel.y)), 0, p.H - 1);
+        const int r = tile.map[size_t(y) * p.W + x];
+        ImGui::SetTooltip(adding ? gui::pickText(gui::japaneseTooltips(), "%s  x %d, y %d%s\nThe traces of the added ROIs are being extracted: wait for them.",
+                                                 "%s  x %d, y %d%s\n追加した ROI の時系列を抽出しています。終わるまで待ってください。")
+                                 : gui::pickText(gui::japaneseTooltips(), "%s  x %d, y %d%s\nLeft-click: curate this plane (and select the ROI), right-click: toggle cell / not cell\nWheel: zoom (all planes)",
+                                                 "%s  x %d, y %d%s\n左クリック: この plane を curation する (ROI の上なら選ぶ)、右クリック: cell / not cell を切り替え\nホイール: 拡大 / 縮小 (全部の plane)"),
+                          planes_[size_t(k)].filename().u8string().c_str(), x, y, ((r >= 0 ? fmt("  ROI %d", r) : std::string()) + addedText(k, x, y, false)).c_str());
+    }
+    // The area this result was detected in (Define area), over a plane's picture
+    void drawDetectArea(const s2p::PlaneData& p, const ImVec2& p0, float w, float h) const {
+        if (!showRois_ || !p.ops.is_object() || !p.ops.contains("detect_area")) return;
+        try {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(p0, ImVec2(p0.x + w, p0.y + h), true);
+            std::vector<ImVec2> pts;
+            for (const auto& polygon : p.ops.at("detect_area").get<std::vector<std::vector<std::array<double, 2>>>>()) {
+                pts.clear();
+                for (const auto& v : polygon)
+                    pts.push_back(ImVec2(p0.x + float((v[0] - view_.x) * view_.zoom * w), p0.y + float((v[1] - view_.y) * view_.zoom * h)));
+                dl->AddPolyline(pts.data(), int(pts.size()), IM_COL32(90, 220, 255, 190), ImDrawFlags_Closed, 1.5f * scale_);
+            }
+            dl->PopClipRect();
+        } catch (const std::exception&) {
+        }
     }
     void rebuildRows() {
+        listRois();
         rows_.clear();
-        for (int i = 0; i < int(pd_.stat.size()); ++i)
-            if (s2p::curation::inGroup(isCell(i), show_)) rows_.push_back(i);
-        s2p::curation::sortRows(rows_, pd_.stat, pd_.iscell, sortColumn_, sortAscending_);
+        for (int i = 0; i < list_.size(); ++i)
+            if (s2p::curation::inGroup(cellAt(i), show_)) rows_.push_back(i);
+        if (tilesShown() && sortByPlane_) {  // (the list's own order: by the plane, then the ROI #)
+            if (!sortAscending_) std::stable_sort(rows_.begin(), rows_.end(), [&](int a, int b) { return list_.at(a).plane > list_.at(b).plane; });
+            return;
+        }
+        planerois::sortRows(rows_, list_, [&](int i) { return valueAt(i, sortColumn_); }, sortAscending_);
         if (sortByType_)  // by its type's name, none last, ties by ROI # 
             std::stable_sort(rows_.begin(), rows_.end(), [&](int a, int b) {
-                const std::string &x = pd_.stat[size_t(a)].type, &y = pd_.stat[size_t(b)].type;
+                const std::string &x = statAt(a).type, &y = statAt(b).type;
                 if (x.empty() != y.empty()) return y.empty();
                 if (x != y) return sortAscending_ ? x < y : x > y;
                 return a < b;
             });
     }
-    // The image zoomed to ROI i: a square 4 times its extent, at least 40 um (40 px without a pixel size) across, as the
+    // The image zoomed to the ROI at place i: a square 4 times its extent, at least 40 um (40 px without a pixel size) across, as the
     // post-process window's zoomed image; Reset view goes back to the whole image.
     void zoomToRoi(int i) {
-        if (i < 0 || i >= int(pd_.stat.size()) || pd_.W <= 0 || pd_.H <= 0) return;
-        const DisplayPixels st(pd_.stat[size_t(i)], pd_.W, pd_.H);
+        if (i >= 0 && i < list_.size()) zoomTo(planeOf(list_.at(i).plane), statAt(i));
+    }
+    void zoomTo(const s2p::PlaneData& pd, const s2p::RoiStat& roi) {
+        if (pd.W <= 0 || pd.H <= 0) return;
+        const DisplayPixels st(roi, pd.W, pd.H);
         if (st.xpix.empty() || st.ypix.size() != st.xpix.size()) return;
         double ux = 1, uy = 1;
-        pdUm(ux, uy);
+        umOf(pd, ux, uy);
         const auto [x0, x1] = std::minmax_element(st.xpix.begin(), st.xpix.end());
         const auto [y0, y1] = std::minmax_element(st.ypix.begin(), st.ypix.end());
         const double side = std::max({40.0, 4 * (*x1 - *x0 + 1) * ux, 4 * (*y1 - *y0 + 1) * uy});  // on the sample
         // (the view shows 1 / zoom of the image along both axes)
-        const double frac = std::max(side / (pd_.W * ux), side / (pd_.H * uy));
+        const double frac = std::max(side / (pd.W * ux), side / (pd.H * uy));
         view_.zoom = std::clamp(1.0 / std::max(1e-9, frac), 1.0, 32.0);
-        view_.x = (*x0 + *x1 + 1) / 2.0 / pd_.W - 0.5 / view_.zoom, view_.y = (*y0 + *y1 + 1) / 2.0 / pd_.H - 0.5 / view_.zoom;
+        view_.x = (*x0 + *x1 + 1) / 2.0 / pd.W - 0.5 / view_.zoom, view_.y = (*y0 + *y1 + 1) / 2.0 / pd.H - 0.5 / view_.zoom;
         view_.clamp();
         dirty_ = true;
     }
     void pick(int i) {
         const auto& io = ImGui::GetIO();
-        select_.click(i, rows_, io.KeyCtrl, io.KeyShift);
-        scrollTo_ = select_.active;
-        dirty_ = true;
+        auto all = joined();
+        all.click(i, rows_, io.KeyCtrl, io.KeyShift);
+        setSelection(all);
+        scrollTo_ = all.active;
     }
     // A click is committed on release; once the drag threshold is crossed it stays a pan .
     void imagePanel(float w, float h) {
@@ -3630,6 +4604,7 @@ private:
         if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsMouseDown(ImGuiMouseButton_Right) &&
             !ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             imageDown_ = true; imageDragged_ = false; imageAlt_ = io.KeyAlt; imageChord_ = false; imageStart_ = imageLast_ = m;
+            imageP0_ = p0, imageSize_ = ImVec2(w, h);
         }
         if (imageDown_ && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))) imageChord_ = true;
         if (imageDown_ && (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseReleased(ImGuiMouseButton_Left))) {
@@ -3651,12 +4626,19 @@ private:
                 const double x0 = std::min(a.x, px), x1 = std::max(a.x, px), y0 = std::min(a.y, py), y1 = std::max(a.y, py);
                 selectCentresInside([&](double cx, double cy) { return cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1; });
             } else if (hovered && !imageDragged_ && !imageChord_) {
+                // Where the image was when it was pressed: a press on another tile of All planes shows that plane's warnings
+                // over the image, which moves it before the release.
+                const ImVec2 p0 = imageP0_;
+                const float w = imageSize_.x, h = imageSize_.y;
+                const auto pixel = view_.pixel(m.x - p0.x, m.y - p0.y, w, h, pd_.W, pd_.H);
+                const double px = pixel.x, py = pixel.y;
+                const int x = std::clamp(int(std::floor(px)), 0, pd_.W - 1), y = std::clamp(int(std::floor(py)), 0, pd_.H - 1);
                 const int r = map_[size_t(y) * pd_.W + x], jr = r < 0 ? junkAt(x, y) : -1;
                 if (addMode_ == 1) runWandAt(px - 0.5, py - 0.5);
                 else if (imageAlt_) addAt(float(px - .5), float(py - .5));
                 else if (imgSel_ == kSelPolygon) imgPolyClick(m, p0, w, h, px, py);
                 else if (jr >= 0) junkSel_ = jr, dirty_ = true;  // a junk ROI (shown, none on top of it)
-                else junkSel_ = -1, pick(r);
+                else junkSel_ = -1, pick(placeHere(r));
             }
             imageDown_ = false;
         }
@@ -3684,24 +4666,13 @@ private:
         } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !imageDown_ &&
             !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
             const int roi = map_[size_t(y) * pd_.W + x];
-            if (roi >= 0 && roi < int(pd_.stat.size()) && labelsValid_) setCell(roi, !isCell(roi));
+            if (const int a = addedAt(plane_, x, y); a >= 0) removeAdded(plane_, a);  // (drawn over the others)
+            else if (roi >= 0 && roi < int(pd_.stat.size()) && labelsValid_) setCell(placeHere(roi), !isCell(roi));
         }
         ImGui::GetWindowDrawList()->AddImage(ImTextureID(tex_.srv), p0, ImVec2(p0.x + w, p0.y + h),
                                            ImVec2(float(view_.x), float(view_.y)), ImVec2(float(view_.u(1)), float(view_.v(1))));
-        if (showRois_ && pd_.ops.is_object() && pd_.ops.contains("detect_area")) {  // the area this result was detected in (Define area)
-            try {
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                dl->PushClipRect(p0, ImVec2(p0.x + w, p0.y + h), true);
-                std::vector<ImVec2> pts;
-                for (const auto& polygon : pd_.ops.at("detect_area").get<std::vector<std::vector<std::array<double, 2>>>>()) {
-                    pts.clear();
-                    for (const auto& v : polygon) pts.push_back(imgToScreen(ImVec2(float(v[0] * pd_.W), float(v[1] * pd_.H)), p0, w, h));
-                    dl->AddPolyline(pts.data(), int(pts.size()), IM_COL32(90, 220, 255, 190), ImDrawFlags_Closed, 1.5f * scale_);
-                }
-                dl->PopClipRect();
-            } catch (const std::exception&) {
-            }
-        }
+        drawDetectArea(pd_, p0, w, h);
+        drawAdded(plane_, pd_, p0, w, h);
         auto drawWandContour = [&](const s2p::MagicWandResult& wr, ImU32 lineCol, ImU32 fillCol, bool drawBounds) {
             if (!wr.ok || wr.contourX.size() < 3) return;
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -3762,16 +4733,16 @@ private:
                                    ? "x %d, y %d%s%s\nMagic wand: 左クリックで輪郭候補を表示、Enter / Confirm で手動 ROI を追加、Esc / 右クリックで取り消し\n候補表示中: ホイールで最大直径、Shift + ホイールで最小直径を調整 (Ctrl + ホイール: 拡大 / 縮小)、左ドラッグ: 移動"
                                    : "x %d, y %d%s%s\nMagic wand: left-click to preview contour, Enter / Confirm to add manual ROI, Esc / right-click to cancel\nWith candidate: wheel adjusts Max diameter, Shift + wheel adjusts Min diameter (Ctrl + wheel: zoom), left-drag: pan")
                                : rectMode ? (gui::japaneseTooltips()
-                                   ? "x %d, y %d%s%s\n四角: ドラッグで囲んだ ROI (中心が中) を選ぶ (Ctrl: 足す)、クリック: 1 つ選ぶ\nAlt + 左クリック: ROI を追加、ホイール: 拡大 / 縮小、中ボタンのドラッグ: 移動"
-                                   : "x %d, y %d%s%s\nRect: drag a box to select the ROIs whose centres are inside (Ctrl: add); click: select one\nAlt + left-click: add ROI, wheel: zoom, middle-drag: pan")
+                                   ? "x %d, y %d%s%s\n四角: ドラッグで囲んだ ROI (中心が中) を選ぶ (Ctrl: 足す)\nクリック: 1 つ選ぶ\nAlt + 左クリック: ROI を追加、ホイール: 拡大 / 縮小、中ボタンのドラッグ: 移動"
+                                   : "x %d, y %d%s%s\nRect: drag a box to select the ROIs with centres inside (Ctrl: add)\nClick: select one\nAlt + left-click: add ROI, wheel: zoom, middle-drag: pan")
                                : imgPoly ? (gui::japaneseTooltips()
-                                   ? "x %d, y %d%s%s\n多角形: クリックで角を置く、最初の角 / ダブルクリック / 右クリック / Enter で閉じて選ぶ (Ctrl: 足す)\nEsc: やめる、Alt + 左クリック: ROI を追加、ホイール: 拡大 / 縮小、左ドラッグ: 移動"
-                                   : "x %d, y %d%s%s\nPolygon: click to put a corner; its first corner, a double click, a right click or Enter closes it and selects (Ctrl: add)\nEsc: drop it, Alt + left-click: add ROI, wheel: zoom, left-drag: pan")
+                                   ? "x %d, y %d%s%s\n多角形: クリックで角を置く (Ctrl: 選択に足す)\n閉じて選ぶ: 最初の角 / ダブルクリック / 右クリック / Enter\nEsc: やめる、Alt + 左クリック: ROI を追加、ホイール: 拡大 / 縮小、左ドラッグ: 移動"
+                                   : "x %d, y %d%s%s\nPolygon: click to put corners (Ctrl: add to the selection)\nClose and select: first corner, double click, right click or Enter\nEsc: drop it, Alt + left-click: add ROI, wheel: zoom, left-drag: pan")
                                : gui::japaneseTooltips()
                                    ? "x %d, y %d%s%s\n左クリック: 選択 (Ctrl: 追加 / 解除、Shift: 一覧の順で範囲)\nAlt + 左クリック: ROI を追加、右クリック: cell / not cell を切り替え\nホイール: 拡大 / 縮小、左ドラッグ: 移動"
                                    : "x %d, y %d%s%s\nLeft-click: select (Ctrl: toggle, Shift: range in list)\nAlt + left-click: add ROI, right-click: toggle cell / not cell\nWheel: zoom, left-drag: pan";
             ImGui::SetTooltip(help,
-                              x, y, r >= 0 ? fmt("  ROI %d  %s", r, sizeOf(pd_.stat[size_t(r)]).c_str()).c_str() : "",
+                              x, y, ((r >= 0 ? fmt("  ROI %d  %s", r, sizeOf(pd_.stat[size_t(r)]).c_str()) : std::string()) + addedText(plane_, x, y, true)).c_str(),
                               jr >= 0 ? fmt("  Junk %d  %s", jr, sizeOf(pd_.junk.stat[size_t(jr)]).c_str()).c_str() : "");
         }
     }
@@ -3784,10 +4755,13 @@ private:
     // to the selection with Ctrl
     template <class F> void selectCentresInside(F&& inside) {
         std::vector<int> in;
-        if (ImGui::GetIO().KeyCtrl) in.assign(select_.chosen.begin(), select_.chosen.end());
+        if (ImGui::GetIO().KeyCtrl) {
+            const auto all = joined();
+            in.assign(all.chosen.begin(), all.chosen.end());
+        }
         for (int i = 0; i < int(pd_.stat.size()); ++i) {
             const double cx = pd_.stat[size_t(i)].med[1] + 0.5, cy = pd_.stat[size_t(i)].med[0] + 0.5;
-            if (visible(i) && inside(cx, cy) && std::find(in.begin(), in.end(), i) == in.end()) in.push_back(i);
+            if (visible(i) && inside(cx, cy) && std::find(in.begin(), in.end(), placeHere(i)) == in.end()) in.push_back(placeHere(i));
         }
         selectRois(in);
     }
@@ -3839,7 +4813,8 @@ private:
             else {
                 errorlog::write("neo2p-view", fmt("extraction: junk %d restored as ROI %d (%s)", junkSel_, back, pd_.dir.u8string().c_str()));
                 junkSel_ = -1;
-                selectRois({back});
+                listRois();
+                selectRois({placeHere(back)});
             }
             dirty_ = true;
         }
@@ -3856,30 +4831,51 @@ private:
         using namespace s2p::curation;
         const float featureBottom = mdViewButton();
         junkLine();
+        listRois();
         const int active = select_.active;
+        const auto chosenRois = planerois::byPlane(list_, joined().chosen);
+        size_t chosenCount = 0;
+        for (const auto& e : chosenRois) chosenCount += e.second.size();
+        const std::string inPlanes = chosenRois.size() > 1 ? fmt(" in %zu planes", chosenRois.size()) : std::string();
         if (active >= 0 && active < int(pd_.stat.size())) {
-            ImGui::Text("ROI %d%s  %zu selected", active, pd_.stat[size_t(active)].manual ? " (manual)" : "", select_.chosen.size());
+            const auto maxModel = pd_.ops.find("max_model");
+            const std::string ranModel = maxModel != pd_.ops.end() && maxModel->is_string() ? maxModel->get<std::string>() : std::string();
+            ImGui::Text("%s%s%s  %zu selected%s", roiName(placeHere(active)).c_str(), pd_.stat[size_t(active)].manual ? " (manual)" : "",
+                        detectedByLabel(pd_.stat[size_t(active)].detectedBy, ranModel).c_str(), chosenCount, inPlanes.c_str());
         } else {
-            ImGui::Text("%zu selected", select_.chosen.size());
+            ImGui::Text("%zu selected%s", chosenCount, inPlanes.c_str());
         }
         if (const auto backend = pd_.ops.find("cnn_backend"); backend != pd_.ops.end() && backend->is_string()) {
             // The feature-view button overlays the right side of the first two lines.
             ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), featureBottom + ImGui::GetStyle().ItemSpacing.y));
-            const auto label = "neoSoma CNN (Beta)  " + backend->get_ref<const std::string&>();
+            const std::string detectorId = pd_.ops.value("detector", "");
+            const bool maxDetector = detectorId == "neosoma-residual-cnn" || detectorId == "max-cellpose-sam";
+            // (max_model: absent in results of before v0.9.7, which are Max 1.0's)
+            auto shown = neo2p::CnnModel::Max10;
+            if (const auto id = pd_.ops.find("max_model"); maxDetector && id != pd_.ops.end() && id->is_string())
+                neo2p::parseCnnModel(id->get_ref<const std::string&>(), shown);
+            auto label = std::string(maxDetector ? neo2p::cnnModelName(shown) : "neoSoma CNN 1.0 Light") + "  " +
+                         backend->get_ref<const std::string&>();
+            // Max joined with Cellpose-SAM: both, so that the line does not read as Max alone.
+            if (const auto cellpose = pd_.ops.find("cellpose"); cellpose != pd_.ops.end() && cellpose->is_object())
+                label += "  \xC3\x97  Cellpose-SAM  " + cellpose->value("backend", std::string());
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextWrapped("%s", label.c_str());
             ImGui::PopStyleColor();
             if (const auto reason = pd_.ops.find("cnn_fallback"); reason != pd_.ops.end() && reason->is_string())
                 tip(reason->get_ref<const std::string&>());
-            if (active >= 0 && active < int(pd_.stat.size()) && neo2p::core::finiteBits(pd_.stat[size_t(active)].cnnScore)) {
+            if (maxDetector && active >= 0 && active < int(pd_.stat.size()) && neo2p::core::finiteBits(pd_.stat[size_t(active)].residualScore)) {
+                const auto& st = pd_.stat[size_t(active)];
+                ImGui::TextDisabled("Centre (y, x) (%.1f, %.1f)  Score %.4f", st.residualCenter[0], st.residualCenter[1], st.residualScore);
+            } else if (active >= 0 && active < int(pd_.stat.size()) && neo2p::core::finiteBits(pd_.stat[size_t(active)].cnnScore)) {
                 gui::sameLineIfFits(ImGui::CalcTextSize("CNN score 0.000").x);
                 ImGui::TextDisabled("CNN score %.3f", pd_.stat[size_t(active)].cnnScore);
                 tip("Relative score used to rank candidates within this plane. It does not estimate a probability.",
                     "この面の候補を順位付けした相対スコアです。細胞である確率とは異なります。");
             }
         }
-        const bool adding = !labelsValid_ || (job_.joinable() && jobKind_ == kAdd);
-        ImGui::BeginDisabled(select_.chosen.empty() || adding);
+        const bool adding = !labelsReady() || (job_.joinable() && jobKind_ == kAdd);
+        ImGui::BeginDisabled(noneSelected() || adding);
         if (ImGui::Button("Cell (G)")) labelSelected(true);
         tip("Mark all selected ROIs as cell (G); saved immediately to iscell.npy", "選択した ROI 全部を細胞に (G)。iscell.npy にすぐ保存");
         ImGui::SameLine();
@@ -3887,51 +4883,54 @@ private:
         tip("Mark all selected ROIs as not a cell (B)", "選択した ROI 全部を細胞でないものに (B)");
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::BeginDisabled(!labelsValid_ || select_.chosen.empty() || job_.joinable());
+        ImGui::BeginDisabled(!labelsReady() || noneSelected() || job_.joinable());
         if (ImGui::Button("Junk (X)")) removeSelected();
         ImGui::EndDisabled();
-        tip("Delete all selected ROIs (detected or manually added; X / Delete). Removes them from all files and saves the original Run results in plane's detected\\ on first deletion.\n"
-            "To merely mark as non-cell without deleting, use Not a cell (B).",
-            "選択した ROI を全部消す (検出した ROI も、手で足した ROI も。X / Delete でも)。全部のファイルから除き、最初に消したときに\n"
-            "Run の結果を plane のフォルダの detected\\ に残す。細胞でないことにするだけなら Not a cell (B)");
+        tip("Delete the selected ROIs from all files (X / Delete). The original Run results are kept in the plane's "
+            "detected\\ folder. To only mark them, use Not a cell (B).",
+            "選択した ROI を全部のファイルから消します (X / Delete)。元の Run の結果は plane の detected\\ "
+            "に残ります。細胞でないとするだけなら Not a cell (B)。");
         typeControls();
-        const auto planeClassifier = pd_.ops.find("classifier");
-        if (planeClassifier != pd_.ops.end() && *planeClassifier == neo2p::kCnnClassifier) {
+        const bool reading = planesReading();
+        const auto cnnPlanes = planesWith([](const s2p::PlaneData& p) {
+            const auto classifier = p.ops.find("classifier");
+            return classifier != p.ops.end() && *classifier == neo2p::kCnnClassifier;
+        });
+        if (!cnnPlanes.empty()) {
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::SliderFloat("##cnncut", &cnnCut_, 0.f, 1.f, "CNN Prob %.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SameLine();
-            ImGui::BeginDisabled(!labelsValid_ || job_.joinable());
-            if (ImGui::SmallButton(fmt("Apply CNN Prob >= %.2f##cnnreview", cnnCut_).c_str()) && !pastRunAsked()) {
-                if (s2p::applyCnnClassifier(pd_, std::round(100.0 * cnnCut_) / 100, curErr_)) {
-                    curErr_.clear();
+            ImGui::BeginDisabled(!labelsReady() || reading || job_.joinable());
+            if (ImGui::SmallButton(fmt("Apply CNN Prob >= %.2f%s##cnnreview", cnnCut_, toPlanes(cnnPlanes.size()).c_str()).c_str()) && !pastRunAsked()) {
+                if (editPlanes(cnnPlanes, [&](s2p::PlaneData& p, const std::vector<int>&, std::string& err) {
+                        return s2p::applyCnnClassifier(p, std::round(100.0 * cnnCut_) / 100, err);
+                    }))
                     rebuildRows();
-                    dirty_ = true;
-                }
             }
             ImGui::EndDisabled();
-            tip(fmt("Save Cell labels for all CNN-scored ROIs in this plane, overwriting edits. "
-                    "Leaves hand-drawn ROIs and Prob unchanged. Default cut %.2f. Scores are relative.", neo2p::cnn::cell_fit::threshold),
-                fmt("この面で CNN の判定値がある ROI の Cell 判定を一括保存し、手で変更した判定も上書きします。"
-                    "手描き ROI と Prob は保持します。初期閾値は %.2f です。スコアは相対値です。", neo2p::cnn::cell_fit::threshold));
+            applyTip(cnnPlanes, fmt("Set the Cell labels of all ROIs scored by neoSoma CNN 1.0 Light in this plane, overwriting manual "
+                "edits. Hand-drawn ROIs and Prob stay. Default cut %.2f.", neo2p::cnn::cell_fit::threshold),
+                fmt("この面で neoSoma CNN 1.0 Light のスコアがある ROI の Cell 判定を一括で保存します "
+                    "(手で変えた判定も上書き)。手描き ROI と Prob は保持します。初期閾値 %.2f。", neo2p::cnn::cell_fit::threshold));
         }
         const bool hasSomaScores = planeHasSomaScores();
         if (hasSomaScores) {
+            const auto somaPlanes = planesWith([](const s2p::PlaneData& p) { return hasSomaScore(p); });
             ImGui::SetNextItemWidth(120 * scale_);
             ImGui::SliderFloat("##somacut", &somaCut_, 0.f, 1.f, "neoSoma %.2f", ImGuiSliderFlags_AlwaysClamp);
             ImGui::SameLine();
-            ImGui::BeginDisabled(!labelsValid_ || job_.joinable());
-            if (ImGui::SmallButton(fmt("Apply neoSoma >= %.2f##somareview", somaCut_).c_str()) && !pastRunAsked()) {
-                if (s2p::applySomaScore(pd_, std::round(100.0 * somaCut_) / 100, curErr_)) {
-                    curErr_.clear();
+            ImGui::BeginDisabled(!labelsReady() || reading || job_.joinable());
+            if (ImGui::SmallButton(fmt("Apply neoSoma >= %.2f%s##somareview", somaCut_, toPlanes(somaPlanes.size()).c_str()).c_str()) && !pastRunAsked()) {
+                if (editPlanes(somaPlanes, [&](s2p::PlaneData& p, const std::vector<int>&, std::string& err) {
+                        return s2p::applySomaScore(p, std::round(100.0 * somaCut_) / 100, err);
+                    }))
                     rebuildRows();
-                    dirty_ = true;
-                }
             }
             ImGui::EndDisabled();
-            tip(fmt("Update all scored Cell labels in this plane, including any manual edits. Keeps the original Prob column. "
-                    "The built-in neoSoma classifier uses %.2f. Scores represent relative evidence for a cell.", neo2p::somaScoreThreshold()),
-                fmt("この面でスコアのある ROI の Cell 判定を一括更新し、手で変更した判定も上書きします。Prob 列は保持します。"
-                    "組み込み neoSoma の閾値は %.2f です。スコアは相対値です。", neo2p::somaScoreThreshold()));
+            applyTip(somaPlanes, fmt("Set the Cell labels of all scored ROIs in this plane, overwriting manual edits. Prob stays. The "
+                "built-in neoSoma classifier uses %.2f.", neo2p::somaScoreThreshold()),
+                fmt("この面でスコアのある ROI の Cell 判定を一括で更新します (手で変えた判定も上書き)。Prob "
+                    "列は保持します。組み込み neoSoma の閾値は %.2f です。", neo2p::somaScoreThreshold()));
             if (active >= 0 && active < int(pd_.stat.size()) && neo2p::core::finiteBits(pd_.stat[size_t(active)].somaScore)) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("Score %.3f", pd_.stat[size_t(active)].somaScore);
@@ -3940,19 +4939,16 @@ private:
         ImGui::SetNextItemWidth(120 * scale_);
         ImGui::SliderFloat("##neoprobthreshold", &neoThreshold_, 0.f, 1.f, "NeoProb %.2f", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
-        const bool hasScores = std::any_of(pd_.stat.begin(), pd_.stat.end(), [](const auto& st) { return std::isfinite(st.neoProb); });
-        ImGui::BeginDisabled(!labelsValid_ || job_.joinable() || !hasScores);
-        if (ImGui::SmallButton(fmt("Apply NeoProb >= %.2f##neoprob", neoThreshold_).c_str()) && !pastRunAsked()) {
-            std::string err;
-            if (!s2p::applyNeoProb(pd_, neoThreshold_, err)) curErr_ = err;
-            else {
-                curErr_.clear();
+        const auto neoPlanes = planesWith([](const s2p::PlaneData& p) { return std::any_of(p.stat.begin(), p.stat.end(), [](const auto& st) { return std::isfinite(st.neoProb); }); });
+        // (All planes: once every plane has its scores, so that none is left out)
+        const bool scoring = tilesShown() && !planesWith([](const s2p::PlaneData& p) { return std::any_of(p.stat.begin(), p.stat.end(), [](const auto& st) { return !st.measured; }); }).empty();
+        ImGui::BeginDisabled(!labelsReady() || job_.joinable() || neoPlanes.empty() || reading || scoring);
+        if (ImGui::SmallButton(fmt("Apply NeoProb >= %.2f%s##neoprob", neoThreshold_, toPlanes(neoPlanes.size()).c_str()).c_str()) && !pastRunAsked()) {
+            if (editPlanes(neoPlanes, [&](s2p::PlaneData& p, const std::vector<int>&, std::string& err) { return s2p::applyNeoProb(p, neoThreshold_, err); }))
                 rebuildRows();
-                dirty_ = true;
-            }
         }
         ImGui::EndDisabled();
-        tip(richClassifier_
+        applyTip(neoPlanes, richClassifier_
                 ? "NeoProb comes from the loaded 11-feature classifier. Apply updates the cell label of every scored ROI in this plane and preserves Prob."
                 : "NeoProb is the zero-shot NeoScore, scaled to 0–1. Apply updates the cell label of every scored ROI in this plane and preserves Prob.",
             richClassifier_
@@ -3961,14 +4957,10 @@ private:
         // The scatter plot, in a floating window 
         if (ImGui::Checkbox("Show advanced features", &advanced_) && !advanced_ && color_ >= IM_ARRAYSIZE(colorColumns_) - 4)
             color_ = 0, dirty_ = true;
-        tip("More columns in the table: MaxF (the 99th percentile of F), NeuCorr (r of F and Fneu), Asym ((p99 - p50) / (p50 - p1) of F - c Fneu),\n"
-            "ImgCorr (r of the ROI's weights and the image around it), Overlap (the share of its pixels in other ROIs too).\n"
-            "PeakZ (the 99th percentile of F - c Fneu over its median, in units of its fast noise) and F/Fneu (median F / median Fneu) are always shown.\n"
-            "SpksZ and MaxFExZ are noise-normalized. VcorrRing and MaxPRing compare the ROI with its local background.",
-            "表の列を増やす: MaxF (F の 99 パーセンタイル)、NeuCorr (F と Fneu の相関)、Asym (F - c Fneu の (p99 - p50) / (p50 - p1))、\n"
-            "ImgCorr (ROI の重みとまわりの像の相関)、Overlap (ほかの ROI にも入っている画素の割合)。\n"
-            "PeakZ (F - c Fneu の 99 パーセンタイルから中央値を引き、速い雑音で割ったもの) と F/Fneu (F の中央値 / Fneu の中央値) はいつも出る。\n"
-            "SpksZ と MaxFExZ は雑音で正規化。VcorrRing と MaxPRing は ROI とその周囲を比較する。");
+        tip("More columns in the table and more choices for Color and the histograms. Hover a column's header for "
+            "what it measures.",
+            "表の列と、Color "
+            "やヒストグラムの選択肢を増やします。各列が何を測るかは、列の見出しにマウスを置くと出ます。");
         if (hasSomaScores) {
             // Read the resolved polarity of this result independently of the settings for the next run.
             const auto used = pd_.ops.find("soma_polarity_used");
@@ -4004,7 +4996,8 @@ private:
                                       ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit |
                                       ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable;
         // Sorted by a measure (Prob ... Radius): its histogram below the table .
-        const bool hist = !sortByType_ && sortColumn_ >= Prob && sortColumn_ < Scale;
+        const bool tiled = tilesShown();
+        const bool hist = !sortByType_ && !(tiled && sortByPlane_) && sortColumn_ >= Prob && sortColumn_ < Scale;
         const float histH = hist ? std::min(170 * scale_, ImGui::GetContentRegionAvail().y * 0.45f) : 0.f;
         // Type follows Cell; its persisted user ID remains fixed as new measures are appended.
         // (a table of its own with the advanced columns: its columns differ)
@@ -4013,17 +5006,29 @@ private:
             if (c >= MeanRingZ) return std::max(75 * scale_, ImGui::CalcTextSize(columnName(c)).x + 30 * scale_);
             return (c == Cell ? 48 : 75) * scale_;
         };
-        float innerWidth = 90 * scale_ + (nShown + 1) * (2 * ImGui::GetStyle().CellPadding.x + scale_);
+        const int leading = tiled ? 1 : 0;  // All planes: the plane before the ROI #
+        float innerWidth = (90 + 65 * leading) * scale_ + (nShown + 1 + leading) * (2 * ImGui::GetStyle().CellPadding.x + scale_);
         for (int c : columns) innerWidth += widthFor(c);
-        const char* tableName = !advanced_ ? "roitable" : hasSomaScores ? "roitableadv_soma" : "roitableadv";
-        if (ImGui::BeginTable(tableName, nShown + 1, flags, ImVec2(0, hist ? -histH : 0.f), innerWidth)) {
-            ImGui::TableSetupScrollFreeze(2, 1);
+        const std::string tableName = std::string(!advanced_ ? "roitable" : hasSomaScores ? "roitableadv_soma" : "roitableadv") + (tiled ? "_planes" : "");
+        int labelled = -1;  // the row whose Cell box was clicked (saved after the table: a plane may be read again then)
+        bool labelledCell = false;
+        if (ImGui::BeginTable(tableName.c_str(), nShown + 1 + leading, flags, ImVec2(0, hist ? -histH : 0.f), innerWidth)) {
+            ImGui::TableSetupScrollFreeze(2 + leading, 1);
+            if (tiled) ImGui::TableSetupColumn("Plane", ImGuiTableColumnFlags_DefaultSort, 65 * scale_, ImGuiID(kPlaneColumn));
             for (int c : columns) {
-                const ImGuiTableColumnFlags columnFlags = c == Id ? ImGuiTableColumnFlags_DefaultSort : 0;
+                const ImGuiTableColumnFlags columnFlags = c == Id && !tiled ? ImGuiTableColumnFlags_DefaultSort : 0;
                 ImGui::TableSetupColumn(columnName(c), columnFlags, widthFor(c), ImGuiID(columnTableId(c)));
                 if (c == Cell) ImGui::TableSetupColumn("Type", 0, 90 * scale_, ImGuiID(kTypeColumn));
             }
             ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+            if (tiled) {
+                ImGui::TableNextColumn();ImGui::TableHeader("Plane");
+                std::string names;
+                for (int k = 0; k < list_.planes(); ++k)
+                    if (list_.count(k)) names += "\n" + planeName(k) + "  " + planeOf(k).name;
+                tip("The plane the ROI is of; # is its number there. Click to sort by the plane, then #." + names,
+                    "ROI のある plane。# はその plane の中の番号。クリックすると plane、# の順に並べる。" + names);
+            }
             for (int c : columns) {
                 ImGui::TableNextColumn();ImGui::TableHeader(columnName(c));
                 if (*columnTip(c,false)) measureTip(c);
@@ -4034,7 +5039,8 @@ private:
             if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
                 if (specs->SpecsCount > 0) {
                     sortByType_ = specs->Specs[0].ColumnUserID == ImGuiID(kTypeColumn);
-                    if (!sortByType_) sortColumn_ = Column(columnFromTableId(int(specs->Specs[0].ColumnUserID)));
+                    sortByPlane_ = specs->Specs[0].ColumnUserID == ImGuiID(kPlaneColumn);
+                    if (!sortByType_ && !sortByPlane_) sortColumn_ = Column(columnFromTableId(int(specs->Specs[0].ColumnUserID)));
                     sortAscending_ = specs->Specs[0].SortDirection != ImGuiSortDirection_Descending;
                     rebuildRows();
                 }
@@ -4043,12 +5049,13 @@ private:
             if (curationKeys_) {
                 const int step = ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1 : 0;
                 const bool shift = ImGui::GetIO().KeyShift;
-                if (step && select_.move(rows_, step, shift)) {
-                    scrollTo_ = select_.active;
-                    dirty_ = true;
-                    if (!shift) zoomToRoi(select_.active);
+                if (auto all = joined(); step && all.move(rows_, step, shift)) {
+                    setSelection(all);
+                    scrollTo_ = all.active;
+                    if (!shift) zoomToRoi(all.active);
                 }
             }
+            addedRows(tiled, columns);
             const auto target = std::find(rows_.begin(), rows_.end(), scrollTo_);
             ImGuiListClipper clip;
             clip.Begin(int(rows_.size()));
@@ -4058,25 +5065,29 @@ private:
                     const int i = rows_[size_t(r)];
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    if (ImGui::Selectable(fmt("%d%s##r%d", i, pd_.stat[size_t(i)].manual ? " M" : "", i).c_str(), select_.has(i),
+                    const s2p::RoiStat& st = statAt(i);
+                    const auto at = list_.at(i);
+                    const std::string number = fmt("%d%s", at.roi, st.manual ? " M" : "");
+                    if (ImGui::Selectable(((tiled ? planeName(at.plane) : number) + fmt("##r%d", i)).c_str(), chosenAt(i),
                                           ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
                         const bool single = !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift;
                         pick(i);
                         if (single) zoomToRoi(i);  // one row clicked: the image around that ROI 
                     }
                     if (i == scrollTo_) ImGui::SetScrollHereY();
+                    if (tiled) ImGui::TableNextColumn(), ImGui::TextUnformatted(number.c_str());
                     ImGui::TableNextColumn();
-                    bool c = isCell(i);
+                    bool c = cellAt(i);
                     ImGui::BeginDisabled(adding);
-                    if (ImGui::Checkbox(fmt("##c%d", i).c_str(), &c)) setCell(i, c);
+                    if (ImGui::Checkbox(fmt("##c%d", i).c_str(), &c)) labelled = i, labelledCell = c;
                     ImGui::EndDisabled();
                     ImGui::TableNextColumn();
-                    const std::string& ty = pd_.stat[size_t(i)].type;
+                    const std::string& ty = st.type;
                     ImGui::TextUnformatted(ty.empty() ? "-" : ty.c_str());
                     for (int col : columns) {
                         if (col < Prob) continue;
                         ImGui::TableNextColumn();
-                        const double v = value(pd_.stat, pd_.iscell, i, Column(col));
+                        const double v = valueAt(i, Column(col));
                         if (!std::isfinite(v)) ImGui::TextUnformatted("-");
                         else if (col == Scale) ImGui::Text(v == 0 ? "%d%%" : "%+d%%", int(v));
                         else if (col == Npix) ImGui::Text("%.0f", v);
@@ -4085,6 +5096,7 @@ private:
                 }
             scrollTo_ = -1;
             ImGui::EndTable();
+            if (labelled >= 0) setCell(labelled, labelledCell);
         }
         if (hist && sortColumn_ != Scale) histogram();
         // The scatter plot in a floating window of its own: moved and resized freely over this one,
@@ -4164,13 +5176,30 @@ private:
     void invalidateTraceDisplay() {
         traceCache_.invalidate();
     }
-    bool hasTrace(const std::vector<float>& v) const {
-        return pd_.T > 1 && v.size() / size_t(pd_.T) >= pd_.stat.size();
+    static bool hasTrace(const s2p::PlaneData& p, const std::vector<float>& v) {
+        return p.T > 1 && v.size() / size_t(p.T) >= p.stat.size();
+    }
+    // The plane whose settings and length the trace controls show: the framed one (that one not read: the first that is)
+    const s2p::PlaneData& tracePlane() const {
+        if (pd_.stat.empty())
+            for (int k = 0; k < list_.planes(); ++k)
+                if (list_.count(k)) return planeOf(k);
+        return pd_;
+    }
+    static double savedNeucoeff(const s2p::PlaneData& p) {
+        const auto read = [](const nlohmann::json& ops, double def) {
+            const auto i = ops.find("neucoeff");
+            return i != ops.end() && i->is_number() && finiteBits(i->get<double>()) ? i->get<double>() : def;
+        };
+        const auto extract = p.ops.find("extract");
+        const double legacy = read(p.ops, 0.7);
+        return extract != p.ops.end() && extract->is_object() ? read(*extract, legacy) : legacy;
     }
     // The two panels share their processing choices, controls, signal computation and descriptions.
     TracePlotOptions traceDisplayControls() {
         TracePlotOptions opts;
-        const auto extract = pd_.ops.find("extract");
+        const s2p::PlaneData& pd = tracePlane();
+        const auto extract = pd.ops.find("extract");
         const auto parameter = [&](const char* key, double fallback) {
             const auto read = [&](const nlohmann::json& ops, double def) {
                 const auto i = ops.find(key);
@@ -4178,11 +5207,11 @@ private:
                 const double v = i->get<double>();
                 return finiteBits(v) ? v : def;
             };
-            const double legacy = read(pd_.ops, fallback);
-            return extract != pd_.ops.end() && extract->is_object() ? read(*extract, legacy) : legacy;
+            const double legacy = read(pd.ops, fallback);
+            return extract != pd.ops.end() && extract->is_object() ? read(*extract, legacy) : legacy;
         };
-        const bool haveFs = finiteBits(pd_.fs) && pd_.fs > 0;
-        const double rate = haveFs ? pd_.fs : 1;
+        const bool haveFs = finiteBits(pd.fs) && pd.fs > 0;
+        const double rate = haveFs ? pd.fs : 1;
         const float savedC = float(parameter("neucoeff", 0.7));
         const float opsC = finiteBits(savedC) ? savedC : 0.7f;
         bool changed = false;
@@ -4195,8 +5224,9 @@ private:
         const char* filters[] = {"None", "Moving average", "Moving median", "Gaussian"};
         ImGui::SetNextItemWidth(135 * scale_);
         changed |= ImGui::Combo("Signal", &displayTraceSignal_, signals, IM_ARRAYSIZE(signals));
-        tip("Display only: corrected fluorescence, raw fluorescence, neuropil, saved spikes, or comparison of F and c Fneu. Shared by both ROI-trace panels; does not change extraction files.",
-            "表示専用: 補正蛍光、蛍光 F、ニューロピル、保存済み spks、または F と c Fneu の比較。2つの ROI trace に共通。抽出ファイルは変更しない");
+        tip("Display only: corrected or raw fluorescence, neuropil, saved spikes, or F with c Fneu. Shared by both "
+            "trace panels.",
+            "表示専用: 補正蛍光、蛍光 F、ニューロピル、保存済み spks、または F と c Fneu。2 つの trace パネルに共通。");
         sameLineIfRoom(220);
         ImGui::SetNextItemWidth(150 * scale_);
         const bool spikes = displayTraceSignal_ == scatter_trace::Spks;
@@ -4204,8 +5234,10 @@ private:
         ImGui::BeginDisabled(spikes);
         if (ImGui::Combo("Baseline", &baselineMode, baselines, IM_ARRAYSIZE(baselines))) displayTraceBaseline_ = baselineMode, changed = true;
         ImGui::EndDisabled();
-        tip("None: leave signal as is. Subtract: X - F0. ΔF/F: (X - F0) / F0, undefined when F0 <= 0. Maximin uses the saved extraction window and Gaussian sigma; percentile is a running percentile over the window set beside it (0: the whole trace), as the post-process window. Each is computed within each recording member. Not applied to extracted spikes.",
-            "None: そのまま。Subtract: X − F0。ΔF/F: (X − F0) / F0 (F0 が非正なら空白)。maximin は抽出時の窓幅と Gaussian σ、percentile は横で決める窓 (0: トレース全体) での移動パーセンタイル (post-process の窓と同じ)。どれも結合記録の各メンバー内で計算する。spks には適用しない");
+        tip("None: as is. Subtract: X - F0. ΔF/F: (X - F0) / F0. Maximin uses the extraction's window; percentile "
+            "uses the window beside it. Not applied to spikes.",
+            "None: そのまま。Subtract: X − F0。ΔF/F: (X − F0) / F0。maximin は抽出時の窓、percentile "
+            "は横で決める窓を使います。spks には適用しません。");
         if (scatter_trace::isPercentile(baselineMode)) {
             sameLineIfRoom(170);
             ImGui::SetNextItemWidth(60 * scale_);
@@ -4253,8 +5285,9 @@ private:
             changed = true;
         }
         ImGui::EndDisabled();
-        tip("Moving average/median: centred full window (odd frame count). Gaussian: sigma. Width up to 1000 frames; use the available finite samples at edges, missing centres stay gaps.",
-            "移動平均・移動中央値は中心付きの窓幅 (奇数フレーム)、Gaussian は σ。最大 1000 フレーム。端では有効サンプルだけを使い、欠測位置は空白のまま");
+        tip("Moving average / median: the centred window (odd frame count). Gaussian: sigma. Up to 1000 frames. "
+            "Missing samples stay gaps.",
+            "移動平均・移動中央値: 中心付きの窓幅 (奇数フレーム)。Gaussian: σ。最大 1000 フレーム。欠測は空白のまま。");
         if (changed) invalidateTraceDisplay();
         opts.baseline.fs = rate;
         opts.baseline.winBaseline = parameter("win_baseline", opts.baseline.winBaseline);
@@ -4264,7 +5297,7 @@ private:
         const double effectiveWidth = std::min(width, maxWidth);
         opts.haveFs = haveFs, opts.rate = rate, opts.c = c, opts.signal = displayTraceSignal_, opts.baselineMode = baselineMode,
         opts.filter = displayTraceFilter_, opts.widthFrames = effectiveWidth * rate;
-        opts.members = scatter_trace::memberLengths(pd_.ops, pd_.T);
+        opts.members = scatter_trace::memberLengths(pd.ops, pd.T);
         opts.extra.pct = displayTracePct_;
         opts.extra.windowFrames = haveFs ? displayTracePctWindowS_ * rate : displayTracePctWindowFrames_;
         std::string label = signals[opts.signal];
@@ -4289,19 +5322,26 @@ private:
         ImGui::TextWrapped("%s", label.c_str());
         ImGui::PopStyleColor();
         if (opts.baselineMode != scatter_trace::Unchanged && !scatter_trace::isPercentile(opts.baselineMode))
-            tip("Maximin baseline of the selected signal, using the saved extraction window and sigma. For F and c Fneu, baseline is estimated separately for each curve. Unknown fs: the baseline window is counted in frames.",
-                "選択した信号の maximin ベースライン (抽出時の窓幅と σ)。F と c Fneu の比較ではそれぞれの曲線に適用。fs 不明時は窓幅をフレームとして扱う");
-        opts.available = corrected ? hasTrace(pd_.F) && hasTrace(pd_.Fneu) : opts.signal == scatter_trace::F ? hasTrace(pd_.F) :
-                         opts.signal == scatter_trace::Fneu ? hasTrace(pd_.Fneu) : hasTrace(pd_.spks);
+            tip("Maximin baseline of the selected signal, with the extraction's window and sigma. Unknown fs: the window "
+                "is counted in frames.",
+                "選択した信号の maximin ベースライン (抽出時の窓幅と σ)。fs 不明時は窓幅をフレーム数として扱います。");
+        opts.available = corrected ? hasTrace(pd, pd.F) && hasTrace(pd, pd.Fneu) : opts.signal == scatter_trace::F ? hasTrace(pd, pd.F) :
+                         opts.signal == scatter_trace::Fneu ? hasTrace(pd, pd.Fneu) : hasTrace(pd, pd.spks);
         if (processing && opts.members.empty()) opts.available = false;
         return opts;
     }
-    const DisplayedTrace* displayedTrace(int roi, const TracePlotOptions& opts) {
+    const DisplayedTrace* displayedTrace(int roi, TracePlotOptions opts) {  // roi: its place
         if (const auto* ready = traceCache_.get(roi)) return ready;
         if (traceCache_.failed(roi)) return nullptr;
-        const size_t offset = size_t(roi) * size_t(pd_.T);
-        const auto ptr = [&](const auto& v) { return hasTrace(v) ? v.data() + offset : nullptr; };
-        const auto compute = [opts, n = pd_.T](const float* f, const float* neu, const float* spks, const std::atomic<bool>* cancel) {
+        const auto at = list_.at(roi);
+        const s2p::PlaneData& pd = planeOf(at.plane);
+        if (&pd != &tracePlane()) {  // (another plane's: its own coefficient and members)
+            if (displayTraceUseOpsC_) opts.c = float(savedNeucoeff(pd));
+            opts.members = scatter_trace::memberLengths(pd.ops, pd.T);
+        }
+        const size_t offset = size_t(at.roi) * size_t(pd.T);
+        const auto ptr = [&](const auto& v) { return hasTrace(pd, v) ? v.data() + offset : nullptr; };
+        const auto compute = [opts, n = pd.T](const float* f, const float* neu, const float* spks, const std::atomic<bool>* cancel) {
             const auto make = [&](int signal) {
                 return scatter_trace::make(f, neu, spks, n, signal, opts.c, opts.baseline, opts.baselineMode, opts.filter,
                                            opts.widthFrames, opts.members, cancel, opts.extra);
@@ -4314,23 +5354,25 @@ private:
         };
         // Raw/no-filter is a single linear pass. Time processing is never done in the drawing thread.
         if (opts.baselineMode == scatter_trace::Unchanged && opts.filter == scatter_trace::None)
-            return traceCache_.put(roi, compute(ptr(pd_.F), ptr(pd_.Fneu), ptr(pd_.spks), nullptr));
+            return traceCache_.put(roi, compute(ptr(pd.F), ptr(pd.Fneu), ptr(pd.spks), nullptr));
         if (!traceCache_.idle()) return nullptr;
         const auto copy = [&](const std::vector<float>& v) {
             const auto* p = ptr(v);
-            return p ? std::vector<float>(p, p + pd_.T) : std::vector<float>{};
+            return p ? std::vector<float>(p, p + pd.T) : std::vector<float>{};
         };
         const bool pair = opts.signal == scatter_trace::Pair, corrected = opts.signal == scatter_trace::Corrected;
         traceCache_.launch(roi, [compute,
-                                f = pair || corrected || opts.signal == scatter_trace::F ? copy(pd_.F) : std::vector<float>{},
-                                neu = pair || corrected || opts.signal == scatter_trace::Fneu ? copy(pd_.Fneu) : std::vector<float>{},
-                                spks = opts.signal == scatter_trace::Spks ? copy(pd_.spks) : std::vector<float>{}](const std::atomic<bool>& cancel) {
+                                f = pair || corrected || opts.signal == scatter_trace::F ? copy(pd.F) : std::vector<float>{},
+                                neu = pair || corrected || opts.signal == scatter_trace::Fneu ? copy(pd.Fneu) : std::vector<float>{},
+                                spks = opts.signal == scatter_trace::Spks ? copy(pd.spks) : std::vector<float>{}](const std::atomic<bool>& cancel) {
             return compute(f.empty() ? nullptr : f.data(), neu.empty() ? nullptr : neu.data(), spks.empty() ? nullptr : spks.data(), &cancel);
         });
         return nullptr;
     }
     void scatterTracePanel() {
-        ImGui::Text("%zu selected ROIs", select_.chosen.size());
+        listRois();
+        const auto all = joined();
+        ImGui::Text("%zu selected ROIs", all.chosen.size());
         ImGui::Checkbox("ROI image", &scatterTraceImage_);
         tip("Show the mean image around each selected ROI", "選択した各 ROI の周辺の平均像を表示する");
         ImGui::SameLine();
@@ -4340,40 +5382,44 @@ private:
         tip("Overlay the ROI outline (teal: cell, magenta: not a cell)", "ROI の輪郭を重ねる (青緑: Cell、マゼンタ: Not a cell)");
         const TracePlotOptions opts = traceDisplayControls();
         const bool haveTraces = opts.available;
-        if (select_.chosen.empty()) return;
+        if (all.chosen.empty()) return;
         if (!haveTraces) ImGui::TextDisabled("Selected signal unavailable");
-        std::vector<int> selected;
-        for (int roi : select_.chosen)
-            if (roi >= 0 && roi < int(pd_.stat.size())) selected.push_back(roi);
+        const std::vector<int> selected(all.chosen.begin(), all.chosen.end());  // (places)
         const float height = 92 * scale_;
         const float imageWidth = std::max(1.f, std::min(height, ImGui::GetContentRegionAvail().x * 0.4f));
-        if (scatterTraceImage_ && !scatterMeanTex_.srv && pd_.W > 0 && pd_.H > 0 && pd_.meanImg.size() == size_t(pd_.W) * pd_.H) {
+        const auto meanImage = [&](int k) {
+            const s2p::PlaneData& pd = planeOf(k);
+            gui::Texture& tex = scatterMeanTex_[k];
+            if (tex.srv || pd.W <= 0 || pd.H <= 0 || pd.meanImg.size() != size_t(pd.W) * pd.H) return;
             std::vector<uint32_t> pixels;
-            grayscale(pd_.meanImg, pixels, pd_.meanImg.size(), 0.01, 0.995, 1.f);
-            scatterMeanTex_.upload(pixels, pd_.W, pd_.H);
-        }
-        const bool canLabel = labelsValid_ && (!job_.joinable() || jobKind_ == kSize);
+            grayscale(pd.meanImg, pixels, pd.meanImg.size(), 0.01, 0.995, 1.f);
+            tex.upload(pixels, pd.W, pd.H);
+        };
+        const bool canLabel = labelsReady() && (!job_.joinable() || jobKind_ == kSize);
         ImGuiListClipper clip;
         clip.Begin(int(selected.size()));
-        int exclude = -1;
+        int exclude = -1, labelled = -1;  // (after the list: a plane may be read again then)
+        bool labelledCell = false;
         while (clip.Step()) {
             for (int row = clip.DisplayStart; row < clip.DisplayEnd; ++row) {
                 const int roi = selected[size_t(row)];
                 ImGui::PushID(roi);
-                ImGui::Text("ROI %d", roi);
+                ImGui::TextUnformatted(roiName(roi).c_str());
+                const int T = planeOf(list_.at(roi).plane).T;
                 ImGui::SameLine();
                 ImGui::BeginDisabled(!canLabel);
-                if (ImGui::RadioButton("Cell", isCell(roi))) setCell(roi, true);
+                if (ImGui::RadioButton("Cell", cellAt(roi))) labelled = roi, labelledCell = true;
                 ImGui::SameLine();
-                if (ImGui::RadioButton("Not a cell", !isCell(roi))) setCell(roi, false);
+                if (ImGui::RadioButton("Not a cell", !cellAt(roi))) labelled = roi, labelledCell = false;
                 ImGui::EndDisabled();
                 const float buttonWidth = ImGui::CalcTextSize("X").x + 2 * ImGui::GetStyle().FramePadding.x;
                 ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - buttonWidth);
                 if (ImGui::SmallButton("X")) exclude = roi;
                 tip("Remove this ROI from the selection", "この ROI を選択から外す");
-                const ImVec4 color = isCell(roi) ? kCellColor : kNotCellColor;
+                const ImVec4 color = cellAt(roi) ? kCellColor : kNotCellColor;
                 if (scatterTraceImage_) {
-                    scatterRoiImage(pd_.stat[size_t(roi)], ImVec2(imageWidth, height), color, !isCell(roi));
+                    meanImage(list_.at(roi).plane);
+                    scatterRoiImage(roi, ImVec2(imageWidth, height), color, !cellAt(roi));
                     if (haveTraces) ImGui::SameLine();
                 }
                 if (haveTraces) {
@@ -4398,11 +5444,11 @@ private:
                             const auto& tr = *static_cast<Trace*>(data);
                             return ImPlotPoint(t * tr.step, tr.y[t]);
                         };
-                        ImPlot::PlotLineG(pair ? "F" : "##signal", point, &trace, pd_.T, spec);
+                        ImPlot::PlotLineG(pair ? "F" : "##signal", point, &trace, T, spec);
                         if (pair) {
                             Trace neu{data->comparison.data(), trace.step};
                             spec.LineColor = ImVec4(1.f, 0.68f, 0.22f, 1.f);
-                            ImPlot::PlotLineG(fmt("%.3g x Fneu", opts.c).c_str(), point, &neu, pd_.T, spec);
+                            ImPlot::PlotLineG(fmt("%.3g x Fneu", opts.c).c_str(), point, &neu, T, spec);
                         }
                         ImPlot::EndPlot();
                     }
@@ -4411,20 +5457,25 @@ private:
             }
         }
         if (exclude >= 0) {
-            select_.chosen.erase(exclude);
+            auto rest = all;
+            rest.chosen.erase(exclude);
             if (scatterRange_ || polyClosed_) scatterRangeSelected_ = true;
-            const int first = select_.chosen.empty() ? -1 : *select_.chosen.begin();
-            if (select_.active == exclude) select_.active = scrollTo_ = first;
-            if (select_.anchor == exclude) select_.anchor = first;
-            dirty_ = true;
+            const int first = rest.chosen.empty() ? -1 : *rest.chosen.begin();
+            if (rest.active == exclude) rest.active = scrollTo_ = first;
+            if (rest.anchor == exclude) rest.anchor = first;
+            setSelection(rest);
         }
+        if (labelled >= 0) setCell(labelled, labelledCell);
     }
-    void scatterRoiImage(const s2p::RoiStat& stat, ImVec2 slot, const ImVec4& color, bool halo) {
-        const DisplayPixels roi(stat, pd_.W, pd_.H);
+    void scatterRoiImage(int i, ImVec2 slot, const ImVec4& color, bool halo) {  // i: its place
+        const s2p::RoiStat& stat = statAt(i);
+        const s2p::PlaneData& pd = planeOf(list_.at(i).plane);
+        const gui::Texture& mean = scatterMeanTex_[list_.at(i).plane];
+        const DisplayPixels roi(stat, pd.W, pd.H);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         ImGui::Dummy(slot);
-        if (!scatterMeanTex_.srv || roi.xpix.empty() || roi.ypix.size() != roi.xpix.size()) return;
-        const int W = pd_.W, H = pd_.H;
+        if (!mean.srv || roi.xpix.empty() || roi.ypix.size() != roi.xpix.size()) return;
+        const int W = pd.W, H = pd.H;
         int x0 = W, x1 = -1, y0 = H, y1 = -1;
         for (size_t k = 0; k < roi.xpix.size(); ++k) {
             const int x = roi.xpix[k], y = roi.ypix[k];
@@ -4433,7 +5484,7 @@ private:
         }
         if (x0 > x1) return;
         double ux = 1, uy = 1;
-        pdUm(ux, uy);
+        umOf(pd, ux, uy);
         if (!(ux > 0) || !std::isfinite(ux) || !(uy > 0) || !std::isfinite(uy)) ux = uy = 1;
         const int roiW = x1 - x0 + 1, roiH = y1 - y0 + 1;
         const double span = std::max({40.0, 4.0 * roiW * ux, 4.0 * roiH * uy});
@@ -4446,7 +5497,7 @@ private:
         const ImVec2 lo(pos.x + (slot.x - dx * cropW) * 0.5f, pos.y + (slot.y - dy * cropH) * 0.5f);
         const ImVec2 hi(lo.x + dx * cropW, lo.y + dy * cropH);
         ImDrawList* draw = ImGui::GetWindowDrawList();
-        draw->AddImage(ImTextureID(scatterMeanTex_.srv), lo, hi, ImVec2(float(left) / W, float(top) / H),
+        draw->AddImage(ImTextureID(mean.srv), lo, hi, ImVec2(float(left) / W, float(top) / H),
                        ImVec2(float(left + cropW) / W, float(top + cropH) / H));
         if (!scatterTraceOutline_) return;
         const size_t stride = size_t(roiW) + 2;
@@ -4477,19 +5528,19 @@ private:
     // z score, cells the larger. dprime: the two means' distance over the pooled SD; wrong: the ROIs on the other side of
     // the midpoint of the two means. False: fewer than 3 of a class, no measures, or no direction.
     bool ldaScores(const std::vector<std::vector<double>>& Z, std::vector<double>& out, double& dprime, int& wrong) const {
-        const int n = int(pd_.stat.size()), D = int(Z.size());
+        const int n = list_.size(), D = int(Z.size());
         int n1 = 0;
-        for (int i = 0; i < n; ++i) n1 += isCell(i);
+        for (int i = 0; i < n; ++i) n1 += cellAt(i);
         const int n0 = n - n1;
         if (D == 0 || n1 < 3 || n0 < 3) return false;
         std::vector<double> mu(size_t(D) * 2, 0.0);
         for (int a = 0; a < D; ++a) {
-            for (int i = 0; i < n; ++i) mu[size_t(a) * 2 + (isCell(i) ? 1 : 0)] += Z[size_t(a)][size_t(i)];
+            for (int i = 0; i < n; ++i) mu[size_t(a) * 2 + (cellAt(i) ? 1 : 0)] += Z[size_t(a)][size_t(i)];
             mu[size_t(a) * 2] /= n0, mu[size_t(a) * 2 + 1] /= n1;
         }
         std::vector<double> Sw(size_t(D) * D, 0.0), dw(static_cast<size_t>(D));
         for (int i = 0; i < n; ++i) {
-            const int cls = isCell(i) ? 1 : 0;
+            const int cls = cellAt(i) ? 1 : 0;
             for (int a = 0; a < D; ++a) dw[size_t(a)] = Z[size_t(a)][size_t(i)] - mu[size_t(a) * 2 + cls];
             for (int a = 0; a < D; ++a)
                 for (int b = a; b < D; ++b) Sw[size_t(a) * D + b] += dw[size_t(a)] * dw[size_t(b)];
@@ -4532,18 +5583,28 @@ private:
         double m1 = 0, m0 = 0, v1 = 0, v0 = 0;
         for (int i = 0; i < n; ++i) {
             out[size_t(i)] = (out[size_t(i)] - xm) / xs;
-            (isCell(i) ? m1 : m0) += out[size_t(i)];
+            (cellAt(i) ? m1 : m0) += out[size_t(i)];
         }
         m1 /= n1, m0 /= n0;
         wrong = 0;
         for (int i = 0; i < n; ++i) {
-            const double e = out[size_t(i)] - (isCell(i) ? m1 : m0);
-            (isCell(i) ? v1 : v0) += e * e;
-            wrong += (out[size_t(i)] > 0.5 * (m1 + m0)) != isCell(i);
+            const double e = out[size_t(i)] - (cellAt(i) ? m1 : m0);
+            (cellAt(i) ? v1 : v0) += e * e;
+            wrong += (out[size_t(i)] > 0.5 * (m1 + m0)) != cellAt(i);
         }
         const double pooled = std::sqrt((v1 + v0) / n);
         dprime = pooled > 0 ? (m1 - m0) / pooled : 0.0;
         return true;
+    }
+    // All planes: a plane's colour in the Multi-D feature view, none near the selection's yellow; from the ninth again, darker
+    static ImVec4 planeColor(int k) {
+        static const ImVec4 colors[] = {{.34f, .71f, .91f, 1}, {.94f, .42f, .18f, 1}, {.36f, .78f, .38f, 1}, {.80f, .52f, .96f, 1},
+                                        {.97f, .60f, .78f, 1}, {.85f, .85f, .85f, 1}, {.18f, .82f, .76f, 1}, {.72f, .50f, .32f, 1}};
+        const int n = int(IM_ARRAYSIZE(colors));
+        ImVec4 c = colors[k % n];
+        const float dark = 1.f / float(1 + (k / n) % 3 * .6f);
+        c.x *= dark, c.y *= dark, c.z *= dark;
+        return c;
     }
     // The scatter plot ("a 2D scatter from the measures by dimensionality reduction, a range chosen on it made
     // Cell / Not a cell / junk; two fixed measures to choose as well"): every ROI of the open plane a point, at its first two
@@ -4564,11 +5625,18 @@ private:
         ImGui::SameLine();
         if (ImGui::SmallButton("All##features")) featureMask_ = groupFeatures(FeatureGroup::Function) | groupFeatures(FeatureGroup::Structure);
         if (previous != featureMask_) pcaFor_ = -2;
-        const int n = int(pd_.stat.size());
+        listRois();
+        const int n = list_.size();  // (the ROIs are places in list_: of the plane, or in All planes of every plane)
         if (n == 0) return;
+        const bool tiled = tilesShown();
+        const int scatterOf = tiled ? -1 : plane_;
+        if (planesReading()) {
+            ImGui::TextDisabled("Reading the planes...");
+            return;
+        }
         // The measures from the traces and the images are computed when no job runs: until then no picture (it would be
         // of the other measures alone, and UMAP's would be kept)
-        for (const s2p::RoiStat& st : pd_.stat)
+        for (const auto* stats : listedStats()) for (const s2p::RoiStat& st : *stats)
             if (!st.measured) {
                 ImGui::TextDisabled("Waiting for ROI measures (computed in background).");
                 return;
@@ -4617,32 +5685,49 @@ private:
         if (ImGui::RadioButton("All##s", &show_, 2)) dirty_ = true;
         tip("ROIs drawn (and taken by a range): teal cells, magenta non-cells; selected ROIs highlighted in yellow",
             "描く ROI (範囲に入るのもこの中から): 青緑は Cell、マゼンタは Not a cell、選択中は黄色で強調");
+        if (tiled) {  // All planes: which planes are drawn, and the points in their planes' colours
+            if (planeHidden_.size() != planes_.size()) planeHidden_.assign(planes_.size(), 0);
+            ImGui::Checkbox("Color by plane##s", &scatterPlaneColors_);
+            tip("Points in the colour of their plane (filled: cell, open: not a cell, a yellow edge: selected). Off: cells teal, not cells magenta, as for one plane",
+                "点を plane ごとの色で描く (塗りつぶし: cell、輪郭だけ: not a cell、黄色の縁: 選択中)。オフ: 1 plane のときと同じく、cell は青緑、not a cell はマゼンタ");
+            for (int k = 0; k < list_.planes(); ++k) {
+                if (!list_.count(k)) continue;
+                gui::sameLineIfFits(ImGui::CalcTextSize(planeName(k).c_str()).x + ImGui::GetFrameHeight() * 2);
+                bool shown = !planeHidden_[size_t(k)];
+                if (scatterPlaneColors_) ImGui::PushStyleColor(ImGuiCol_Text, planeColor(k)), ImGui::PushStyleColor(ImGuiCol_CheckMark, planeColor(k));
+                if (ImGui::Checkbox((planeName(k) + "##scplane").c_str(), &shown)) planeHidden_[size_t(k)] = !shown, scatterRangeSelected_ = false;
+                if (scatterPlaneColors_) ImGui::PopStyleColor(2);
+                tip(planeName(k) + "  " + planeOf(k).name + fmt(": %d ROIs. Unticked: not drawn, and not taken by a range. The axes are of every plane's ROIs either way", list_.count(k)),
+                    planeName(k) + "  " + planeOf(k).name + fmt(": ROI %d 個。外すと描かず、範囲にも入らない。軸はどちらでも全部の plane の ROI から決める", list_.count(k)));
+            }
+        }
         axes |= ImGui::RadioButton("Two measures##s", &scatterMode_, 1);
         tip("Two measures chosen, as they are", "選んだ特徴量 2 つを、そのままの値で");
         ImGui::SameLine();
         axes |= ImGui::RadioButton("PCA##s", &scatterMode_, 0);
-        tip("The first two principal components of the selected features. The default uses 11 core features. Each varying feature has unit standard deviation after clipping its robust z scores.",
-            "選んだ特徴量の第 1、第 2 主成分。既定はコア 11 指標。ロバストな z スコアをクリップしてから各指標の標準偏差を 1 にそろえる。");
+        tip("The first two principal components of the selected features (11 core features by default), each scaled "
+            "to unit standard deviation.",
+            "選んだ特徴量の第 1、第 2 主成分 (既定はコア 11 指標)。各指標は標準偏差 1 にそろえます。");
         ImGui::SameLine();
         axes |= ImGui::RadioButton("UMAP##s", &scatterMode_, 2);
-        tip("UMAP of the same measures (the same scores) to two dimensions (umappp), with the neighbours and min_dist set beside it. Computed for the plane's ROIs on a thread (seconds for thousands of ROIs) and kept in the plane's folder.\n"
-            "The axes have no meaning of their own: near points are ROIs with like measures.",
-            "同じ特徴量 (同じ変換) の UMAP (2 次元、umappp)。近傍の数と min_dist は横で決める。plane の ROI について別スレッドで計算し (数千個で数秒)、plane のフォルダに残す。\n"
-            "軸そのものに意味はない: 近い点は特徴量の似た ROI");
+        tip("UMAP of the same measures to two dimensions, with the neighbours and min_dist beside it. The axes have "
+            "no meaning: near points are ROIs with like measures.",
+            "同じ特徴量の UMAP (2 次元)。近傍の数と min_dist は横で決めます。軸に意味はなく、近い点は特徴量の似た "
+            "ROI です。");
         ImGui::SameLine();
         axes |= ImGui::RadioButton("LDA##s", &scatterMode_, 3);
-        tip("Linear discriminant analysis with the labels as they are now (Cell / Not a cell): x is the direction that best separates the two (LD1, cells to the right),\n"
-            "y the first principal component of what LD1 leaves. Two classes give one discriminant, so y is not one. Follows the labels as they change.\n"
-            "It shows how well the measures can tell the present labels apart: ROIs on the other side are the ones to look at.",
-            "いまのラベル (Cell / Not a cell) での線形判別分析: x は 2 つをいちばんよく分ける向き (LD1、細胞が右)、\n"
-            "y は LD1 で説明できない残りの第 1 主成分 (2 クラスでは判別の軸は 1 本なので、y は判別の軸ではない)。ラベルを変えると図も変わる。\n"
-            "特徴量でいまのラベルがどれだけ分けられるかを見る図: 反対側にいる ROI が見直す候補");
+        tip("Linear discriminant analysis with the present labels: x separates Cell from Not a cell best (cells to "
+            "the right). ROIs on the other side are the ones to look at.",
+            "いまのラベルでの線形判別分析: x は Cell と Not a cell をいちばんよく分ける向き (細胞が右) "
+            "です。反対側にいる ROI が見直す候補です。");
         if (scatterMode_ == 2) {
             ImGui::SetNextItemWidth(95 * scale_);
             ImGui::DragInt("##umapnn", &umapNN_, 0.3f, 2, 200, "%d neighbours", ImGuiSliderFlags_AlwaysClamp);
             if (!ImGui::IsItemActive()) umapNNUsed_ = umapNN_;
-            tip("num_neighbors (default 30). Fewer (5-15): small local groups come apart, the overall shape is lost. More (50-200): the overall shape, small groups merge. Double-click to type.",
-                "num_neighbors (既定 30)。少ない (5-15): 細かい塊に分かれ、全体の形は失われる。多い (50-200): 全体の形が出て、細かい塊はまとまる。ダブルクリックで数字を打てる");
+            tip("num_neighbors (default 30). Fewer (5-15): small local groups. More (50-200): the overall shape. "
+                "Double-click to type.",
+                "num_neighbors (既定 30)。少ない (5-15): 細かい塊。多い (50-200): "
+            "全体の形。ダブルクリックで数字を打てます。");
             ImGui::SameLine();
             ImGui::SetNextItemWidth(95 * scale_);
             ImGui::DragFloat("##umapmd", &umapMinDist_, 0.002f, 0.f, 0.99f, "min_dist %.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -4651,7 +5736,8 @@ private:
                 "min_dist (既定 0.03)。小さい (0 - 0.01): 塊の中の点が詰まり、塊どうしの間が空く。大きい (0.1 - 0.5): 全体に均等に広がる");
             ImGui::SameLine();
             ImGui::Checkbox("Cosine##umap", &umapCosine_);
-            tip("The distance between two ROIs by the angle between their measures (each ROI's scores made a unit vector), not by how far apart they are: ROIs with the same pattern of measures are near, whatever their size",
+            tip("Distance by the angle between the ROIs' measures, not by how far apart they are: ROIs with the same "
+                "pattern of measures are near, whatever their size",
                 "2 つの ROI の距離を、特徴量のベクトルの角度で測る (各 ROI のスコアを長さ 1 にそろえる)。値の大きさが違っても、特徴量の出方が同じ ROI は近くなる");
             ImGui::SameLine();
             ImGui::Checkbox("Guided##umap", &umapGuided_);
@@ -4675,10 +5761,10 @@ private:
         if (scatterMode_ == 3 && bothGroups) {
             ImGui::SameLine();
             if (ImGui::Checkbox("Function x structure##lda", &ldaSplit_)) axes = true;
-            tip("Separate discriminants of the selected function (x) and structure (y) features.\n"
-                "Cells to the right and up. A ROI to the right but low looks like a cell by its traces and not by its shape, and the other way round.",
-                "選んだ function の特徴量 (x) と structure の特徴量 (y) から別々に判別軸を求める。\n"
-                "細胞は右と上。右にあって下にある ROI は、時系列では細胞らしく、形では細胞らしくないもの (逆も同じ)");
+            tip("Separate discriminants of the function (x) and structure (y) features. Cells to the right and up: right "
+                "but low looks like a cell by its traces, not by its shape.",
+                "function の特徴量 (x) と structure の特徴量 (y) から別々に判別軸を求めます。細胞は右と上: 右で下の ROI "
+            "は、時系列では細胞らしく、形では細胞らしくないものです。");
         }
         if (scatterMode_ == 1) {
             for (int a = 0; a < 2; ++a) {
@@ -4703,7 +5789,7 @@ private:
         // The points: (x, y) of each ROI, NaN where it has none
         const bool needsAdvanced=scatterMode_==1 ? (scatterCol_[0]>=MeanRingZ||scatterCol_[1]>=MeanRingZ)
                                                  : (featureMask_&advancedFeatures())!=0;
-        if(needsAdvanced&&std::any_of(pd_.stat.begin(),pd_.stat.end(),[](const auto& st){return !st.advancedMeasured||!st.advancedImageMeasured;})) {
+        if(needsAdvanced&&[&]{for(const auto* stats:listedStats())for(const auto& st:*stats)if(!st.advancedMeasured||!st.advancedImageMeasured)return true;return false;}()) {
             ImGui::TextDisabled("Advanced measures are being computed in background.");
             return;
         }
@@ -4712,19 +5798,19 @@ private:
         bool umapWait = false;
         if (scatterMode_ == 1) {
             for (int i = 0; i < n; ++i)
-                X[size_t(i)] = value(pd_.stat, pd_.iscell, i, Column(scatterCol_[0])), Y[size_t(i)] = value(pd_.stat, pd_.iscell, i, Column(scatterCol_[1]));
+                X[size_t(i)] = valueAt(i, Column(scatterCol_[0])), Y[size_t(i)] = valueAt(i, Column(scatterCol_[1]));
             xName = names[scatterCol_[0]], yName = names[scatterCol_[1]];
         } else if (scatterMode_ == 2) {
             // UMAP: once for this plane's ROIs, on a thread of its own (the job holds what it reads and writes, so the
             // window can go, or ask for another, while it runs)
-            bool current = umap_ && umap_->plane == plane_ && umap_->n == n && umap_->out == resultRoot().u8string() &&
+            bool current = umap_ && umap_->plane == scatterOf && umap_->n == n && umap_->out == resultRoot().u8string() &&
                            umap_->nn == umapNNUsed_ && umap_->md == umapMinDistUsed_ && umap_->mask == featureMask_ &&
                            umap_->cosine == umapCosine_ && umap_->guided == umapGuided_ && umap_->gen == umapGen_;
             if (!current) clearScatterRange(), scatterView_.reset(), scatterPan_ = false;
             if (!current && (!umap_ || umap_->state.load() != 1)) {
-                const auto Z = scatterFeatures(pd_.stat, featureMask_);
+                const auto Z = scatterFeatures(listedStats(), featureMask_);
                 auto job = std::make_shared<UmapJob>();
-                job->plane = plane_, job->n = n, job->out = resultRoot().u8string(), job->nn = umapNNUsed_, job->md = umapMinDistUsed_, job->mask = featureMask_, job->gen = umapGen_;
+                job->plane = scatterOf, job->n = n, job->out = resultRoot().u8string(), job->nn = umapNNUsed_, job->md = umapMinDistUsed_, job->mask = featureMask_, job->gen = umapGen_;
                 job->cosine = umapCosine_, job->guided = umapGuided_;
                 const int nn = umapNNUsed_;
                 const double md = double(umapMinDistUsed_);
@@ -4734,16 +5820,16 @@ private:
                 std::vector<double> wgt(size_t(std::max(1, D)), 1.0);
                 if (job->guided) {
                     int n1 = 0;
-                    for (int i = 0; i < n; ++i) n1 += isCell(i);
+                    for (int i = 0; i < n; ++i) n1 += cellAt(i);
                     const int n0 = n - n1;
                     if (n1 >= 3 && n0 >= 3)
                         for (int a = 0; a < D; ++a) {
                             double m1 = 0, m0 = 0, v1 = 0, v0 = 0;
-                            for (int i = 0; i < n; ++i) (isCell(i) ? m1 : m0) += Z[size_t(a)][size_t(i)];
+                            for (int i = 0; i < n; ++i) (cellAt(i) ? m1 : m0) += Z[size_t(a)][size_t(i)];
                             m1 /= n1, m0 /= n0;
                             for (int i = 0; i < n; ++i) {
-                                const double e = Z[size_t(a)][size_t(i)] - (isCell(i) ? m1 : m0);
-                                (isCell(i) ? v1 : v0) += e * e;
+                                const double e = Z[size_t(a)][size_t(i)] - (cellAt(i) ? m1 : m0);
+                                (cellAt(i) ? v1 : v0) += e * e;
                             }
                             const double pooled = std::sqrt((v1 + v0) / std::max(1, n - 2));
                             wgt[size_t(a)] = 0.25 + (pooled > 1e-12 ? std::fabs(m1 - m0) / pooled : 0.0);
@@ -4776,9 +5862,9 @@ private:
                 mix(head, sizeof(head));
                 mix(data.data(), data.size() * sizeof(double));
                 const fs::path cache = pd_.dir / "umap_cache.bin";
-                const bool persistCache=!historyViewing();
+                const bool persistCache=!historyViewing()&&!tiled;  // (every plane's together: no one plane's file)
                 bool read = false;
-                {
+                if (!tiled) {
                     std::ifstream in(neo2p::ioPath(cache), std::ios::binary);
                     uint64_t k = 0;
                     int32_t m = 0;
@@ -4833,8 +5919,8 @@ private:
             // LDA of the function measures on x, of the structure measures on y (each its own discriminant of Cell / Not a cell)
             double dF = 0, dS = 0;
             int wF = 0, wS = 0, DF = 0, DS = 0;
-            const auto ZF = scatterFeatures(pd_.stat, featureMask_ & function);
-            const auto ZS = scatterFeatures(pd_.stat, featureMask_ & structure);
+            const auto ZF = scatterFeatures(listedStats(), featureMask_ & function);
+            const auto ZS = scatterFeatures(listedStats(), featureMask_ & structure);
             DF = int(ZF.size()), DS = int(ZS.size());
             if (!ldaScores(ZF, X, dF, wF) || !ldaScores(ZS, Y, dS, wS)) {
                 ImGui::TextDisabled("LDA needs 3 or more of both cells and not cells, and measures that give a direction");
@@ -4846,10 +5932,10 @@ private:
             // LDA with the labels as they are (two classes: one discriminant). x: w . z with Sw w = mean(cells) - mean(not
             // cells), Sw the pooled within-class covariance (a small ridge on its diagonal), as a z score; y: the first
             // principal component of the measures less what x explains of each. Computed each frame (cheap: n x D x D).
-            const auto Z = scatterFeatures(pd_.stat, featureMask_);
+            const auto Z = scatterFeatures(listedStats(), featureMask_);
             const int D = int(Z.size());
             int n1 = 0;
-            for (int i = 0; i < n; ++i) n1 += isCell(i);
+            for (int i = 0; i < n; ++i) n1 += cellAt(i);
             const int n0 = n - n1;
             if (D < 2 || n1 < 3 || n0 < 3) {
                 ImGui::TextDisabled("LDA needs 3 or more of both cells and not cells (here %d and %d)", n1, n0);
@@ -4857,14 +5943,14 @@ private:
             }
             std::vector<double> mu(size_t(D) * 2, 0.0), mean(size_t(D), 0.0);
             for (int a = 0; a < D; ++a) {
-                for (int i = 0; i < n; ++i) mu[size_t(a) * 2 + (isCell(i) ? 1 : 0)] += Z[size_t(a)][size_t(i)];
+                for (int i = 0; i < n; ++i) mu[size_t(a) * 2 + (cellAt(i) ? 1 : 0)] += Z[size_t(a)][size_t(i)];
                 mean[size_t(a)] = (mu[size_t(a) * 2] + mu[size_t(a) * 2 + 1]) / n;
                 mu[size_t(a) * 2] /= n0, mu[size_t(a) * 2 + 1] /= n1;
             }
             std::vector<double> Sw(size_t(D) * D, 0.0), C(size_t(D) * D, 0.0);  // within the classes; of all
             std::vector<double> dw(static_cast<size_t>(D)), dc(static_cast<size_t>(D));
             for (int i = 0; i < n; ++i) {
-                const int cls = isCell(i) ? 1 : 0;
+                const int cls = cellAt(i) ? 1 : 0;
                 for (int a = 0; a < D; ++a) dw[size_t(a)] = Z[size_t(a)][size_t(i)] - mu[size_t(a) * 2 + cls], dc[size_t(a)] = Z[size_t(a)][size_t(i)] - mean[size_t(a)];
                 for (int a = 0; a < D; ++a)
                     for (int b = a; b < D; ++b) Sw[size_t(a) * D + b] += dw[size_t(a)] * dw[size_t(b)], C[size_t(a) * D + b] += dc[size_t(a)] * dc[size_t(b)];
@@ -4911,14 +5997,14 @@ private:
             double m1 = 0, m0 = 0, v1 = 0, v0 = 0;
             for (int i = 0; i < n; ++i) {
                 X[size_t(i)] = (X[size_t(i)] - xm) / xs;
-                (isCell(i) ? m1 : m0) += X[size_t(i)];
+                (cellAt(i) ? m1 : m0) += X[size_t(i)];
             }
             m1 /= n1, m0 /= n0;
             int wrong = 0;  // on the other side of the midpoint of the two means
             for (int i = 0; i < n; ++i) {
-                const double e = X[size_t(i)] - (isCell(i) ? m1 : m0);
-                (isCell(i) ? v1 : v0) += e * e;
-                wrong += (X[size_t(i)] > 0.5 * (m1 + m0)) != isCell(i);
+                const double e = X[size_t(i)] - (cellAt(i) ? m1 : m0);
+                (cellAt(i) ? v1 : v0) += e * e;
+                wrong += (X[size_t(i)] > 0.5 * (m1 + m0)) != cellAt(i);
             }
             const double pooled = std::sqrt((v1 + v0) / n);
             // y: what x explains of each measure taken off (b = cov(z, x), x of variance 1), the first principal component of the rest
@@ -4939,9 +6025,9 @@ private:
             ldaNote_ = fmt("%d measures; d' %.2f; %d of %d ROIs (%.1f %%) on the other side", D, pooled > 0 ? (m1 - m0) / pooled : 0.0, wrong, n, 100.0 * wrong / n);
             xName = "LD1 (cells to the right)", yName = "PC1 of the rest";
         } else {
-            if (pcaFor_ != plane_ || pcaRois_ != n) {
-                pcaFor_ = plane_, pcaRois_ = n;
-                const auto Z = scatterFeatures(pd_.stat, featureMask_);
+            if (pcaFor_ != scatterOf || pcaRois_ != n) {
+                pcaFor_ = scatterOf, pcaRois_ = n;
+                const auto Z = scatterFeatures(listedStats(), featureMask_);
                 double variance[2] = {};
                 if (scatterPca(Z, pcaX_, pcaY_, variance))
                     pcaNote_ = fmt("%zu measures; PC1 %.0f %%, PC2 %.0f %% of the variance", Z.size(), variance[0], variance[1]);
@@ -4958,7 +6044,7 @@ private:
         }
         if (umapWait) return;
         const auto drawn = [&](int i) {
-            return s2p::curation::inGroup(isCell(i), show_) &&
+            return s2p::curation::inGroup(cellAt(i), show_) && !(tiled && planeHidden_[size_t(list_.at(i).plane)]) &&
                    std::isfinite(X[size_t(i)]) && std::isfinite(Y[size_t(i)]);
         };
         const std::string umapNote = scatterMode_ == 2 && umap_ && umap_->state.load() == 2
@@ -4978,14 +6064,17 @@ private:
                                                 ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoTitle | ImPlotFlags_NoBoxSelect);
         ImPlot::PopStyleColor(2);
         if (plotOpen) {
-            std::vector<double> px[4], py[4];  // not cells, cells, selected cells, selected non-cells
+            const bool byPlane = tiled && scatterPlaneColors_;
+            const int series = byPlane ? list_.planes() : 1;  // (each plane's points apart, in its colour)
+            std::vector<std::array<std::vector<double>, 4>> px(static_cast<size_t>(series)), py(static_cast<size_t>(series));  // not cells, cells, selected cells, selected non-cells
             double lo[2] = {0, 0}, hi[2] = {1, 1};
             bool any = false;
             for (int i = 0; i < n; ++i) {
                 if (!drawn(i)) continue;
-                const int g = select_.has(i) ? (isCell(i) ? 2 : 3) : isCell(i) ? 1 : 0;
+                const int g = chosenAt(i) ? (cellAt(i) ? 2 : 3) : cellAt(i) ? 1 : 0;
                 const double x = X[size_t(i)], y = Y[size_t(i)];
-                px[g].push_back(x), py[g].push_back(y);
+                const size_t p = byPlane ? size_t(list_.at(i).plane) : 0;
+                px[p][size_t(g)].push_back(x), py[p][size_t(g)].push_back(y);
             }
             // (of every ROI, shown or not: the axes, and a range on them, stay as they are when Cells / Not cells / All is
             // changed)
@@ -5019,15 +6108,23 @@ private:
             ImVec4 cols[4] = {kNotCellColor, kCellColor, ImVec4(1.f, 0.9f, 0.2f, std::min(1.f, scatterPt_ + 0.3f)), kNotCellColor};
             cols[0].w = cols[1].w = scatterPt_;
             const char* ids[4] = {"##notcells", "##cells", "##chosenCells", "##chosenNotCells"};
-            for (int g = 0; g < 4; ++g) {
-                if (px[g].empty()) continue;
+            for (int g = 0; g < 4; ++g) for (int p = 0; p < series; ++p) {
+                const auto &gx = px[size_t(p)][size_t(g)], &gy = py[size_t(p)][size_t(g)];
+                if (gx.empty()) continue;
                 ImPlotSpec spec;
                 spec.Marker = ImPlotMarker_Circle, spec.MarkerSize = (g >= 2 ? 3.f : 2.f) * scale_;
                 // Filled discs with no outline (not rings; an outline over a see-through fill showed as one)
                 spec.MarkerFillColor = cols[g], spec.LineColor = cols[g], spec.FillAlpha = 1.f;
                 spec.MarkerLineColor = ImVec4(cols[g].x, cols[g].y, cols[g].z, 0.f), spec.LineWeight = 0.f;
                 if (g == 3) spec.MarkerLineColor = cols[2], spec.LineWeight = scale_;  // selection ring, class still visible
-                ImPlot::PlotScatter(ids[g], px[g].data(), py[g].data(), int(px[g].size()), spec);
+                if (byPlane) {  // a cell filled, not a cell its outline alone; selected: a yellow edge
+                    ImVec4 c = planeColor(p);
+                    c.w = g >= 2 ? 1.f : scatterPt_;
+                    const bool open = g == 0 || g == 3;
+                    spec.LineColor = c, spec.MarkerFillColor = ImVec4(c.x, c.y, c.z, open ? (g == 3 ? 0.35f : 0.f) : c.w);
+                    spec.MarkerLineColor = g >= 2 ? cols[2] : c, spec.LineWeight = g >= 2 ? 1.5f * scale_ : open ? scale_ : 0.f;
+                }
+                ImPlot::PlotScatter(fmt("%s%d", ids[g], p).c_str(), gx.data(), gy.data(), int(gx.size()), spec);
             }
             const bool hovered = ImPlot::IsPlotHovered();
             // GetPlotMousePos extrapolates beyond the plot during a captured drag.
@@ -5167,7 +6264,7 @@ private:
         if (ImGui::SmallButton("Select##sc")) selectRange();
         ImGui::EndDisabled();
         const bool useRange = ranged && !scatterRangeSelected_;
-        const bool canLabel = labelsValid_ && !job_.joinable() && (useRange ? !range.empty() : !select_.chosen.empty());
+        const bool canLabel = labelsReady() && !job_.joinable() && (useRange ? !range.empty() : !noneSelected());
         ImGui::BeginDisabled(!canLabel);
         ImGui::SameLine();
         const bool cell = ImGui::SmallButton("Cell (G)##sc");
@@ -5197,6 +6294,16 @@ private:
     void measureTip(int column) {
         if (*s2p::curation::columnTip(column,false)) tip(s2p::curation::columnTip(column,false),s2p::curation::columnTip(column,true));
     }
+    // The ROIs (places) in the histogram's range, as s2p::curation::inRange
+    std::vector<int> histogramRange() const {
+        std::vector<int> in;
+        const double lo = std::min(histLo_, histHi_), hi = std::max(histLo_, histHi_);
+        for (int i = 0; i < list_.size(); ++i) {
+            const double x = s2p::curation::inGroup(cellAt(i), histWhich_) ? valueAt(i, sortColumn_) : std::nan("");
+            if (std::isfinite(x) && x >= lo && x <= hi) in.push_back(i);
+        }
+        return in;
+    }
     void histogram() {
         using namespace s2p::curation;
         if (histShow_ != show_) histWhich_ = show_, histShow_ = show_;
@@ -5212,9 +6319,9 @@ private:
         tip("ROIs included in histogram (defaults to matching the table's Cells / Not cells / All filter)",
             "ヒストグラムに入れる ROI。既定は一覧の Cells / Not cells / All と同じ");
         std::vector<double> v;
-        for (int i = 0; i < int(pd_.stat.size()); ++i)
-            if (s2p::curation::inGroup(isCell(i), histWhich_)) {
-                const double x = value(pd_.stat, pd_.iscell, i, sortColumn_);
+        for (int i = 0; i < list_.size(); ++i)
+            if (s2p::curation::inGroup(cellAt(i), histWhich_)) {
+                const double x = valueAt(i, sortColumn_);
                 if (std::isfinite(x)) v.push_back(x);
             }
         ImGui::SameLine();
@@ -5230,7 +6337,7 @@ private:
         // Select puts its ROIs (of the histogram's Cells / Not cells / All) in the selection, for Cell / Not a cell / X.
         if (histCol_ != sortColumn_) histRange_ = histDrag_ = histRangeSelected_ = false, histCol_ = sortColumn_;
         if (histRange_) {
-            const std::vector<int> in = inRange(pd_.stat, pd_.iscell, sortColumn_, histLo_, histHi_, histWhich_);
+            const std::vector<int> in = histogramRange();
             ImGui::TextDisabled("%.4g - %.4g:", std::min(histLo_, histHi_), std::max(histLo_, histHi_));
             ImGui::SameLine();
             if (ImGui::SmallButton(fmt("Select %zu##hist", in.size()).c_str())) selectRois(in);
@@ -5286,9 +6393,20 @@ private:
         // Select-auto (on by default, as the scatter plot's): the range's ROIs selected once it is drawn
         // or an end let go, and again when Cells / Not cells / All changes
         if (histAutoSelect_ && histRange_ && !histDrag_ && !histRangeSelected_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            selectRois(inRange(pd_.stat, pd_.iscell, sortColumn_, histLo_, histHi_, histWhich_), false);
+            selectRois(histogramRange(), false);
             histRangeSelected_ = true;
         }
+    }
+    void seekMovie(int frame) {
+        MovieJob& m = *movie_;
+        playback_.seek(frame);
+        std::lock_guard<std::mutex> lk(m.mu);
+        // The reader can still be finishing a request from before this click.
+        // Request the target now, even when it was also the last frame read.
+        m.have = -1;
+        m.want = frame;
+        m.wantAverage = movieAverage_;
+        m.cv.notify_one();
     }
     void movieTraceCursor(double rate) {
         if (bg_ != 6 || !movie_ || movie_->state != 1) return;
@@ -5300,13 +6418,10 @@ private:
             const ImRect plot(pos, ImVec2(pos.x + size.x, pos.y + size.y));
             if (plot.Contains(ImGui::GetIO().MouseClickedPos[button])) {
                 const double frame = ImPlot::GetPlotMousePos(ImAxis_X1).x * rate;
-                if (finiteBits(frame)) {
-                    movieT_ = int(std::round(std::clamp(frame, 0.0, double(movie_->T - 1))));
-                    moviePlaying_ = false;
-                }
+                if (finiteBits(frame)) seekMovie(int(std::round(std::clamp(frame, 0.0, double(movie_->T - 1)))));
             }
         }
-        const double time = movieT_ / rate;
+        const double time = playback_.shown() / rate;
         ImPlotSpec cursor;
         cursor.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
         cursor.LineColor = ImVec4(1.f, .75f, .24f, 1.f);
@@ -5322,22 +6437,25 @@ private:
         }
         const int sel = select_.active;
         if (sel < 0 || sel >= int(pd_.stat.size()) || pd_.T < 2) return;
+        listRois();
         const TracePlotOptions opts = traceDisplayControls();
+        const auto all = joined();
+        const int active = placeHere(sel);
         const size_t T = size_t(pd_.T);
         xs_.resize(T);
         for (size_t t = 0; t < T; ++t) xs_[t] = float(double(t) / opts.rate);
         // As before: overlays selected ROIs in their colors (active first); F and c Fneu compares the active ROI.
         const bool pair = opts.signal == scatter_trace::Pair;
         constexpr int kMaxTraces = 32;
-        std::vector<int> rois = {sel};
+        std::vector<int> rois = {active};  // (places)
         if (!pair)
-            for (int i : select_.chosen)
-                if (i != sel && i >= 0 && i < int(pd_.stat.size()) && int(rois.size()) < kMaxTraces) rois.push_back(i);
-        if (!pair && int(select_.chosen.size()) > kMaxTraces) {
-            ImGui::TextDisabled("%d / %zu ROIs", kMaxTraces, select_.chosen.size());
+            for (int i : all.chosen)
+                if (i != active && int(rois.size()) < kMaxTraces) rois.push_back(i);
+        if (!pair && int(all.chosen.size()) > kMaxTraces) {
+            ImGui::TextDisabled("%d / %zu ROIs", kMaxTraces, all.chosen.size());
         }
         if (pair) {
-            ImGui::TextDisabled("Comparison: active ROI %d", sel);
+            ImGui::TextDisabled("Comparison: active %s", roiName(active).c_str());
             tip("Compare F and c Fneu of the active ROI; each goes through the selected baseline and filter separately.",
                 "最後に選んだ ROI の F と c Fneu を比較。選んだ baseline とフィルターはそれぞれの曲線に適用する");
         }
@@ -5345,7 +6463,7 @@ private:
         // the dark plot): luma (weighted sum of the sRGB values) at least 0.55, the hue kept.
         const auto colourOf = [&](int i) {
             uint8_t r, g, b;
-            roiRgb(i, r, g, b);
+            roiRgb(list_.at(i).roi, r, g, b);
             ImVec4 c(r / 255.f, g / 255.f, b / 255.f, 1.f);
             const float lum = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z, want = 0.55f;
             if (lum < want) {
@@ -5374,7 +6492,7 @@ private:
             ImPlot::SetupAxisLinks(ImAxis_X1, &x0_, &x1_);
             // The raw F of the active ROI, thin and light grey behind , on its own hidden y axis so the
             // processed signal keeps its scale
-            const bool raw = !pair && hasTrace(pd_.F);
+            const bool raw = !pair && hasTrace(pd_, pd_.F);
             if (raw) {
                 ImPlot::SetupAxis(ImAxis_Y2, nullptr, ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoTickMarks | ImPlotAxisFlags_NoGridLines |
                                                           ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_Opposite);
@@ -5395,20 +6513,22 @@ private:
                 } else {
                     ImPlotSpec spec;
                     spec.LineColor = colourOf(i);
-                    ImPlot::PlotLine(fmt("ROI %d", i).c_str(), xs_.data(), data->y.data(), int(T), spec);
+                    ImPlot::PlotLine(roiName(i).c_str(), xs_.data(), data->y.data(), int(std::min(T, data->y.size())), spec);
                 }
             }
             movieTraceCursor(opts.rate);
             ImPlot::EndPlot();
         }
         // The lower plot is the original, unprocessed saved spikes for comparison; select spks above to filter them.
-        if (hasTrace(pd_.spks) && ImPlot::BeginPlot("##s", ImVec2(-1, -1), ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect | ImPlotFlags_NoLegend)) {
+        if (hasTrace(pd_, pd_.spks) && ImPlot::BeginPlot("##s", ImVec2(-1, -1), ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect | ImPlotFlags_NoLegend)) {
             ImPlot::SetupAxes(opts.haveFs ? "Time [s]" : "Frame", "spks (raw)", 0, ImPlotAxisFlags_AutoFit);
             ImPlot::SetupAxisLinks(ImAxis_X1, &x0_, &x1_);
             for (int i : rois) {
                 ImPlotSpec spec;
                 if (rois.size() > 1) spec.LineColor = colourOf(i);
-                ImPlot::PlotLine(fmt("spks %d", i).c_str(), xs_.data(), pd_.spks.data() + size_t(i) * T, int(T), spec);
+                const auto at = list_.at(i);
+                const s2p::PlaneData& p = planeOf(at.plane);
+                if (hasTrace(p, p.spks)) ImPlot::PlotLine(fmt("spks %d", i).c_str(), xs_.data(), p.spks.data() + size_t(at.roi) * size_t(p.T), std::min(int(T), p.T), spec);
             }
             movieTraceCursor(opts.rate);
             ImPlot::EndPlot();
@@ -5419,9 +6539,6 @@ private:
     // The image with the ROIs shown over it (and the pixel -> ROI map for picking).
     bool visible(int i) const {
         return s2p::curation::inGroup(isCell(i), show_) && (!selectedOnly_ || select_.has(i));
-    }
-    double colorValue(int i) const {
-        return s2p::curation::value(pd_.stat, pd_.iscell, i, colorColumns_[color_]);
     }
     static void grayscale(const std::vector<float>& img, std::vector<uint32_t>& rgba, size_t pixels, double ql, double qh, float gamma,
                           const float* fixedLo = nullptr, const float* fixedHi = nullptr) {
@@ -5454,18 +6571,18 @@ private:
             movie_->cv.notify_all();
             movie_.reset();  // (its thread holds its own reference and ends)
         }
-        moviePlaying_ = false;
+        playback_.stop();
         if (!movieFrame_.empty()) movieFrame_.clear(), dirty_ = true;
     }
     void startMovie() {
-        const bool playing = moviePlaying_;
+        const bool playing = playback_.playing;
         stopMovie();
-        moviePlaying_ = playing, movieLast_ = -1;  // wait for the source to open before starting the clock
+        playback_.playing = playing;  // wait for the source to open before starting the clock
         if (plane_ < 0 || pd_.W <= 0 || pd_.H <= 0 || pd_.T <= 0) return;
         auto job = std::make_shared<MovieJob>();
         job->key = movieKey(), job->W = pd_.W, job->H = pd_.H, job->T = pd_.T;
         movie_ = job;
-        movieT_ = std::clamp(movieT_, 0, pd_.T - 1);
+        playback_.frame = std::clamp(playback_.frame, 0, pd_.T - 1);
         const int planeNo = planeIndex();
         const fs::path results = neo2p::ioPath(fs::u8path(outDir_), 48);
         // The recording: a session's files from the result, else the one open here (as a ROI added reads it)
@@ -5559,27 +6676,40 @@ private:
         const int T = m.T;
         const double now = ImGui::GetTime();
         const double rate = movieFps_ > 0 ? double(movieFps_) : std::min(m.fs > 0 ? m.fs : 30., 30.);
-        if (moviePlaying_) movieT_ = s2pview::advanceMovieFrame(movieT_, T, rate, now, movieLast_);
-        if (ImGui::Button(moviePlaying_ ? "Pause##movie" : "Play##movie", ImVec2(60 * scale_, 0))) moviePlaying_ = !moviePlaying_, movieLast_ = now;
+        playback_.advance(T, rate, now);
+        // Take the image first. The slider, elapsed time and both traces then
+        // refer to the frame being drawn, even if reading takes several ticks.
+        std::string readErr;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            if (m.haveAverage == movieAverage_ && playback_.accept(m.have, now)) {
+                if (m.fresh) movieFrame_.swap(m.frame), m.fresh = false, dirty_ = true;
+                readErr = m.readErr;
+            }
+        }
+        if (ImGui::Button(playback_.playing ? "Pause##movie" : "Play##movie", ImVec2(60 * scale_, 0))) playback_.toggle(now);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(220 * scale_);
-        int t = movieT_ + 1;
-        if (ImGui::SliderInt("##movieframe", &t, 1, T, "frame %d")) movieT_ = std::clamp(t - 1, 0, T - 1), moviePlaying_ = false;
+        int t = playback_.sliderFrame() + 1;
+        if (ImGui::SliderInt("##movieframe", &t, 1, T, "frame %d")) seekMovie(std::clamp(t - 1, 0, T - 1));
+        playback_.holdSlider(ImGui::IsItemActive(), now);
+        tip("Drag to seek. Release to continue playing or stay paused.",
+            "ドラッグで移動します。離すと再生中は再生を続け、一時停止中は停止したままです。");
         ImGui::SameLine();
         ImGui::Text("/ %d", T);
-        if (m.fs > 0) ImGui::SameLine(), ImGui::Text("(%.2f s)", movieT_ / m.fs);
+        if (m.fs > 0) ImGui::SameLine(), ImGui::Text("(%.2f s)", playback_.shown() / m.fs);
         gui::sameLineIfFits(205 * scale_);
         ImGui::SetNextItemWidth(150 * scale_);
         float fps = float(rate);
         if (ImGui::SliderFloat("##moviefps", &fps, 1.f, 240.f, "%.1f fps",
                                ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
-            movieFps_ = fps, movieLast_ = now;
+            movieFps_ = fps, playback_.last = now;
         tip("Playback speed only. Intermediate frames are skipped when reading or drawing is slower.",
             "動画の再生速度。読み込みや描画が追いつかない場合は途中のフレームを飛ばします。");
         ImGui::SameLine();
         const bool autoRate = movieFps_ == 0;
         if (autoRate) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-        if (ImGui::SmallButton("Auto##moviefps")) movieFps_ = 0, movieLast_ = now;
+        if (ImGui::SmallButton("Auto##moviefps")) movieFps_ = 0, playback_.last = now;
         if (autoRate) ImGui::PopStyleColor();
         tip("Use the recording rate up to 30 fps.", "記録のフレームレートに戻します（上限 30 fps）。");
         if (m.fs > 0) {
@@ -5587,7 +6717,7 @@ private:
             for (float speed : {0.5f,1.f,2.f,4.f}) {
                 if (speed != 0.5f) ImGui::SameLine();
                 const float target = std::clamp(float(speed*m.fs),1.f,240.f);
-                if (ImGui::SmallButton(fmt("x%g##movie",speed).c_str())) movieFps_ = target, movieLast_ = now;
+                if (ImGui::SmallButton(fmt("x%g##movie",speed).c_str())) movieFps_ = target, playback_.last = now;
                 tip(fmt("%gx recording rate (%.1f fps)",speed,target),fmt("記録速度の %g 倍（%.1f fps）",speed,target));
             }
         }
@@ -5600,23 +6730,18 @@ private:
                          movieAverage_ > 1 ? "%d frames" : "1 frame (off)", ImGuiSliderFlags_AlwaysClamp);
         tip("Display only. Average the current frame and the previous N - 1 frames, skipping missing samples. ROI traces are unchanged.",
             "表示だけに適用します。今のフレームと直前の N − 1 枚を欠損値を除いて平均します。ROI の時系列は変わりません。");
-        std::string readErr;
         {
             std::lock_guard<std::mutex> lk(m.mu);
-            if (m.want != movieT_ || m.wantAverage != movieAverage_) {
-                m.want = movieT_, m.wantAverage = movieAverage_;
+            if (m.want != playback_.frame || m.wantAverage != movieAverage_) {
+                m.want = playback_.frame, m.wantAverage = movieAverage_;
                 m.cv.notify_one();
-            }
-            if (m.haveAverage == movieAverage_ && (moviePlaying_ || m.have == movieT_)) {
-                if (m.fresh) movieFrame_.swap(m.frame), m.fresh = false, dirty_ = true;
-                readErr = m.readErr;
             }
         }
         if (!readErr.empty()) gui::sameLineIfFits(ImGui::CalcTextSize(readErr.c_str()).x), ImGui::TextColored(ImVec4(1, .5f, .3f, 1), "%s", readErr.c_str());
         else if (!m.note.empty()) gui::sameLineIfFits(ImGui::CalcTextSize(m.note.c_str()).x+10*scale_), ImGui::TextDisabled("(%s)", m.note.c_str());
     }
     // The Movie's fixed display range: black from the mean image, white from the max image (no flicker between frames).
-    void movieRange(double ql, double qh, float& lo, float& hi) const {
+    void movieRange(const s2p::PlaneData& pd, double ql, double qh, float& lo, float& hi) const {
         const auto quantile = [](const std::vector<float>& img, double q, float fallback) {
             std::vector<float> s;
             for (size_t i = 0; i < img.size(); i += 7) if (std::isfinite(img[i])) s.push_back(img[i]);
@@ -5625,47 +6750,64 @@ private:
             std::nth_element(s.begin(), s.begin() + std::ptrdiff_t(k), s.end());
             return s[k];
         };
-        lo = quantile(pd_.meanImg, ql, 0.f);
-        hi = std::max(lo + 1e-3f, quantile(pd_.maxImg.empty() ? pd_.meanImg : pd_.maxImg, qh, lo + 1.f));
+        lo = quantile(pd.meanImg, ql, 0.f);
+        hi = std::max(lo + 1e-3f, quantile(pd.maxImg.empty() ? pd.meanImg : pd.maxImg, qh, lo + 1.f));
     }
     void render() {
         dirty_ = false;
-        const int W = pd_.W, H = pd_.H;
+        ColorRange range;
+        renderPlane(pd_, select_, junkSel_, &movieFrame_, tex_, map_, junkMap_, range);
+        colorRange_ = range.any, colorLo_ = range.lo, colorHi_ = range.hi;
+    }
+    struct ColorRange { bool any = false; double lo = 0, hi = 1; };
+    // The plane being curated, or another's tile in All planes (no Movie: its mean image): its picture into
+    // tex, the pixel -> ROI (junk ROI) maps, the range of Color's measure.
+    void renderPlane(const s2p::PlaneData& pd, const s2p::curation::Selection& select, int junkSel, const std::vector<float>* movieFrame, gui::Texture& tex,
+                     std::vector<int>& map, std::vector<int>& junkMap, ColorRange& range) {
+        const auto isCell = [&](int i) { return pd.iscell[size_t(2 * i)] > 0.5; };
+        const auto visible = [&](int i) { return s2p::curation::inGroup(isCell(i), show_) && (!selectedOnly_ || select.has(i)); };
+        const auto colorValue = [&](int i) { return s2p::curation::value(pd.stat, pd.iscell, i, colorColumns_[color_]); };
+        const int W = pd.W, H = pd.H;
         static const std::vector<float> none;
-        const bool movie = bg_ == 6 && movieFrame_.size() == size_t(W) * H;  // (the mean until its first frame is read)
-        const std::vector<float>& img = bg_ == 3 ? none : movie ? movieFrame_ : bg_ == 5 ? maxMinImg_ : bg_ == 4 ? pd_.meanImgE : bg_ == 2 ? pd_.stdImg : bg_ == 1 ? pd_.maxImg : pd_.meanImg;
+        std::vector<float> maxMin;  // (updateStd's maxMinImg_ is of the plane being curated)
+        if (bg_ == 5 && &pd != &pd_ && pd.minImg.size() == pd.maxImg.size()) {
+            maxMin.resize(pd.maxImg.size());
+            for (size_t i = 0; i < maxMin.size(); ++i) maxMin[i] = pd.maxImg[i] - pd.minImg[i];
+        }
+        const bool movie = bg_ == 6 && movieFrame && movieFrame->size() == size_t(W) * H;  // (the mean until its first frame is read)
+        const std::vector<float>& img = bg_ == 3 ? none : movie ? *movieFrame : bg_ == 5 ? (&pd == &pd_ ? maxMinImg_ : maxMin) : bg_ == 4 ? pd.meanImgE : bg_ == 2 ? pd.stdImg : bg_ == 1 ? pd.maxImg : pd.meanImg;
         const int b = std::clamp(bg_, 0, 6);  // (5: Max-Min, 6: Movie, each its own LUT)
         const double ql = std::clamp(double(lutLo_[b]) / 100, 0., 1.), qh = std::clamp(double(lutHi_[b]) / 100, 0., 1.);
         float movieLo = 0, movieHi = 1;
-        if (bg_ == 6) movieRange(ql, qh, movieLo, movieHi);
+        if (bg_ == 6) movieRange(pd, ql, qh, movieLo, movieHi);
         grayscale(img, rgba_, size_t(W) * H, ql, qh, 1.f / std::max(0.2f, lutGamma_[b]), bg_ == 6 ? &movieLo : nullptr, bg_ == 6 ? &movieHi : nullptr);
         // The colour range from every ROI of the plane, cells and not cells ("a yellow SNR among the not cells means
         // nothing if it is poor beside the cells'"): a colour means the same whichever list is shown.
         std::vector<double> values;
         if (color_)
-            for (int i = 0; i < int(pd_.stat.size()); ++i)
+            for (int i = 0; i < int(pd.stat.size()); ++i)
                 if (std::isfinite(colorValue(i))) values.push_back(colorValue(i));
-        colorRange_ = !values.empty();
-        colorLo_ = 0; colorHi_ = 1;
-        if (colorRange_) {
+        range.any = !values.empty();
+        range.lo = 0; range.hi = 1;
+        if (range.any) {
             std::sort(values.begin(), values.end());
             const auto quantile = [&](double q) {
                 const double p = q * (values.size() - 1);
                 const size_t j = size_t(p), k = std::min(j + 1, values.size() - 1);
                 return values[j] + (values[k] - values[j]) * (p - j);
             };
-            colorLo_ = quantile(.05); colorHi_ = quantile(.95);
+            range.lo = quantile(.05); range.hi = quantile(.95);
         }
         // As suite2p's GUI draws them ("suite2p's nice picture of the ROIs over the image"): each pixel shows
         // only the ROI on top (the lowest number), in its colour, as opaque as 0.75 lam / mean lam (lam over the ROI's sum,
         // the mean over every shown pixel), at most 1 over black (ROIs) or 1/2 over an image.
-        map_.assign(size_t(W) * H, -1);
+        map.assign(size_t(W) * H, -1);
         std::vector<float> weight(size_t(W) * H, 0.f);
         double lamSum = 0;
         size_t lamCount = 0;
-        for (int i = int(pd_.stat.size()) - 1; i >= 0; --i) {
+        for (int i = int(pd.stat.size()) - 1; i >= 0; --i) {
             if (!showRois_ || !visible(i)) continue;
-            const s2p::RoiStat& st = pd_.stat[size_t(i)];
+            const s2p::RoiStat& st = pd.stat[size_t(i)];
             double sum = 0;
             for (float l : st.lam) sum += l;
             if (!(sum > 0)) sum = 1;
@@ -5673,20 +6815,20 @@ private:
                 if (st.xpix[k] < 0 || st.xpix[k] >= W || st.ypix[k] < 0 || st.ypix[k] >= H) continue;
                 const size_t p = size_t(st.ypix[k]) * W + size_t(st.xpix[k]);
                 const float l = k < st.lam.size() ? float(st.lam[k] / sum) : 0.f;
-                map_[p] = i, weight[p] = l;
+                map[p] = i, weight[p] = l;
             }
             // A fainter halo is selectable, but never covers an actual fluorescence pixel.
             for (const auto& yx : st.somaOutlineExtra) {
                 if (yx[0] < 0 || yx[0] >= H || yx[1] < 0 || yx[1] >= W) continue;
                 const size_t p = size_t(yx[0]) * W + yx[1];
-                if (map_[p] < 0) map_[p] = i, weight[p] = -1.f;
+                if (map[p] < 0) map[p] = i, weight[p] = -1.f;
             }
         }
-        for (size_t p = 0; p < map_.size(); ++p)
-            if (map_[p] >= 0 && weight[p] > 1e-10f) lamSum += weight[p], ++lamCount;
+        for (size_t p = 0; p < map.size(); ++p)
+            if (map[p] >= 0 && weight[p] > 1e-10f) lamSum += weight[p], ++lamCount;
         const float lamMean = lamCount ? float(lamSum / double(lamCount)) : 1.f, opacity = bg_ == 3 ? 1.f : 0.5f;
-        std::vector<uint32_t> cols(pd_.stat.size(), 0);
-        for (int i = 0; i < int(pd_.stat.size()); ++i) {
+        std::vector<uint32_t> cols(pd.stat.size(), 0);
+        for (int i = 0; i < int(pd.stat.size()); ++i) {
             if (!showRois_ || !visible(i)) continue;
             uint8_t r, g, b;
             roiRgb(i, r, g, b);
@@ -5694,7 +6836,7 @@ private:
                 const double v = colorValue(i);
                 if (!std::isfinite(v)) r = g = b = 150;
                 else {
-                    const double t = colorHi_ > colorLo_ ? std::clamp((v - colorLo_) / (colorHi_ - colorLo_), 0.0, 1.0) : .5;
+                    const double t = range.hi > range.lo ? std::clamp((v - range.lo) / (range.hi - range.lo), 0.0, 1.0) : .5;
                     // A continuous blue / cyan / yellow map, also kept on selected ROIs .
                     const double rgb[5][3] = {{68, 1, 84}, {59, 82, 139}, {33, 145, 140}, {94, 201, 98}, {253, 231, 37}};
                     const double p = t * 4;
@@ -5709,31 +6851,31 @@ private:
             }
             cols[size_t(i)] = IM_COL32(r, g, b, 255);
         }
-        for (size_t p = 0; p < map_.size(); ++p) {
-            if (map_[p] < 0) continue;
-            const uint32_t c = cols[size_t(map_[p])], q = rgba_[p];
+        for (size_t p = 0; p < map.size(); ++p) {
+            if (map[p] < 0) continue;
+            const uint32_t c = cols[size_t(map[p])], q = rgba_[p];
             const float a = opacity * (weight[p] < 0 ? .28f : std::clamp(0.75f * weight[p] / lamMean, 0.f, 1.f));
             rgba_[p] = IM_COL32(uint8_t((q & 0xFF) * (1 - a) + (c & 0xFF) * a), uint8_t(((q >> 8) & 0xFF) * (1 - a) + ((c >> 8) & 0xFF) * a),
                                 uint8_t(((q >> 16) & 0xFF) * (1 - a) + ((c >> 16) & 0xFF) * a), 255);
         }
-        // The junk (shown): each removed ROI's outline, grey and dotted, the one clicked orange; junkMap_ for the clicks.
-        junkMap_.clear();
-        if (showJunk_ && !pd_.junk.stat.empty()) {
-            junkMap_.assign(size_t(W) * H, -1);
+        // The junk (shown): each removed ROI's outline, grey and dotted, the one clicked orange; junkMap for the clicks.
+        junkMap.clear();
+        if (showJunk_ && !pd.junk.stat.empty()) {
+            junkMap.assign(size_t(W) * H, -1);
             std::vector<uint8_t> jin;
-            for (int j = int(pd_.junk.stat.size()) - 1; j >= 0; --j) {
-                const DisplayPixels st(pd_.junk.stat[size_t(j)], W, H);
+            for (int j = int(pd.junk.stat.size()) - 1; j >= 0; --j) {
+                const DisplayPixels st(pd.junk.stat[size_t(j)], W, H);
                 if (st.xpix.empty()) continue;
                 const int x0 = *std::min_element(st.xpix.begin(), st.xpix.end()), x1 = *std::max_element(st.xpix.begin(), st.xpix.end());
                 const int y0 = *std::min_element(st.ypix.begin(), st.ypix.end()), y1 = *std::max_element(st.ypix.begin(), st.ypix.end());
                 const int bw = x1 - x0 + 3, bh = y1 - y0 + 3;
                 jin.assign(size_t(bw) * size_t(bh), 0);
                 for (size_t k = 0; k < st.xpix.size(); ++k) jin[size_t(st.ypix[k] - y0 + 1) * bw + size_t(st.xpix[k] - x0 + 1)] = 1;
-                const bool sel = j == junkSel_;
+                const bool sel = j == junkSel;
                 for (size_t k = 0; k < st.xpix.size(); ++k) {
                     const int x = st.xpix[k], y = st.ypix[k];
                     if (x < 0 || x >= W || y < 0 || y >= H) continue;
-                    junkMap_[size_t(y) * W + size_t(x)] = j;
+                    junkMap[size_t(y) * W + size_t(x)] = j;
                     const size_t c = size_t(y - y0 + 1) * bw + size_t(x - x0 + 1);
                     if (jin[c - 1] && jin[c + 1] && jin[c - size_t(bw)] && jin[c + size_t(bw)]) continue;  // inside
                     if (sel) rgba_[size_t(y) * W + size_t(x)] = IM_COL32(255, 150, 50, 255);
@@ -5743,24 +6885,24 @@ private:
         }
         // Class contours first. Selection is an independent overlay, active last, even when ROIs overlap.
         if (!color_)
-            for (int i = 0; i < int(pd_.stat.size()); ++i) {
+            for (int i = 0; i < int(pd.stat.size()); ++i) {
                 if (!showRois_ || !visible(i) || isCell(i)) continue;
-                const DisplayPixels st(pd_.stat[size_t(i)], W, H);
-                const bool selected = select_.has(i) || i == select_.active;
+                const DisplayPixels st(pd.stat[size_t(i)], W, H);
+                const bool selected = select.has(i) || i == select.active;
                 roi_selection_outline::boundary(st.xpix, st.ypix, W, H, [&](size_t p, const auto&, int) {
-                    if (selected || map_[p] == i) rgba_[p] = cols[size_t(i)];
+                    if (selected || map[p] == i) rgba_[p] = cols[size_t(i)];
                 });
             }
         std::vector<int> outline;
-        for (int i = 0; i < int(pd_.stat.size()); ++i)
-            if (showRois_ && select_.has(i) && i != select_.active && visible(i)) outline.push_back(i);
-        if (select_.active >= 0 && select_.active < int(pd_.stat.size()) && showRois_ && visible(select_.active)) outline.push_back(select_.active);
+        for (int i = 0; i < int(pd.stat.size()); ++i)
+            if (showRois_ && select.has(i) && i != select.active && visible(i)) outline.push_back(i);
+        if (select.active >= 0 && select.active < int(pd.stat.size()) && showRois_ && visible(select.active)) outline.push_back(select.active);
         for (int i : outline) {
-            const DisplayPixels st(pd_.stat[size_t(i)], W, H);
-            const uint32_t col = i == select_.active ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 0, 255);
+            const DisplayPixels st(pd.stat[size_t(i)], W, H);
+            const uint32_t col = i == select.active ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 220, 0, 255);
             roi_selection_outline::paint(rgba_, st.xpix, st.ypix, W, H, col, !color_ && !isCell(i));
         }
-        tex_.upload(rgba_, W, H);
+        tex.upload(rgba_, W, H);
     }
 
     // ------------------------------------------------------------------ the estimates 
@@ -5847,7 +6989,7 @@ private:
         if(!scanPlanReady() || scanPlan_->plan.options.filters.active() || (presetFilters_ && ro_.preprocessing.filters.active())) return;
         for(const auto& prompt:scanPlan_->plan.prompts)if(prompt.pending()){scanPrompt_=prompt;return;}
         if (plane_ < 0 || job_.joinable()) return;
-        if (fsMissing()) return void(jobErr_ = kNoFsText);
+        if (fsMissing()) return void(jobErr_ = noFsText());
         std::vector<int> selectedPlanes;
         for (size_t k = 0; k < planeOn_.size(); ++k)
             if (planeOn_[k]) selectedPlanes.push_back(int(k));
@@ -5951,6 +7093,10 @@ private:
         }
         if (std::all_of(pd_.stat.begin(), pd_.stat.end(), [](const auto& st) { return st.measured; }))
             s2p::computeNeoProb(pd_, richClassifier_.get());
+        for (planeslots::Slot& slot : slots_)
+            if (std::all_of(slot.pd.stat.begin(), slot.pd.stat.end(), [](const auto& st) { return st.measured; }))
+                s2p::computeNeoProb(slot.pd, richClassifier_.get());
+        staleTiles();
         dirty_ = true;
         return true;
     }
@@ -6061,7 +7207,8 @@ private:
     // number chosen by hand stays); where both give their pixel size, the px settings keep their um.
     void squareForInfo(const s2pview::Info& old) {
         syncXBase();
-        if (old.scaleKnown && info_.scaleKnown) {
+        // (not by a doubtful pixel size: the px stay as they are, as where one of the two gives none)
+        if (old.scaleKnown && info_.scaleKnown && !doubtful(old) && !doubtful(info_)) {
             const double fy = old.umPerPxY / info_.umPerPxY, fx = old.umPerPxX / info_.umPerPxX;
             ro_.detect.diameter[0] = std::max(1, px(ro_.detect.diameter[0] * fy));
             ro_.margin[0] = px(ro_.margin[0] * fy), ro_.margin[1] = px(ro_.margin[1] * fy);
@@ -6071,20 +7218,94 @@ private:
         if (xSquare_) xSquare_ = info_.scaleKnown, xbin_ = xSquare_ ? squareXbin() : 1;
         writeX();
     }
-    // The RCaMP3 preset. Its px counts (diameter 10, margins 20 / 4 / 16 / 16) are for its 1.39 um pixels (512 x 512,
-    // x halved): where the recording gives its pixel size, the same um in this run's pixels (x binned to square); else
-    // the counts as they are, x not binned.
-    void rcamp3(bool gcamp7f = false) {  // (or the jGCaMP7f preset: the same px counts' handling)
+    // The RCaMP3 preset. Its diameter, 10 px, is for its 1.39 um pixels (512 x 512, x halved): where the recording gives
+    // its pixel size, the same um in this run's pixels (x binned to square); else 10 px as it is, x not binned. By a
+    // doubtful pixel size (doubtfulPixelSize) it stays 10 px too, with the reason shown (pixelSizeNote) until the user sets
+    // it or chooses that size. The margins come from the run's motion correction (; the presets' px, 20 /
+    // 4 / 16 / 16 or none, stay neo2p --run's).
+    void rcamp3(bool gcamp7f = false) {  // (or the jGCaMP7f preset: the same diameter's handling)
         gcamp7f ? s2p::jgcamp7fPreset(ro_, xbin_) : s2p::rcamp3Preset(ro_, xbin_);
+        autoMargins();
         classifier_ = neo2p::compatibleClassifier(ro_.detect.method, classifier_, classifierBeforeSoma_);
         xSquare_ = info_.scaleKnown, xbin_ = xSquare_ ? squareXbin() : 1;
         forgetX();
-        if (!xSquare_) return;
+        if (xSquare_ && !doubtful(info_)) presetToUm();
+    }
+    void autoMargins() { ro_.marginAuto = true, std::fill(std::begin(ro_.margin), std::end(ro_.margin), 0); }
+    // The margins known before the run: those given by hand (none when they come from the motion correction).
+    const int* handMargins() const {
+        static const int none[4] = {0, 0, 0, 0};
+        return ro_.marginAuto ? none : ro_.margin;
+    }
+    // Auto / Manual, and the px of each side as far as they are known: Auto's are the run's own (found after its motion
+    // correction, for each plane), so none is shown before it, and the result's are said to be the result's.
+    void marginSettings() {
+        ImGui::SetNextItemWidth(120 * scale_);
+        int mode = ro_.marginAuto ? 0 : 1;
+        const nlohmann::json shown = plane_ >= 0 && pd_.ops.is_object() ? pd_.ops.value("margins", nlohmann::json()) : nlohmann::json();
+        const auto used = shown.is_object() ? shown.value("px", std::vector<int>()) : std::vector<int>();
+        if (ImGui::Combo("margins", &mode, "Auto\0Manual\0") && (mode == 0) != ro_.marginAuto) {
+            ro_.marginAuto = mode == 0;  // (px typed before stay, for when Manual is chosen again)
+            // none typed: from the result shown, when it is of this size
+            if (mode == 1 && used.size() == 4 && pd_.W == runW() && pd_.H == info_.H && std::all_of(ro_.margin, ro_.margin + 4, [](int m) { return m == 0; }))
+                std::copy(used.begin(), used.end(), ro_.margin);
+            forgetX();
+        }
+        tip("Edges left out of the detection. Auto: the largest shifts of the run's motion correction, as suite2p. "
+            "Manual: top, bottom, left, right in the run's pixels.",
+            "検出で除く縁。Auto: その Run の揺れ補正の最大の移動量から決めます (suite2p と同じ)。Manual: "
+            "上、下、左、右 (Run の画素)。");
+        if (!ro_.marginAuto) {
+            ImGui::SetNextItemWidth(200 * scale_);
+            ImGui::InputInt4("margins [px]", ro_.margin);
+            for (int& m : ro_.margin) m = std::max(0, m);
+            tip("Top, bottom, left, right", "上、下、左、右");
+        } else if (mc_.mode == s2pview::Motion::kNone && prepPath_.empty())
+            ImGui::TextDisabled("%s", gui::scanText("0 / 0 / 0 / 0 px: no motion correction", "0 / 0 / 0 / 0 px: 揺れ補正なし"));
+        else
+            ImGui::TextDisabled("%s", gui::scanText("Not known yet: found at Run, after its motion correction", "未計算: Run の揺れ補正のあとに決まります"));
+        if (used.size() == 4) {
+            const bool automatic = shown.value("mode", std::string()) == "auto";
+            ImGui::TextWrapped("%s", fmt(gui::scanText("The result shown: %d / %d / %d / %d px (top / bottom / left / right), %s", "表示中の結果: %d / %d / %d / %d px (上 / 下 / 左 / 右)、%s"), used[0], used[1], used[2], used[3],
+                                         !automatic ? gui::scanText("given by hand", "手で指定") : shown.value("motion_corrected", false) ? gui::scanText("auto", "自動") :
+                                         gui::scanText("auto, no motion correction", "自動、揺れ補正なし")).c_str());
+        }
+    }
+    bool doubtful(const s2pview::Info& i) const {
+        return !fileScale_ && neo2p::doubtfulPixelSize(i.W, i.H, i.umPerPxX, i.umPerPxY, i.scaleKnown, i.scaleGiven, i.objectiveResolution);
+    }
+    // Why the diameter is the preset's px and not converted, with the numbers of both; the button converts it.
+    // besideRun: only while the diameter is still the one the window set.
+    void pixelSizeNote(bool besideRun) {
+        if (historyViewing() || project_ || !doubtful(info_)) return;
+        const auto kept = neo2p::rcamp3Settings();
+        const bool asSet = ro_.detect.diameter[0] == kept.detect.diameter[0] && ro_.detect.diameter[1] == kept.detect.diameter[1];
+        if (besideRun && !asSet) return;
+        const double um = kept.detect.diameter[0] * neo2p::kPresetUm;
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .82f, .35f, 1));
+        ImGui::TextWrapped("%s", fmt(gui::scanText("Diameter %.0f is in px, not converted from µm. The file's pixel size (%.3f x %.3f µm, from ScanImage's objectiveResolution = 15) may not have been measured: "
+                                                   "by it the preset's %.1f µm would be %d px on an image of %d x %d px.",
+                                                   "diameter %.0f は px のままで、µm から換算していません。ファイルの画素サイズ (%.3f x %.3f µm、ScanImage の objectiveResolution = 15 から計算) は実測でないかもしれません。"
+                                                   "これで換算すると、プリセットの %.1f µm は %d px になります (画像は %d x %d px)。"),
+                                     ro_.detect.diameter[0], info_.umPerPxX, info_.umPerPxY, um, px(um / umY()), runW(), info_.H).c_str());
+        ImGui::PopStyleColor();
+        if (!asSet) return;
+        if (ImGui::SmallButton(gui::scanText("Convert by the file's pixel size", "ファイルの画素サイズで換算"))) {
+            fileScale_ = true;
+            presetToUm();
+        }
+        tip("Use the file's pixel size as it is, until the window is closed. If you know the real pixel size, type "
+            "it in the main window (µm/px) instead.",
+            "ウィンドウを閉じるまで、ファイルの画素サイズをそのまま使います。実際の画素サイズが分かるときは、メインのウィンドウの "
+            "µm/px に入力してください。");
+    }
+    bool fileScale_ = false;  // the file's doubtful pixel size taken (pixelSizeNote's button)
+    void presetToUm() {
         // the x settings and the scale from their unrounded values (so that another x gives what the preset would there)
-        const double fy = kPresetUm / umY(), fx = kPresetUm / umX();
+        const double fy = neo2p::kPresetUm / umY(), fx = neo2p::kPresetUm / umX();
         ro_.detect.diameter[0] = std::max(1, px(ro_.detect.diameter[0] * fy));
-        ro_.margin[0] = px(ro_.margin[0] * fy), ro_.margin[1] = px(ro_.margin[1] * fy);
-        xBase_[0] = ro_.detect.diameter[1] * fx * xbin_, xBase_[1] = ro_.margin[2] * fx * xbin_, xBase_[2] = ro_.margin[3] * fx * xbin_;
+        syncXBase();  // (the margins, given by hand if any, are not the preset's: as they are)
+        xBase_[0] = ro_.detect.diameter[1] * fx * xbin_;
         sBase_ = ro_.detect.spatialScale + scaleShift(fx * fy) + scaleShift(xbin_);
         writeX();
     }
@@ -6103,13 +7324,13 @@ private:
         for (const char* n : names)
             if (std::string(n) == "neo2p_classifier.json") return void(fallback = neo2p::kBuiltinClassifier);
     }
-    static constexpr double kPresetUm = 1.39;  // the preset's pixel [um]
     double umX() const { return info_.umPerPxX * xbin_; }  // the run's pixels
     double umY() const { return info_.umPerPxY; }
     // The open result's pixels (its ops.json; before 2026-10-30: the recording's).
-    void pdUm(double& ux, double& uy) const {
+    void pdUm(double& ux, double& uy) const { umOf(pd_, ux, uy); }
+    void umOf(const s2p::PlaneData& p, double& ux, double& uy) const {
         ux = info_.umPerPxX, uy = info_.umPerPxY;
-        if (pd_.ops.contains("um_per_px")) uy = pd_.ops["um_per_px"][0].get<double>(), ux = pd_.ops["um_per_px"][1].get<double>();
+        if (p.ops.contains("um_per_px")) uy = p.ops["um_per_px"][0].get<double>(), ux = p.ops["um_per_px"][1].get<double>();
         if (!(ux > 0) || !std::isfinite(ux)) ux = 1;
         if (!(uy > 0) || !std::isfinite(uy)) uy = 1;
     }
@@ -6245,15 +7466,17 @@ private:
         DisplayPixels(const DisplayPixels&) = delete;
     };
 
-    bool planeHasSomaScores() const {
-        return std::any_of(pd_.stat.begin(), pd_.stat.end(),
-                           [](const auto& st) { return neo2p::core::finiteBits(st.somaScore); });
+    static bool hasSomaScore(const s2p::PlaneData& p) {
+        return std::any_of(p.stat.begin(), p.stat.end(), [](const auto& st) { return neo2p::core::finiteBits(st.somaScore); });
+    }
+    bool planeHasSomaScores() const {  // (All planes: any of them)
+        return !planesWith([](const s2p::PlaneData& p) { return hasSomaScore(p); }).empty();
     }
 
     void rememberClassifier(neo2p::DetectMethod next) {
         using Method = neo2p::DetectMethod;
-        if (ro_.detect.method == next || (next != Method::NeoSoma && next != Method::NeoSomaCnn)) return;
-        if (!neo2p::detectorClassifier(classifier_) && !(ro_.detect.method == Method::NeoSomaCnn && classifier_.empty()))
+        if (ro_.detect.method == next || (next != Method::NeoSoma && !neo2p::usesCnn(next))) return;
+        if (!neo2p::detectorClassifier(classifier_) && !(neo2p::usesCnn(ro_.detect.method) && classifier_.empty()))
             classifierBeforeSoma_ = classifier_;
     }
 
@@ -6262,22 +7485,53 @@ private:
         classifier_ = enabled ? neo2p::kCnnClassifier : "";
     }
     void cnnClassifierTip() {
-        tip(fmt("Keep up to 50%% more proposals for review. After extraction, score each candidate using the CNN, mask and "
-                "fluorescence traces. Primary ROIs with Prob >= %.2f start as Cell. Additional diameters start in Not cells.", neo2p::cnn::cell_fit::threshold),
-            fmt("候補を約 1.5 倍まで広げ、抽出後に CNN の得点、形状、蛍光波形で判定します。"
-                "基準径で Prob が %.2f 以上なら Cell、別の直径から追加した候補は Not cells から始めます。", neo2p::cnn::cell_fit::threshold));
+        tip(fmt("Keep up to 50%% more proposals and score each after extraction. Primary ROIs with Prob >= %.2f start as "
+            "Cell; additional diameters start in Not cells.", neo2p::cnn::cell_fit::threshold),
+            fmt("候補を約 1.5 倍まで広げ、抽出後に判定します。基準径で Prob が %.2f 以上なら "
+                "Cell、別の直径から追加した候補は Not cells から始めます。", neo2p::cnn::cell_fit::threshold));
     }
     bool cnnClassifierOption(bool& enabled) {
-        const bool changed = ImGui::Checkbox("Use CNN classifier", &enabled);
+        const bool changed = ImGui::Checkbox("Use neoSoma CNN 1.0 Light classifier", &enabled);
         cnnClassifierTip();
         return changed;
     }
     void scaleOption(bool& enabled) {
         ImGui::Checkbox("Search +/-15% soma diameter", &enabled);
-        tip("Search at the reference diameter and two nearby sizes. Extra candidates start in Not cells. "
-            "The Scale column shows each ROI's diameter offset. CNN uses the training scale as reference.",
-            "基準径と、その前後 15% の大きさで検出します。追加分は Not cells から始まり、"
-            "ROI 一覧の Scale 列で基準径との差を確認できます。CNN の基準は学習時のスケールです。");
+        tip("Also search at two nearby sizes. Extra candidates start in Not cells; the Scale column shows each ROI's "
+            "diameter offset.",
+            "基準径の前後 15% の大きさでも検出します。追加分は Not cells から始まり、Scale "
+            "列で基準径との差を確認できます。");
+    }
+    // Next to the diameter, for the two CNN detectors.
+    void matchOption(bool& enabled, neo2p::DetectMethod method, const char* label) {
+        if (neo2p::usesCnn(method)) {
+            ImGui::Checkbox(label, &enabled);
+            tip("Resample the bins so that this diameter becomes the CNN's 12 px reference, for much smaller or larger "
+                "cells. Leave off near 12 px: a wrong diameter lowers accuracy.",
+                "この直径が CNN の基準径 12 px になるようビンを拡大・縮小します "
+            "(細胞がずっと小さい、または大きい記録向け)。約 12 px ならオフのままに: "
+            "直径が不正確だと精度が下がります。");
+        }
+    }
+    // Quick config, below the option: when to try it, or what it does at this diameter. It changes nothing.
+    void matchNote(const neo2p::quick::MatchHint& hint, bool circle) {
+        using Note = neo2p::quick::MatchNote;
+        const auto factor = fmt("%.3g", hint.factor), requested = fmt("%.3g", hint.requested);
+        const bool ja = gui::japaneseTooltips();
+        std::string text;
+        if (hint.note == Note::Try)
+            text = ja ? std::string(circle ? "黄色い円" : "この直径") + "が細胞体に合い、見逃しが多い場合は、径補正（双線形、" + factor + " 倍）を試せます。"
+                      : std::string("If ") + (circle ? "the yellow circle" : "this diameter") + " fits the cell bodies and many are missed, "
+                        "you can try matching the diameter (bilinear, " + factor + "x).";
+        else if (hint.note == Note::Resampled)
+            text = ja ? "検出の入力を " + factor + (hint.factor > 1 ? " 倍に拡大します。" : " 倍に縮小します。")
+                      : std::string("The detection input is ") + (hint.factor > 1 ? "enlarged " : "reduced ") + factor + "x.";
+        else if (hint.note == Note::Limited)
+            text = ja ? "直径から求めた倍率は " + requested + " 倍ですが、制限の " + factor + " 倍で検出します。"
+                      : "This diameter asks for " + requested + "x. The limit of " + factor + "x is used.";
+        else if (hint.note == Note::Unchanged)
+            text = ja ? "直径が基準の 12 px に近いため、検出の入力は変わりません。" : "The diameter is close to 12 px, so the detection input stays as it is.";
+        if (!text.empty()) ImGui::TextWrapped("%s", text.c_str());
     }
     void wandOption(bool& enabled) {
         ImGui::Checkbox("Refine contours with Magic wand", &enabled);
@@ -6293,27 +7547,266 @@ private:
         if (ImGui::Combo(label, &index, devices, IM_ARRAYSIZE(devices))) device = neo2p::CnnDevice(index);
         tip("Auto uses an OpenCL GPU if available and retries on CPU if needed. GPU requires a compatible driver. "
             "The run log shows the device used for CNN inference.",
-            "Auto は対応する GPU を使い、利用できない場合は CPU で再実行します。GPU 指定には OpenCL 対応ドライバーが必要です。"
-            "CNN の推論に使ったデバイスを実行ログに記録します。");
+            "Auto は対応する GPU を使い、使えなければ CPU で再実行します。GPU には OpenCL "
+            "対応ドライバーが必要です。使ったデバイスは実行ログに出ます。");
+    }
+    using WeightSearch = neo2p::cnn::residual::WeightSearch;
+    // RoiStat::detectedBy for the selected ROI's line: " (by Suite2p + Cellpose-SAM)", "" when it is not recorded.
+    // maxModel: the run's max_model (absent for Max 1.0), so that Max has the name of the model that ran.
+    static std::string detectedByLabel(const std::string& by, const std::string& maxModel) {
+        if (by.empty()) return {};
+        auto model = neo2p::CnnModel::Max10;
+        neo2p::parseCnnModel(maxModel, model);
+        std::string out = " (by ";
+        for (size_t at = 0; at <= by.size();) {
+            const size_t end = std::min(by.find('+', at), by.size());
+            const std::string one = by.substr(at, end - at);
+            if (at) out += " + ";
+            out += one == "neosoma-residual-cnn" ? neo2p::cnnModelName(model) : one == "suite2p" ? "Suite2p" : one == neo2p::cellpose::detectorName ? "Cellpose-SAM" : one;
+            at = end + 1;
+        }
+        return out + ")";
+    }
+    // The detectors offered for new settings. Hybrid (retired) is listed only while it is the one selected, as with
+    // the settings of an earlier run: it stays what it was and is never turned into another detector.
+    bool detectorCombo(const char* label, int& method) {
+        using Method = neo2p::DetectMethod;
+        static constexpr Method offered[] = {Method::Suite2p, Method::Lccd, Method::NeoSoma, Method::NeoSomaCnn, Method::NeoSomaResidualCnn,
+                                             Method::CellposeSam, Method::MaxCellposeSam, Method::Suite2pCellposeSam};
+        const int last = int(IM_ARRAYSIZE(kDetectorNames)) - 1;
+        bool changed = false;
+        if (ImGui::BeginCombo(label, kDetectorNames[std::clamp(method, 0, last)])) {
+            for (const Method m : offered)
+                if (ImGui::Selectable(kDetectorNames[int(m)], method == int(m)) && method != int(m)) method = int(m), changed = true;
+            if (method == int(Method::Hybrid)) ImGui::Selectable(kDetectorNames[int(Method::Hybrid)], true);
+            ImGui::EndCombo();
+        }
+        return changed;
+    }
+    // What is in the folder of the downloaded model, looked at again every two seconds (or now).
+    const neo2p::cellpose::Status& cellposeStatus(bool now = false) {
+        if (now || ImGui::GetTime() - cellposeStatusAt_ > 2) {
+            cellposeStatus_ = neo2p::cellpose::inspect(neo2p::cellpose::officialSource(), neo2p::cellpose::cacheFolder());
+            cellposeStatusAt_ = ImGui::GetTime();
+        }
+        return cellposeStatus_;
+    }
+    void cellposeOptions(neo2p::CellposeImage& image, std::string& model, neo2p::DetectMethod method, const char* id) {
+        static const char* const images[] = {"Mean image", "Enhanced mean image", "Max projection image"};
+        int index = std::clamp(int(image), 0, 2);
+        ImGui::SetNextItemWidth(200 * scale_);
+        if (ImGui::Combo(fmt("Cellpose-SAM input##%s", id).c_str(), &index, images, IM_ARRAYSIZE(images))) image = neo2p::CellposeImage(index);
+        tip("The image Cellpose-SAM segments: the mean, the enhanced mean or the maximum projection of the bins. "
+            "\"Max projection\" is an image, not the detector neoSoma CNN 1.0 Max.",
+            "Cellpose-SAM に渡す画像: ビンの平均、強調した平均、最大値投影。ここでの Max "
+            "は最大値投影のことで、検出器の neoSoma CNN 1.0 Max とは別のものです。");
+        if (image == neo2p::CellposeImage::Max && neo2p::usesMax(method))
+            ImGui::TextDisabled("%s", gui::scanText("(Max projection: the image. neoSoma CNN 1.0 Max: the detector.)",
+                                                    "（Max projection は画像、neoSoma CNN 1.0 Max は検出器です）"));
+        ImGui::TextUnformatted(gui::scanText("Model file (optional: a local copy of cpsam_v2)", "モデルファイル（省略可: cpsam_v2 のローカルコピー）"));
+        ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() * 1.8f);
+        inputText(fmt("##cellposeModel%s", id).c_str(), model);
+        if (!model.empty()) tip(model);
+        ImGui::SameLine();
+        if (ImGui::Button(fmt("...##cellposeModelFile%s", id).c_str())) chooseFile(model, L"Cellpose-SAM cpsam_v2\0*\0");
+        if (model.empty()) {
+            const auto& status = cellposeStatus();
+            using neo2p::cellpose::Found;
+            if (status.found == Found::Ready)
+                ImGui::TextWrapped("%s", gui::scanText("The downloaded model is on this PC.", "ダウンロード済みのモデルがこの PC にあります。"));
+            else if (status.found == Found::Partial)
+                ImGui::TextWrapped("%s", fmt(gui::scanText("The model's download is not finished (%.0f of %.0f MB): Run continues it.",
+                                                         "モデルのダウンロードが途中です (%.0f / %.0f MB)。Run で続きから取得します。"),
+                                             status.arrived / 1e6, neo2p::cellpose::modelBytes / 1e6).c_str());
+            else
+                ImGui::TextWrapped("%s", gui::scanText("The model (cpsam_v2, 1.23 GB) is not on this PC yet: Run asks, then downloads it once.",
+                                                       "モデル (cpsam_v2、1.23 GB) はまだこの PC にありません。Run の時に確認してから 1 回だけダウンロードします。"));
+        } else {
+            ImGui::TextWrapped("%s", gui::scanText("Run checks that this file is the official cpsam_v2 (SHA-256).",
+                                                   "実行時に、このファイルが公式の cpsam_v2 であることを SHA-256 で確認します。"));
+        }
+        ImGui::TextWrapped("%s", gui::scanText(
+            "Cellpose-SAM runs inside neo2p on the CPU (no Python). The diameter above is used for ROI statistics "
+            "only. Its masks stay cells whatever the activity classifier says.",
+            "Cellpose-SAM は neo2p の中で CPU で動きます (Python は不要)。上の diameter は ROI "
+            "の統計にだけ使います。そのマスクは、活動による分類器の判定に関わらず Cell のままです。"));
+        if (neo2p::combinesCellpose(method))
+            ImGui::TextWrapped("%s", gui::scanText(
+                "Joining: every ROI of the first detector is kept. A Cellpose-SAM mask is added unless it is the same "
+            "cell or lies mostly inside them. The selected ROI's line says which detector found it.",
+                "統合の規則: 先の検出器の ROI はすべて残します。Cellpose-SAM のマスクは、同じ細胞の場合と大部分が先の "
+            "ROI の中にある場合を除いて追加します。どの検出器が見つけたかは、選んだ ROI の行に出ます。"));
+    }
+    // Before the first run with Cellpose-SAM: the download of its model is asked for, then the run goes on.
+    void cellposeDialog() {
+        const char* title = "Cellpose-SAM model";
+        // Offscreen-only demo hook (as NEO2P_QUICK_DEMO; nothing is run or downloaded): NEO2P_CELLPOSE_DEMO=en or ja
+        // shows this question in that language.
+        static const int demo = [] {
+            const wchar_t* off = _wgetenv(L"NEO2P_GUI_OFFSCREEN");
+            const wchar_t* which = _wgetenv(L"NEO2P_CELLPOSE_DEMO");
+            return off && *off && which && *which ? (*which == L'j' ? 2 : 1) : 0;
+        }();
+        if ((cellposePending_ || demo) && !ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+        if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        const bool ja = demo ? demo == 2 : gui::japaneseTooltips();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34);
+        const std::string folder = neo2p::logicalPath(neo2p::cellpose::cacheFolder()).u8string();
+        // (the terms are those the command line tells when it downloads: cellpose::downloadTerms())
+        ImGui::TextWrapped("%s", fmt(!ja ?
+            "Cellpose-SAM needs its model file cpsam_v2 (1.23 GB), which is not part of neo2p. It is downloaded once from "
+            "huggingface.co/mouseland/cellpose-sam into\n%s\nOnly this file is requested: no image and nothing about your data is sent. "
+            "A download that stops is continued at the next Run.\n\nWithout the network: copy cpsam_v2 from another PC and choose it "
+            "under Detection (Model file).\n\nThe model is published as BSD-3-Clause. The code of Segment Anything, which Cellpose-SAM "
+            "is built on, is Apache-2.0. The authors of Cellpose state that all Cellpose models are trained on data licensed under "
+            "CC-BY-NC (see NOTICE.md before a commercial use)." :
+            "Cellpose-SAM にはモデルファイル cpsam_v2 (1.23 GB) が必要です。neo2p には含まれていないため、"
+            "huggingface.co/mouseland/cellpose-sam から次のフォルダーに 1 回だけダウンロードします。\n%s\n"
+            "要求するのはこのファイルだけで、画像やデータに関する情報は送信しません。途中で止まった場合は、次の Run で続きから取得します。\n\n"
+            "ネットワークがない場合: 別の PC から cpsam_v2 をコピーし、Detection の Model file で指定してください。\n\n"
+            "モデルは BSD-3-Clause として公開されています。Cellpose-SAM が基にしている Segment Anything のコードは Apache-2.0 です。"
+            "Cellpose の作者は、Cellpose のモデルはすべて CC-BY-NC のデータで学習したと述べています "
+            "(商用利用の前に NOTICE.md を確認してください)。", folder.c_str()).c_str());
+        ImGui::PopTextWrapPos();
+        const bool go = ImGui::Button(ja ? "ダウンロードして実行" : "Download and run");
+        ImGui::SameLine();
+        const bool stop = ImGui::Button(ja ? "キャンセル" : "Cancel");
+        if (go || stop) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        if (go && cellposePending_) {
+            const auto pending = std::move(*cellposePending_);
+            cellposePending_.reset();
+            cellposeAgreed_ = true;
+            startRun(pending.options, pending.optimizePlane, pending.estimatedSize);
+        } else if (stop) {
+            cellposePending_.reset();
+        }
+    }
+    // Max 1.1ribo-beta chooses its magnification from its own detections: the diameter is not matched for it
+    // (alone or joined with Cellpose-SAM).
+    static bool ownMagnification(neo2p::DetectMethod method, neo2p::CnnModel model) {
+        return neo2p::usesMax(method) && model == neo2p::CnnModel::Max11RiboBeta;
+    }
+    void ownMagnificationNote() {
+        ImGui::TextWrapped("%s", gui::scanText("Max 1.1ribo-beta chooses the magnification of its input itself. The diameter is not used for it.",
+                                               "Max 1.1ribo-beta は検出の入力の倍率を自分で決めます。直径はそのために使いません。"));
+    }
+    static const char* builtinMaxDigest(neo2p::CnnModel model) {
+        return model == neo2p::CnnModel::Max11RiboBeta ? neo2p::cnn::max11::weightsSha256 :
+               model == neo2p::CnnModel::Max10N ? neo2p::cnn::residual::weightsSha256N : neo2p::cnn::residual::weightsSha256;
+    }
+    void maxOptions(neo2p::CnnModel& model, neo2p::CnnDevice& device, std::string& weights, std::string& digest, WeightSearch& search) {
+        static constexpr const char* models[] = {"Max 1.0 (default)", "Max 1.0N", "Max 1.1ribo-beta (experimental)"};
+        int index = int(model);
+        ImGui::SetNextItemWidth(200 * scale_);
+        if (ImGui::Combo("Model##max", &index, models, IM_ARRAYSIZE(models)) && index != int(model)) {
+            // The file and its hash belong to the model they were chosen for.
+            model = neo2p::CnnModel(index);
+            weights.clear();
+            digest.clear();
+            search = WeightSearch::Unchanged;
+        }
+        tip("Max 1.0: the default. Max 1.0N: trained with added noise, for noisy recordings. Max 1.1ribo-beta: "
+            "experimental. The last two have no independent evaluation.",
+            "Max 1.0: 既定。Max 1.0N: ノイズを加えて学習した重み (ノイズの多い記録向け)。Max 1.1ribo-beta: "
+            "試験的。あとの 2 つには独立した評価がありません。");
+        cnnDeviceCombo(device, "CNN device##max");
+        if (model == neo2p::CnnModel::Max10N) {
+            ImGui::TextWrapped("%s", gui::scanText("Max 1.0N uses its built-in weights. No file is needed.",
+                                                   "Max 1.0N は内蔵の重みを使います。ファイルの指定は不要です。"));
+            ImGui::TextWrapped("%s", gui::scanText(
+                "Max uses eight views and requires a crop of at least 96 x 96 pixels and 32 one-second bins. "
+                "OpenCL accelerates the encoder. Other stages run on the CPU.",
+                "Max は 8 方向で推論します。検出範囲は 96 x 96 画素以上、約 1 秒のビンが 32 個以上必要です。"
+                "OpenCL 使用時はエンコーダーだけを GPU で処理し、ほかは CPU で処理します。"));
+            return;
+        }
+        ImGui::TextUnformatted(gui::scanText("External weights (.n2pm, optional)", "外部の重み（.n2pm、省略可）"));
+        ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() * 1.8f);
+        if (inputText("##maxWeights", weights)) {
+            digest.clear();
+            search = WeightSearch::Unchanged;
+        }
+        if (!weights.empty()) tip(weights);
+        ImGui::SameLine();
+        if (ImGui::Button("...##maxWeightsFile") && chooseFile(weights, L"neoSoma CNN 1.0 Max\0*.n2pm\0")) {
+            digest.clear();
+            search = WeightSearch::Unchanged;
+        }
+        if (weights.empty()) {
+            if (search == WeightSearch::Multiple)
+                ImGui::TextWrapped("%s", gui::scanText(kMaxMultiple[0], kMaxMultiple[1]));
+            if (search == WeightSearch::Invalid)
+                ImGui::TextWrapped("%s", gui::scanText("Could not verify the .n2pm found, so it was not selected.",
+                                                       "見つけた .n2pm を確認できないため、選択していません。"));
+            // A preset saved without its file keeps the file's hash: Run then refuses the built-in weights.
+            ImGui::TextWrapped("%s", digest.empty() || digest == builtinMaxDigest(model) ?
+                gui::scanText("Using the built-in weights. No file is needed.", "内蔵の重みを使います。ファイルの指定は不要です。") :
+                gui::scanText("These settings used other weights. Choose their file with ..., or use the built-in weights.",
+                              "この設定は別の重みを使っていました。「...」からそのファイルを選ぶか、内蔵の重みに切り替えてください。"));
+        } else if (search == WeightSearch::Selected) {
+            ImGui::TextWrapped("%s", gui::scanText(kMaxSelected[0], kMaxSelected[1]));
+        }
+        if (!digest.empty()) {
+            ImGui::TextDisabled("SHA-256 %.12s...", digest.c_str());
+            tip(gui::scanText("Run checks this hash. To use a different model, select its file.",
+                              "実行時にこのハッシュと照合します。別のモデルを使うときはファイルを選び直してください。"));
+        }
+        if ((!weights.empty() || (!digest.empty() && digest != builtinMaxDigest(model))) &&
+            ImGui::Button(gui::scanText("Use built-in weights##max", "内蔵の重みを使う##max"))) {
+            weights.clear();
+            digest.clear();
+            search = WeightSearch::Unchanged;
+        }
+        if (model == neo2p::CnnModel::Max11RiboBeta)
+            ImGui::TextWrapped("%s", gui::scanText(
+                "Experimental. Needs a crop of at least 96 x 96 pixels and 32 one-second bins. It tries several "
+            "magnifications first, so it takes longer than Max 1.0.",
+                "試験的なモデルです。検出範囲は 96 x 96 画素以上、約 1 秒のビンが 32 "
+            "個以上必要です。はじめに複数の倍率を試すので、Max 1.0 より時間がかかります。"));
+        else
+            ImGui::TextWrapped("%s", gui::scanText(
+                "Max uses eight views and requires a crop of at least 96 x 96 pixels and 32 one-second bins. "
+                "OpenCL accelerates the encoder. Other stages run on the CPU.",
+                "Max は 8 方向で推論します。検出範囲は 96 x 96 画素以上、約 1 秒のビンが 32 個以上必要です。"
+                "OpenCL 使用時はエンコーダーだけを GPU で処理し、ほかは CPU で処理します。"));
     }
 
     void somaClassifierTip() {
-        tip("Uses the shape, local contrast and time course of each neoSoma ROI. Trained on Neurofinder labels and simulated PMT noise. "
-            "Sets the initial Cell label and score. All ROIs stay available for review.",
-            "Neurofinder の正解ラベルと PMT 模擬ノイズで学習した分類器です。形状、局所コントラスト、時間変化から "
-            "Cell の初期判定とスコアを付けます。すべての ROI を後で見直せます。");
+        tip("Sets the initial Cell label and score from the shape, local contrast and time course of each neoSoma "
+            "ROI. All ROIs stay available for review.",
+            "各 neoSoma ROI の形状、局所コントラスト、時間変化から Cell の初期判定とスコアを付けます。すべての ROI "
+            "を後で見直せます。");
     }
 
-    static constexpr const char* kDetectorNames[] = {"Suite2p", "LCCD (fast soma)", "Hybrid (Suite2p + LCCD) (beta)", "neoSoma (beta) (default)", "neoSoma CNN (Beta)"};
+    // By DetectMethod. (x: U+00D7. "Max" in a detector's name is neoSoma CNN 1.0 Max; the maximum projection is "Max projection".)
+    static constexpr const char* kDetectorNames[] = {"Suite2p", "LCCD (fast soma)", "Hybrid (Suite2p + LCCD) (retired)", "neoSoma (beta) (default)", "neoSoma CNN 1.0 Light", "neoSoma CNN 1.0 Max",
+                                                     "Cellpose-SAM", "neoSoma CNN 1.0 Max \xC3\x97 Cellpose-SAM", "Suite2p \xC3\x97 Cellpose-SAM"};
+    struct PendingRun { s2p::RunOptions options; int optimizePlane; double estimatedSize; };
+    std::unique_ptr<PendingRun> cellposePending_;  // a run waiting for the answer about the model's download
+    bool cellposeAgreed_ = false;
+    neo2p::cellpose::Status cellposeStatus_;
+    double cellposeStatusAt_ = -10;
+    neo2p::CellposeImage quickCellposeImage_ = neo2p::CellposeImage::Mean;
+    std::string quickCellposeModel_;
     std::string classifierBeforeSoma_ = neo2p::kBuiltinClassifier;
     std::string classifier_, outDir_, richNote_;
     std::vector<neo2p::DetectionHistory> histories_;
-    bool quickOpen_=false,quickPhysical_=false,quickSave_=false,quickAwaitPreview_=false;
+    bool quickOpen_=false,quickPhysical_=false,quickAwaitPreview_=false;
     neo2p::CnnDevice quickCnnDevice_ = neo2p::CnnDevice::Auto;
+    neo2p::CnnDevice lightDevice_ = neo2p::CnnDevice::Auto, maxDevice_ = neo2p::CnnDevice::Cpu;
+    neo2p::CnnDevice quickMaxDevice_ = neo2p::CnnDevice::Cpu;
+    neo2p::CnnModel quickMaxModel_ = neo2p::CnnModel::Max10;
+    int previousBin_ = 0;
+    std::string quickMaxWeights_, quickMaxHash_;
+    WeightSearch maxSearch_ = WeightSearch::Unchanged, quickMaxSearch_ = WeightSearch::Unchanged;
+    std::string quickReason_;  // why Quick config's buttons are off, as last drawn
     bool quickCnnWand_ = neo2p::DetectOptions{}.cnnWand;
+    bool quickCnnMatchDiameter_ = neo2p::DetectOptions{}.cnnMatchDiameter;
     bool quickSomaWand_ = neo2p::DetectOptions{}.somaWand;
     bool quickMultiScale_ = neo2p::DetectOptions{}.somaMultiScale;
     bool quickCnnClassify_ = false, quickCnnClassifyChanged_ = false;
+    bool quickChannels_ = false, quickChannelsChanged_ = false;  // "Each channel as a plane"
     int quickMethod_=int(neo2p::DetectOptions{}.method);  // the detector chosen in Quick config
     nlohmann::json quickBase_;
     std::vector<fs::path> quickSession_;
@@ -6323,7 +7816,13 @@ private:
     float quickDiameter_=10;
     ImVec2 quickCenter_={.5f,.5f},quickStart_={},quickLast_={};
     s2p::curation::View quickView_;
-    bool quickDown_=false,quickDragged_=false;
+    bool quickDown_=false,quickDragged_=false,quickPan_=false;
+    static constexpr float kQuickMinDiameter=1,kQuickMaxDiameter=100;  // Diameter's slider
+    std::vector<float> quickImage_;  // the image shown, for Magic wand
+    int quickCircleMode_=0,quickWandType_=0;  // as addMode_ and wandType_
+    float quickOpenDiameter_=10,quickWandMin_=5,quickWandMax_=20,quickWandSmooth_=.5f;
+    s2p::MagicWandResult quickWand_;  // ok: its contour is shown
+    std::string quickWandErr_;
     std::string quickName_,quickError_,quickImageLabel_;
     // Define area: the window, its image, the polygon being drawn (the area itself: ro_.detectArea)
     bool areaOpen_=false,areaAwaitPreview_=false,areaDown_=false,areaFromResult_=false,previewCorrected_=false,areaDemo_=false,areaDemoDone_=false;
@@ -6341,6 +7840,7 @@ private:
     size_t areaDemoAt_=0;
     int areaDemoWait_=0;
     fs::path selectedHistory_;
+    gui::PostRunLink postLink_;
     std::string historyOutput_, historyNote_, presetNote_, presetName_, presetAction_;
     nlohmann::json draftSettings_, selectedEntry_;
     std::vector<fs::path> presets_;
@@ -6379,11 +7879,47 @@ private:
     std::shared_ptr<s2p::Source> src_;  // kept from the run (or opened for the first ROI added)
     std::string srcFor_;                // the output src_ was made for (another's ROIs read their own way)
     int srcPath_ = -1;                  // the path an old result's ROI made src_ for (-1: made by its motion_file, the run's or a ROI's)
-    s2p::PlaneData added_;              // the plane with the ROI being added
+    // The ROIs added by hand that have no traces yet, by plane (its index in planes_), in the order they were drawn. They
+    // are kept here and never in a plane's own data, whose every ROI has its rows, so that no edit can write them.
+    struct AddedRoi {
+        s2p::RoiStat roi;
+        std::vector<std::array<int, 4>> edges;  // its outline: x0, y0, x1, y1 on the pixels' corners
+    };
+    struct AddedRois {
+        AddedFrom from;
+        std::vector<AddedRoi> rois;
+    };
+    std::map<int, AddedRois> toExtract_;
+    // Their extraction: a plane of it (on the job's thread until jobDone_)
+    struct AddedPart {
+        int plane = -1;
+        std::filesystem::path dir;
+        AddedFrom from;
+        std::vector<s2p::RoiStat> rois;
+        s2p::PlaneData pd;
+        bool framed = false, saved = false;
+        int before = 0;  // the ROIs it had
+    };
+    std::vector<AddedPart> parts_;
+    std::string addErr_;             // why a ROI could not be added, or their traces not be extracted
+    int showAdded_ = -1;       // scroll the table to this plane's last unsaved ROI
+    bool scrollAdded_ = false;  // the table scrolled to it again when the other planes are read again (their rows move it)
+    bool extractWhenAdded_ = false;  // each one's traces at once, as before (kept as extract_when_added)
+    bool askClose_ = false;
     // The curation.
     std::vector<fs::path> planes_;
     std::vector<s2p::PlaneRunRef> planeRuns_;
     int plane_ = -1, bg_ = 3, show_ = 0, xFor_ = -2;
+    // All planes (tilesPanel): on; the planes beside plane_, which has pd_ and an empty slot; the files pd_ was read from.
+    bool allPlanes_ = false, leaveTiles_ = false;
+    std::vector<planeslots::Slot> slots_;
+    planeslots::Stamp planeStamp_;
+    struct PlaneTile {
+        gui::Texture tex;
+        std::vector<int> map, junkMap;
+        std::string key;  // what its picture was made with ("": to be made again)
+    };
+    std::vector<std::unique_ptr<PlaneTile>> tiles_;
     int histWhich_ = 0, histShow_ = -1, histBins_ = 100;  // (half the width of 50 bins)
     bool histRange_ = false, histDrag_ = false;  // the histogram's range: set; being dragged
     bool histAutoSelect_ = true, histRangeSelected_ = false;  // Select-auto (kept as hist_auto_select); the range's ROIs selected
@@ -6418,7 +7954,9 @@ private:
     double displayTraceWidthSeconds_ = 0.5, displayTraceWidthFrames_ = 5;
     double displayTracePct_ = 20, displayTracePctWindowS_ = 60, displayTracePctWindowFrames_ = 600;  // the percentile F0 
     scatter_trace::DisplayCache traceCache_;  // union of the panels' visible ROIs, generation invalidates on data/option changes
-    gui::Texture scatterMeanTex_;
+    std::map<int, gui::Texture> scatterMeanTex_;  // of each plane
+    std::vector<char> planeHidden_;                // All planes: the planes left out of the plot
+    bool scatterPlaneColors_ = true;               // All planes: the points in their planes' colours
     float scatterExtraHeight_ = 0;
     ImVec2 scatterSize_{0, 0}, scatterPos_{0, 0}, scatterWorkSize_{0, 0};
     bool advanced_ = false;            // "Show advanced features": the table's columns from FirstAdvanced on
@@ -6435,7 +7973,7 @@ private:
     bool polyClosed_ = false;          // closed: its ROIs are the range's
     int scatterMode_ = 0, scatterCol_[2] = {s2p::curation::Skew, s2p::curation::Snr};
     std::array<double, 2> scatterA_{}, scatterB_{};
-    int pcaFor_ = -2;                 // the plane pcaX_ / pcaY_ are of
+    int pcaFor_ = -2;                 // the plane pcaX_ / pcaY_ are of (scatterOf)
     int pcaRois_ = 0;
     std::vector<double> pcaX_, pcaY_;
     std::string pcaNote_;
@@ -6465,19 +8003,22 @@ private:
     };
     std::shared_ptr<MovieJob> movie_;
     std::vector<float> movieFrame_;
-    int movieT_ = 0;
+    s2pview::MoviePlayback playback_;
     int movieAverage_ = 1;
-    bool moviePlaying_ = false;
-    double movieLast_ = 0;
     float movieFps_ = 0;  // 0: the recording's rate (at most 30 frames/s)
     std::vector<float> maxMinImg_;  // pd_.maxImg - pd_.minImg (bg_ 5), when the result has minImg.npy
     bool hasMaxMin_ = false;
     // Curation state uses ROI identities, independent of the current table order .
     s2p::curation::Selection select_;
+    std::vector<s2p::curation::Selection> selects_;  // All planes: the other planes' (plane_'s empty)
+    planerois::List list_;                           // the ROIs in the table and the Multi-D feature view (listRois)
+    int goPlane_ = -1;                               // the plane to frame at the next frame: an ROI there was picked (setSelection)
+    std::string planesErr_;                          // All planes: what the last edit could not save
     s2p::curation::View view_;
     s2p::curation::Column sortColumn_ = s2p::curation::Id;
     static constexpr int kTypeColumn = s2p::curation::TypeTableId;  // the Type column's table id (not a measure)
-    bool sortByType_ = false;
+    static constexpr int kPlaneColumn = 100;  // All planes' Plane column, likewise
+    bool sortByType_ = false, sortByPlane_ = false;
     std::vector<std::string> types_;  // the list to choose from (typesFile)
     std::string typePick_;            // the type Set gives ("" none)
     char newType_[64] = {};
@@ -6491,11 +8032,12 @@ private:
         s2p::curation::Solidity, s2p::curation::SpksZ, s2p::curation::MaxFExZ, s2p::curation::VcorrRing, s2p::curation::MaxPRing};
     double colorLo_ = 0, colorHi_ = 1;
     bool colorRange_ = false, imageDown_ = false, imageDragged_ = false, imageAlt_ = false, imageChord_ = false;
-    ImVec2 imageStart_, imageLast_;
+    ImVec2 imageStart_, imageLast_, imageP0_, imageSize_;
     s2p::PlaneData pd_;
     std::thread measuresThread_;
     std::atomic<bool> measuresCancel_{false},measuresDone_{false};
     bool measuresAdvanced_=false;
+    int measuresSlot_=-1;  // whose measures: -1 pd_, else slots_'
     s2p::RoiMeasureResult measuresResult_;
     std::string measuresError_;
     std::string curErr_;
@@ -6527,6 +8069,7 @@ int runWindow(void* inst, const fs::path& path, const std::vector<fs::path>& mor
     opt.width = 1500;
     opt.japanese = true;
     std::unique_ptr<ExtractApp> app;
+    opt.onClose = [&] { app ? app->closeAsked() : gui::quit(); };
     return gui::run(
         static_cast<HINSTANCE>(inst), opt, [&](float) { app = std::make_unique<ExtractApp>(path, more); }, [&](float s) { app->frame(s); }, [&] { app.reset(); });
 }

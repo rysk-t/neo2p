@@ -99,6 +99,15 @@ def _check_version(path):
                       "options may not match", stacklevel=3)
 
 
+# Shown whatever `verbose` is: the download of Cellpose-SAM's model (1.23 GB) and the terms it comes under, which the
+# program tells when a download starts (src/cellpose/store.cpp: obtain, downloadTerms). Nothing is asked.
+_ALWAYS = ("Cellpose-SAM: downloading the model ", "Cellpose-SAM: the model is published as ")
+
+
+def _shown(line, verbose):
+    return verbose or line.startswith(_ALWAYS)
+
+
 def _write(text):
     """Printed, with what the console's encoding does not have replaced (a Japanese Windows console: the planes' ·)."""
     try:
@@ -188,7 +197,8 @@ def _stop(p):
 def run_cli(args, exe=None, verbose=False, log=None, progress=None, driven=False):
     """Runs neo2p with `args` and returns what it printed.
 
-    verbose: its output is also printed as it comes. log: the run.txt the command writes, quoted in the error.
+    verbose: its output is also printed as it comes (the download of Cellpose-SAM's model and its terms are printed
+    either way). log: the run.txt the command writes, quoted in the error.
     driven: `args` has --progress; its progress lines go to progress(stage, done, total) and are not output.
     Raises Neo2pError when the exit code is not 0. Interrupting (Ctrl-C, Jupyter's stop), or an exception from
     `progress`, stops the program: cleanly when driven, at once otherwise.
@@ -214,7 +224,7 @@ def run_cli(args, exe=None, verbose=False, log=None, progress=None, driven=False
                 if not line:
                     continue
             lines.append(line)
-            if verbose:
+            if _shown(line, verbose):
                 _write(line)
         p.wait()
     except BaseException:

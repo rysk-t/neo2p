@@ -27,6 +27,9 @@
 #include <nlohmann/json.hpp>
 
 #include "cells.h"
+#include "cnn/max11.h"
+#include "cnn/residual.h"
+#include "cellpose/detector.h"
 #include "detect.h"
 #include "lccd.h"
 #include "npy.h"
@@ -477,17 +480,85 @@ namespace {
 
 bool parseDetector(const std::wstring& name, bool fullRun, DetectMethod& method) {
     if (name == L"neosoma-cnn") method = DetectMethod::NeoSomaCnn;
+    else if (name == L"neosoma-residual-cnn") method = DetectMethod::NeoSomaResidualCnn;
     else if (name == L"neosoma" || name == L"soma") method = DetectMethod::NeoSoma;
     else if (name == L"suite2p") method = DetectMethod::Suite2p;
     else if (fullRun && name == L"lccd") method = DetectMethod::Lccd;
-    else if (fullRun && name == L"hybrid") method = DetectMethod::Hybrid;
+    else if (fullRun && name == L"hybrid") method = DetectMethod::Hybrid, std::cerr << neo2p::hybridRetired << "\n";
+    else if (name == L"cellpose-sam") method = DetectMethod::CellposeSam;
+    else if (name == L"max-cellpose-sam") method = DetectMethod::MaxCellposeSam;
+    else if (name == L"suite2p-cellpose-sam") method = DetectMethod::Suite2pCellposeSam;
     else return false;
     return true;
+}
+
+// --cellpose-image, --cellpose-model, --cellpose-download of --run and --detect, which name them (the Python
+// package's test reads the options there). given: one of them was.
+bool cellposeOption(const std::wstring& a, const std::wstring& v, DetectOptions& d, bool& ok, bool& given) {
+    if (a == L"--cellpose-image") ok = neo2p::parseCellposeImage(fs::path(v).u8string(), d.cellposeImage);
+    else if (a == L"--cellpose-model") {
+        ok = !v.empty();
+        if (ok) d.cellposeModel = normalizedLogicalPath(v).u8string();
+    } else if (a == L"--cellpose-download") {
+        ok = v == L"yes" || v == L"no";
+        d.cellposeDownload = v == L"yes";
+    } else return false;
+    given = true;
+    return true;
+}
+
+// The model of a detection with Cellpose-SAM, before anything is read: the local file, the downloaded one, or the
+// download (told on stderr, with its progress).
+bool prepareCellpose(DetectOptions& d, std::string& err) {
+    int shown = -1;
+    return neo2p::cellpose::prepare(d, d.cellposeDownload, err, [&](std::uint64_t done, std::uint64_t total) {
+        const int tenth = total ? int(done * 10 / total) : 0;
+        if (tenth != shown) shown = tenth, std::cerr << "  " << done / 1000000 << " / " << total / 1000000 << " MB" << std::endl;
+    }, nullptr, [](const std::string& text) { std::cerr << text << std::endl; });
 }
 
 bool fixedByCnn(const std::wstring& arg) {
     return arg == L"--soma-threshold" || arg == L"--soma-tau-bins" || arg == L"--lccd-threshold" ||
            arg == L"--threshold" || arg == L"--high-pass" || arg == L"--spatial-scale" || arg == L"--connected";
+}
+
+bool isInput(const fs::path& file, const fs::path& input) {
+    std::error_code ec;
+    return !input.empty() && fs::equivalent(neo2p::ioPath(file), neo2p::ioPath(input), ec) && !ec;
+}
+
+// An earlier bad option can stop normal parsing before it reaches the model.
+// Protect it even when opening the log to report that error. A second path
+// would also hide the first one from the subsequent output checks.
+const char* weightsArgumentError(const fs::path& log, int argc, wchar_t** argv, int first) {
+    bool seen = false;
+    for (int i = first; i + 1 < argc; ++i) {
+        if (std::wcscmp(argv[i], L"--cnn-weights") != 0) continue;
+        if (isInput(log, argv[i + 1])) return "run.txt would overwrite CNN weights";
+        if (seen) return "Specify --cnn-weights only once";
+        seen = true;
+    }
+    return nullptr;
+}
+
+// What the chosen Max model does not take, before any file is opened.
+const char* maxModelError(const neo2p::DetectOptions& d) {
+    if (d.cnnModel == neo2p::CnnModel::Max10N && !d.cnnWeights.empty())
+        return "--max-model max-1.0n uses its built-in weights: --cnn-weights is for max-1.0 and max-1.1ribo-beta";
+    if (d.cnnModel == neo2p::CnnModel::Max11RiboBeta && d.cnnMatchDiameter)
+        return "--max-model max-1.1ribo-beta chooses its own magnification: --cnn-match-diameter does not apply";
+    return nullptr;
+}
+
+bool parseWeightsDigest(const std::wstring& text, std::string& digest) {
+    if (text.size() != 64) return false;
+    digest.clear();
+    for (wchar_t c : text) {
+        if (c >= L'A' && c <= L'F') c += L'a' - L'A';
+        if (!(c >= L'a' && c <= L'f') && !(c >= L'0' && c <= L'9')) return false;
+        digest.push_back(char(c));
+    }
+    return true;
 }
 
 // --run's --progress, for a program that drives neo2p (the Python package): the stage and its count as lines on stderr,
@@ -564,6 +635,8 @@ void cancelOnInput(std::atomic<bool>& cancel) {
 
 int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** argv, int first) {
     const auto outDir=neo2p::ioPath(output,48);
+    if (const auto* why = weightsArgumentError(outDir / L"run.txt", argc, argv, first))
+        return std::cerr << why << "\n", 1;
     std::string safeReason;
     if(!neo2p::checkRunFile(outDir/L"run.txt",safeReason)){std::cerr<<safeReason<<"\n";return 1;}
     std::error_code ec;
@@ -586,7 +659,8 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     int planesByFrame = 0;  // --planes-by-frame: openEntry's
     std::vector<fs::path> joins;  // a session: the recordings after PATH (--join), or a folder's (--depth)
     int depth = 1;
-    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false;
+    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false, cnnMatchGiven = false, cellposeGiven = false;
+    bool maxModelGiven = false;
     std::wstring fixedOption;
     bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
     bool driven = false;  // --progress: progress lines on stderr, "cancel" on stdin (ProgressLines, cancelOnInput)
@@ -617,6 +691,9 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         } else if (a == L"--cnn-wand" || a == L"--no-cnn-wand") {
             ro.detect.cnnWand = a == L"--cnn-wand";
             cnnWandGiven = flag = true;
+        } else if (a == L"--cnn-match-diameter" || a == L"--no-cnn-match-diameter") {
+            ro.detect.cnnMatchDiameter = a == L"--cnn-match-diameter";
+            cnnMatchGiven = flag = true;
         } else if (a == L"--keep-binned") ro.keepBinned = true, flag = true;
         else if (a == L"--progress") driven = true, flag = true;
         else if (a == L"--mc-block-um") ro.mc.blockUm = true, flag = true;  // the blocks about square on the sample (as --export)
@@ -745,9 +822,10 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
             ok = number(0, kMaxChannels - 1, d) && d == std::floor(d), ro.mc.channel = int(d);
         } else if (a == L"--xbin") {
             ok = number(1, 4, d) && d == std::floor(d), ro.xbin = int(d);
-        } else if (a == L"--margins") {  // top, bottom, left, right [px]
+        } else if (a == L"--margins") {  // top, bottom, left, right [px]; auto: from the motion correction
             int m[4] = {};
-            ok = std::swscanf(v.c_str(), L"%d,%d,%d,%d", &m[0], &m[1], &m[2], &m[3]) == 4 && std::min({m[0], m[1], m[2], m[3]}) >= 0;
+            ro.marginAuto = v == L"auto";
+            ok = ro.marginAuto || (std::swscanf(v.c_str(), L"%d,%d,%d,%d", &m[0], &m[1], &m[2], &m[3]) == 4 && std::min({m[0], m[1], m[2], m[3]}) >= 0);
             for (int k = 0; k < 4; ++k) ro.margin[k] = m[k];
         } else if (a == L"--detect-area") {  // a polygon ROIs are looked for in: x,y,x,y,... as fractions of the image (again: one more)
             std::vector<std::array<double, 2>> polygon;
@@ -761,10 +839,11 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
             ok = v == L"rcamp3" || v == L"jgcamp7f";
             if (ok) v == L"rcamp3" ? neo2p::rcamp3Preset(ro) : neo2p::jgcamp7fPreset(ro);
             fixedOption.clear();
-            cnnDeviceGiven = cnnWandGiven = somaWandGiven = scalesGiven = false;
+            cnnDeviceGiven = cnnWandGiven = somaWandGiven = scalesGiven = cnnMatchGiven = false;
             ro.detect.somaMultiScale = DetectOptions{}.somaMultiScale;
             ro.detect.somaWand = DetectOptions{}.somaWand;
             ro.detect.cnnWand = DetectOptions{}.cnnWand;
+            ro.detect.cnnMatchDiameter = DetectOptions{}.cnnMatchDiameter;
         } else if (a == L"--mc-block") {
             ok = number(8, 1024, d), ro.mc.block = int(d);
         } else if (a == L"--mc-method") {
@@ -795,6 +874,15 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
             ok = number(2, 200, d), ro.detect.diameter[0] = ro.detect.diameter[1] = d;
         } else if (a == L"--detector") {
             ok = parseDetector(v, true, ro.detect.method);
+        } else if (a == L"--cellpose-image" || a == L"--cellpose-model" || a == L"--cellpose-download") {
+            cellposeOption(a, v, ro.detect, ok, cellposeGiven);
+        } else if (a == L"--cnn-weights") {
+            ok = !v.empty();
+            if (ok) ro.detect.cnnWeights = normalizedLogicalPath(v).u8string();
+        } else if (a == L"--cnn-weights-sha256") {
+            ok = parseWeightsDigest(v, ro.detect.cnnWeightsSha256);
+        } else if (a == L"--max-model") {
+            ok = neo2p::parseCnnModel(u8(fs::path(v)), ro.detect.cnnModel), maxModelGiven = true;
         } else if (a == L"--cnn-device") {
             ok = parseCnnDevice(u8(fs::path(v)), ro.detect.cnnDevice);
             cnnDeviceGiven = true;
@@ -833,10 +921,27 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
         return fail("--soma-wand-grow requires --detector neosoma with Magic wand on and without --rois or --no-cells");
     if (cnnWandGiven && (ro.detect.method != DetectMethod::NeoSomaCnn || !ro.rois.empty() || !ro.cells))
         return fail("--cnn-wand / --no-cnn-wand requires --detector neosoma-cnn without --rois or --no-cells");
-    if (cnnDeviceGiven && ro.detect.method != DetectMethod::NeoSomaCnn)
-        return fail("--cnn-device requires --detector neosoma-cnn");
-    if (ro.detect.method == DetectMethod::NeoSomaCnn && !fixedOption.empty())
-        return fail(u8(fs::path(fixedOption)) + " does not apply to neoSoma CNN");
+    if (cnnMatchGiven && (!usesCnn(ro.detect.method) || !ro.rois.empty() || !ro.cells))
+        return fail("--cnn-match-diameter / --no-cnn-match-diameter requires --detector neosoma-cnn or neosoma-residual-cnn without --rois or --no-cells");
+    if (ro.detect.cnnMatchDiameter && ro.autoSettings)
+        return fail("--cnn-match-diameter needs the diameter given with --diameter, not estimated by --auto");
+    if (cnnDeviceGiven && !usesCnn(ro.detect.method))
+        return fail("--cnn-device requires --detector neosoma-cnn or neosoma-residual-cnn");
+    if (usesMax(ro.detect.method)) {
+        if (!ro.cells || !ro.rois.empty())
+            return fail(std::string(neo2p::cnnModelName(ro.detect.cnnModel)) + " requires detection without --rois or --no-cells");
+        if (!cnnDeviceGiven) ro.detect.cnnDevice = CnnDevice::Cpu;
+        if (const char* bad = maxModelError(ro.detect)) return fail(bad);
+    } else if (!ro.detect.cnnWeights.empty() || !ro.detect.cnnWeightsSha256.empty() || maxModelGiven)
+        return fail("--cnn-weights, --cnn-weights-sha256 and --max-model require --detector neosoma-residual-cnn or max-cellpose-sam");
+    if (usesCellpose(ro.detect.method) ? !ro.cells || !ro.rois.empty() : cellposeGiven)
+        return fail(usesCellpose(ro.detect.method) ? "Cellpose-SAM requires detection without --rois or --no-cells" :
+                    "--cellpose-image, --cellpose-model and --cellpose-download require --detector cellpose-sam, max-cellpose-sam or suite2p-cellpose-sam");
+    if (ro.optimize && usesCellpose(ro.detect.method)) return fail(neo2p::cnnOptimizeError(ro.detect.method));
+    if ((usesCnn(ro.detect.method) || ro.detect.method == DetectMethod::CellposeSam) && !fixedOption.empty())
+        return fail(u8(fs::path(fixedOption)) + " does not apply to " +
+                    (ro.detect.method == DetectMethod::NeoSomaCnn ? "neoSoma CNN 1.0 Light" :
+                     ro.detect.method == DetectMethod::CellposeSam ? neo2p::cellpose::name : neo2p::cnnModelName(ro.detect.cnnModel)));
     if (polarityGiven && ro.detect.method != neo2p::DetectMethod::NeoSoma)
         return fail("--soma-polarity / --soma-dark-cores requires --detector neosoma");
     if (ro.classifier == neo2p::kCnnClassifier && (!ro.cells || !ro.rois.empty() || ro.detect.method != DetectMethod::NeoSomaCnn))
@@ -875,7 +980,7 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     if (ro.cells && ro.classifier.empty() && ro.detect.method == neo2p::DetectMethod::NeoSoma && ro.rois.empty())
         ro.classifier = neo2p::kSomaClassifier;  // neoSoma's own classifier by default (v0.9.5)
     // The CNN has already selected its masks. Only apply a second classifier if explicitly requested.
-    if (ro.cells && ro.classifier.empty() && (ro.detect.method != DetectMethod::NeoSomaCnn || !ro.rois.empty())) {
+    if (ro.cells && ro.classifier.empty() && (!neo2p::choosesCells(ro.detect.method) || !ro.rois.empty())) {
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         const fs::path c = neo2p::defaultClassifier(fs::path(exe).parent_path());  // neo2p_classifier.json first
@@ -891,7 +996,7 @@ int runCheck(const fs::path& path, const fs::path& output, int argc, wchar_t** a
     }
     paths.insert(paths.end(), joins.begin(), joins.end());
     std::vector<neo2p::Member> session;
-    if (!neo2p::openSession(paths, planesByFrame, session, err)) return fail(err);
+    if (!neo2p::openSession(paths, planesByFrame, session, err, false, ro.fs > 0)) return fail(err);
     if(!preprocessFile.empty()){
         if(explicitPreprocess||motionGiven)return fail("--preprocess file cannot be combined with explicit scan/filter/motion settings");
         nlohmann::json identity;neo2p::preprocess::Options saved;
@@ -934,7 +1039,8 @@ struct CellArgs {
 };
 CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = false) {
     CellArgs c;
-    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false;
+    bool cnnDeviceGiven = false, cnnWandGiven = false, somaWandGiven = false, scalesGiven = false, cnnMatchGiven = false, cellposeGiven = false;
+    bool maxModelGiven = false;
     std::wstring fixedOption;
     bool polarityGiven = false;  // --soma-polarity / --soma-dark-cores (the default is Both, not Auto)
     for (int i = first; i < argc && c.bad.empty(); ++i) {
@@ -951,6 +1057,10 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
             c.det.cnnExtraCandidates = true;
             continue;
         }
+        if (detecting && a == L"--cnn-diagnostics") {
+            c.det.cnnDiagnostics = true;
+            continue;
+        }
         if (detecting && (a == L"--soma-wand" || a == L"--no-soma-wand")) {
             c.det.somaWand = a == L"--soma-wand";
             somaWandGiven = true;
@@ -965,19 +1075,40 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
             cnnWandGiven = true;
             continue;
         }
+        if (detecting && (a == L"--cnn-match-diameter" || a == L"--no-cnn-match-diameter")) {
+            c.det.cnnMatchDiameter = a == L"--cnn-match-diameter";
+            cnnMatchGiven = true;
+            continue;
+        }
         if (detecting && a == L"--soma-dark-cores") {
             c.det.somaPolarity = neo2p::SomaPolarity::Both, polarityGiven = true;
             continue;
         }
         if (a == L"--image" || a == L"--crop") {
-            ok = ok && std::swscanf(v.c_str(), L"%lf,%lf", &p, &q) == 2;
-            (a == L"--image" ? c.Ly : c.y0) = int(p), (a == L"--image" ? c.Lx : c.x0) = int(q);
+            const int minimum = a == L"--image" ? 1 : 0;
+            wchar_t trailing;
+            ok = ok && std::swscanf(v.c_str(), L"%lf,%lf %lc", &p, &q, &trailing) == 2 &&
+                 p >= minimum && p <= INT_MAX && q >= minimum && q <= INT_MAX &&
+                 p == std::floor(p) && q == std::floor(q);
+            if (ok) {
+                (a == L"--image" ? c.Ly : c.y0) = int(p);
+                (a == L"--image" ? c.Lx : c.x0) = int(q);
+            }
         } else if (a == L"--classifier") {
             c.classifier = fs::path(v).u8string();
         } else if (detecting && a == L"--soma-polarity") {
             ok = neo2p::parseSomaPolarity(fs::path(v).u8string(), c.det.somaPolarity), polarityGiven = true;
         } else if (detecting && a == L"--detector") {
             ok = parseDetector(v, false, c.det.method);
+        } else if (detecting && (a == L"--cellpose-image" || a == L"--cellpose-model" || a == L"--cellpose-download")) {
+            cellposeOption(a, v, c.det, ok, cellposeGiven);
+        } else if (detecting && a == L"--cnn-weights") {
+            ok = ok && !v.empty();
+            if (ok) c.det.cnnWeights = normalizedLogicalPath(v).u8string();
+        } else if (detecting && a == L"--cnn-weights-sha256") {
+            ok = parseWeightsDigest(v, c.det.cnnWeightsSha256);
+        } else if (detecting && a == L"--max-model") {
+            ok = neo2p::parseCnnModel(fs::path(v).u8string(), c.det.cnnModel), maxModelGiven = true;
         } else if (detecting && a == L"--cnn-device") {
             ok = parseCnnDevice(fs::path(v).u8string(), c.det.cnnDevice);
             cnnDeviceGiven = true;
@@ -997,11 +1128,17 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
             else if (a == L"--noise-floor") { c.det.rawNoiseFloorRatio = p; ok = ok && std::isfinite(p) && p >= 0 && p <= 1; }
             else if (a == L"--noise-floor-quantile") { c.det.rawNoiseFloorQuantile = p; ok = ok && std::isfinite(p) && p >= 0 && p <= 1; }
             else if (a == L"--noise-diagnostics") { c.det.retainNoiseMaps = p != 0; ok = ok && (p == 0 || p == 1); }
-            else if (a == L"--spatial-scale") c.det.spatialScale = int(p);
+            else if (a == L"--spatial-scale") {
+                ok = ok && p >= INT_MIN && p <= INT_MAX && p == std::floor(p);
+                if (ok) c.det.spatialScale = int(p);
+            }
             else if (a == L"--raw-selected-scale") {ok=ok&&(p==0||p==1);c.rawSelectedScale=p!=0;}
             else if (a == L"--fs") c.ext.fs = p;
             else if (a == L"--tau") c.ext.tau = p;
-            else if (a == L"--threads") c.det.threads = c.ext.threads = int(p);
+            else if (a == L"--threads") {
+                ok = ok && p >= 0 && p <= 1024 && p == std::floor(p);
+                if (ok) c.det.threads = c.ext.threads = int(p);
+            }
             else ok = false;
         }
         if (!ok) c.bad = "bad option " + fs::path(a).u8string() + (v.empty() ? "" : " " + fs::path(v).u8string());
@@ -1019,10 +1156,21 @@ CellArgs parseCellArgs(int argc, wchar_t** argv, int first, bool detecting = fal
         c.bad = "--soma-wand-grow requires --detector neosoma with Magic wand on";
     if (c.bad.empty() && cnnWandGiven && c.det.method != DetectMethod::NeoSomaCnn)
         c.bad = "--cnn-wand / --no-cnn-wand requires --detector neosoma-cnn";
-    if (c.bad.empty() && cnnDeviceGiven && c.det.method != DetectMethod::NeoSomaCnn)
-        c.bad = "--cnn-device requires --detector neosoma-cnn";
-    if (c.bad.empty() && c.det.method == DetectMethod::NeoSomaCnn && !fixedOption.empty())
-        c.bad = fs::path(fixedOption).u8string() + " does not apply to neoSoma CNN";
+    if (c.bad.empty() && cnnMatchGiven && !usesCnn(c.det.method))
+        c.bad = "--cnn-match-diameter / --no-cnn-match-diameter requires --detector neosoma-cnn or neosoma-residual-cnn";
+    if (c.bad.empty() && cnnDeviceGiven && !usesCnn(c.det.method))
+        c.bad = "--cnn-device requires --detector neosoma-cnn or neosoma-residual-cnn";
+    if (c.bad.empty() && usesMax(c.det.method)) {
+        if (!cnnDeviceGiven) c.det.cnnDevice = CnnDevice::Cpu;
+        if (const char* bad = maxModelError(c.det)) c.bad = bad;
+    } else if (c.bad.empty() && (!c.det.cnnWeights.empty() || !c.det.cnnWeightsSha256.empty() || c.det.cnnDiagnostics || maxModelGiven))
+        c.bad = "--cnn-weights, --cnn-weights-sha256, --cnn-diagnostics and --max-model require --detector neosoma-residual-cnn or max-cellpose-sam";
+    if (c.bad.empty() && cellposeGiven && !usesCellpose(c.det.method))
+        c.bad = "--cellpose-image, --cellpose-model and --cellpose-download require --detector cellpose-sam, max-cellpose-sam or suite2p-cellpose-sam";
+    if (c.bad.empty() && (usesCnn(c.det.method) || c.det.method == DetectMethod::CellposeSam) && !fixedOption.empty())
+        c.bad = fs::path(fixedOption).u8string() + " does not apply to " +
+                (c.det.method == DetectMethod::NeoSomaCnn ? "neoSoma CNN 1.0 Light" :
+                 c.det.method == DetectMethod::CellposeSam ? neo2p::cellpose::name : neo2p::cnnModelName(c.det.cnnModel));
     if (c.bad.empty() && polarityGiven && c.det.method != neo2p::DetectMethod::NeoSoma)
         c.bad = "--soma-polarity / --soma-dark-cores requires --detector neosoma";
     return c;
@@ -1056,23 +1204,43 @@ struct MappedMovie {
 
 int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wchar_t** argv, int first) {
     const auto outDir=neo2p::ioPath(givenOut,64);
+    if (const auto* why = weightsArgumentError(outDir / L"run.txt", argc, argv, first))
+        return std::cerr << why << "\n", 1;
+    CellArgs c = parseCellArgs(argc, argv, first, true);
     std::string safe;
-    for(const auto* f:{L"run.txt",L"stat.json",L"stat.npy",L"detect.json",L"noise_self.npy",L"noise_used.npy",L"noise_raw.npy"})
-        if(!neo2p::checkRunFile(outDir/f,safe))return std::cerr<<safe<<"\n",1;
+    std::vector<fs::path> files = {"run.txt", "stat.json", "stat.npy", "detect.json", "noise_self.npy", "noise_used.npy", "noise_raw.npy"};
+    if (c.det.cnnDiagnostics) {
+        for (auto f : {"features.npy", "smoothed.npy", "centers_by_view.npy", "center_mean.npy", "grid_yx.npy", "regions.npy",
+                       "maps.npy", "center.npy"})
+            files.emplace_back(f);
+    }
+    for (const auto& f : files) {
+        const auto file = outDir / f;
+        if (!neo2p::checkRunFile(file, safe)) return std::cerr << safe << "\n", 1;
+        if (isInput(file, binned) || isInput(file, fs::u8path(c.det.cnnWeights)))
+            return std::cerr << "Detection output would overwrite an input: " << f.u8string() << "\n", 1;
+    }
     std::error_code ec;
     fs::create_directories(outDir, ec);
     std::ofstream o(outDir / L"run.txt");
     if(ec||!o)return std::cerr<<"Cannot create detection output: "<<givenOut.u8string()<<"\n",1;
-    CellArgs c = parseCellArgs(argc, argv, first, true);
-    if (!c.bad.empty()) return o << c.bad << "\n", 1;
+    if (!c.bad.empty()) return o << c.bad << "\n", std::cerr << c.bad << "\n", 1;
     if (!c.valid.empty()) return o << "--valid is for --extract; detection bins must already exclude missing frames\n", 1;
+    std::string err;
+    if (usesMax(c.det.method) && !cnn::residual::prepare(c.det, err))
+        return o << err << "\n", std::cerr << err << "\n", 1;
+    if (usesCellpose(c.det.method) && !prepareCellpose(c.det, err))
+        return o << err << "\n", std::cerr << err << "\n", 1;
     std::vector<int64_t> sh;
     std::vector<float> mov;
     if (!neo2p::readNpyAs(binned, "<f4", sh, mov) || sh.size() != 3) return o << "not a float32 nb x Ly x Lx .npy: " << u8(binned) << "\n", 1;
+    if (std::any_of(sh.begin(), sh.end(), [](int64_t v) { return v <= 0 || v > INT_MAX; }) ||
+        sh[1] * sh[2] > INT_MAX) return o << "invalid detection dimensions\n", 1;
     const int nb = int(sh[0]), Lyc = int(sh[1]), Lxc = int(sh[2]);
+    if (int64_t(c.y0) + Lyc > INT_MAX || int64_t(c.x0) + Lxc > INT_MAX)
+        return o << "invalid image or crop\n", 1;
     if (!c.Ly) c.Ly = c.y0 + Lyc, c.Lx = c.x0 + Lxc;
     neo2p::DetectOutput d;
-    std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> rawNoise;
     neo2p::DetectionScale rawScale;
@@ -1093,13 +1261,13 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
         if (!neo2p::detectionNoiseMap(ref, nb, Lyc, Lxc, c.det, rawNoise, err)) return o << err << "\n", 1;
     } else if (c.det.rawNoiseFloorRatio > 0 || c.det.rawNoiseFloorQuantile >= 0) return o << "noise floor requires --noise-reference\n", 1;
     if (!neo2p::detectWithMethod(mov, nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, c.det, d, err, nullptr, nullptr,
-                      rawNoise.empty() ? nullptr : &rawNoise)) return o << err << "\n", 1;
+                      rawNoise.empty() ? nullptr : &rawNoise)) return o << err << "\n", std::cerr << err << "\n", 1;
     if(rawSelected)neo2p::useDetectionScale(d,rawScale);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!neo2p::writeStatJson(outDir / L"stat.json", d.stat, err) || !neo2p::writeStatNpy(outDir / L"stat.npy", d.stat, err)) return o << err << "\n", 1;
     nlohmann::json j = {{"Vmax", d.Vmax}, {"ihop", d.ihop}, {"Vsplit", d.Vsplit}, {"spatscale_pix", d.spatscalePix}, {"estimated", d.scaleEstimated}, {"found", d.found}, {"scale_votes", d.scaleVotes}};
     j["detection_limit_reached"]=d.limitReached;j["max_iterations"]=c.det.maxRois;
-    if(d.limitReached){const auto warning=neo2p::detectionLimitWarning(c.det.maxRois,d.nextScore,d.energyThreshold);j["detection_warning"]=warning;o<<warning<<"\n";std::cerr<<warning<<std::endl;}
+    if(d.limitReached){const auto warning=neo2p::detectionLimitWarning(c.det,d);j["detection_warning"]=warning;o<<warning<<"\n";std::cerr<<warning<<std::endl;}
     if(d.limitReached&&d.nextScore>0)j["detection_next_score"]=d.nextScore,j["detection_score_threshold"]=d.energyThreshold;
     if(rawSelected)j["scale_source"]="raw";
     if (c.det.retainNoiseMaps || !c.noiseReference.empty()) {
@@ -1116,9 +1284,38 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
             (!rawNoise.empty() && !neo2p::writeNpy(outDir / L"noise_raw.npy", "<f4", shape, rawNoise)))
             return o << "cannot write detection noise maps\n", 1;
     }
-    if (c.det.method == DetectMethod::NeoSomaCnn) {
+    if (usesCnn(c.det.method)) {
         addCnnMetadata(j, c.det, d);
         o << cnnReport(d.cnn) << "\n";
+        if (!d.cnn.fallback.empty()) std::cerr << cnnReport(d.cnn) << "\n";
+    }
+    if (usesCellpose(c.det.method)) {
+        neo2p::addCellposeMetadata(j, c.det, d);
+        j.update({{"Ly", c.Ly}, {"Lx", c.Lx}, {"crop", {c.y0, c.y0 + Lyc, c.x0, c.x0 + Lxc}}, {"nbinned", nb}, {"threads", c.det.threads}});
+        o << neo2p::cellposeReport(c.det, d.cellpose) << "\n";
+    }
+    if (usesMax(c.det.method)) {
+        j.update({{"Ly", c.Ly}, {"Lx", c.Lx}, {"crop", {c.y0, c.y0 + Lyc, c.x0, c.x0 + Lxc}},
+                  {"nbinned", nb}, {"threads", c.det.threads}});
+        if (const auto& diag = d.cnn.max11Diagnostics) {
+            // Max 1.1ribo-beta: the 26 summary images and the centre probability, on the grid of the chosen magnification.
+            const int gh = diag->grid[0], gw = diag->grid[1];
+            if (!writeNpy(outDir / L"maps.npy", "<f4", {cnn::max11::channels, gh, gw}, diag->maps) ||
+                !writeNpy(outDir / L"center.npy", "<f4", {gh, gw}, diag->center))
+                return o << "cannot write Max diagnostics\n", 1;
+        }
+        if (const auto& diag = d.cnn.diagnostics) {
+            // The network's own grid: another than the crop when the diameter is matched (cnn_match in detect.json).
+            const int gh = d.cnn.matched ? d.cnn.match.grid[0] : Lyc, gw = d.cnn.matched ? d.cnn.match.grid[1] : Lxc;
+            const int rows = (gh + 1) / 2, cols = (gw + 1) / 2;
+            if (!writeNpy(outDir / L"features.npy", "<f4", {32, gh, gw}, diag->features) ||
+                !writeNpy(outDir / L"smoothed.npy", "<f4", {32, gh, gw}, diag->smoothed) ||
+                !writeNpy(outDir / L"centers_by_view.npy", "<f4", {8, rows, cols}, diag->centersByView) ||
+                !writeNpy(outDir / L"center_mean.npy", "<f4", {rows, cols}, diag->centerMean) ||
+                !writeNpy(outDir / L"grid_yx.npy", "<i8", {d.cnn.peaks, 2}, diag->grid) ||
+                !writeNpy(outDir / L"regions.npy", "<f4", {d.cnn.peaks, 30, 30}, diag->regions))
+                return o << "cannot write Max diagnostics\n", 1;
+        }
     }
     if (c.det.method == neo2p::DetectMethod::NeoSoma) {
         j.update({{"detector", "neosoma"}, {"soma_threshold", c.det.somaThreshold}, {"soma_tau_bins", c.det.somaTauBins},
@@ -1126,7 +1323,10 @@ int detectCheck(const fs::path& binned, const fs::path& givenOut, int argc, wcha
                   {"soma_dark_cores", c.det.somaPolarity == neo2p::SomaPolarity::Both}});
         neo2p::addSomaMetadata(j, c.det, d);
     }
-    std::ofstream(outDir / L"detect.json") << j.dump() << "\n";
+    std::ofstream metadata(outDir / L"detect.json");
+    metadata << j.dump() << "\n";
+    metadata.close();
+    if (!metadata) return o << "cannot write detect.json\n", 1;
     o << fmt("%d bins of %d x %d (at %d, %d of %d x %d): %d ROIs found, %zu after roi_stats, scale %d px%s%s, %.1f s\n", nb, Lyc, Lxc, c.y0, c.x0, c.Ly, c.Lx, d.found,
              d.stat.size(), d.spatscalePix, d.scaleEstimated ? " (estimated)" : "",
              c.det.method == neo2p::DetectMethod::NeoSoma ? (", neoSoma polarity " + neo2p::somaPolarityReport(c.det.somaPolarity, d.somaPolarityUsed)).c_str() : "", secs);

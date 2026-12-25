@@ -343,7 +343,7 @@ private:
     void openJoined(const std::vector<fs::path>& paths){
         handoffFor(paths);
         entries_.clear();joinedMembers_.clear();memberChoices_.clear();pick_=0;
-        if(!neo2p::openSession(paths,0,joinedMembers_,err_)){joinedMembers_.clear();return;}
+        if(!neo2p::openSession(paths,0,joinedMembers_,err_,false,true)){joinedMembers_.clear();return;}
         for(const auto& m:joinedMembers_){auto e=m.e;e.label=m.name;entries_.push_back(std::move(e));}
         joinedIdentity_=prep::previewPresetIdentity(joinedMembers_);
         memberChoices_.resize(joinedMembers_.size());
@@ -503,8 +503,10 @@ private:
     }
     static const char* motionRemedy(){
         return gui::pickText(gui::japaneseTooltips(),
-            "Turn off Apply existing table, or in Signal Extraction select the current scan correction and Registration: Measure, then Run to rebuild the motion table. Use the matching table and scan calibration here.",
-            "Apply existing table を外すか、Signal Extraction で現在の走査補正と Registration: Measure（測り直す）を選んで Run し、揺れ補正表を作り直してください。ここでは一致する表と走査校正を使います。");
+            "Turn off Apply existing table, or rebuild the motion table: in Signal Extraction choose the current "
+            "scan correction and Registration: Measure, then Run.",
+            "Apply existing table を外すか、Signal Extraction で現在の走査補正と Registration: Measure を選んで Run "
+            "し、揺れ補正表を作り直してください。");
     }
     static void disabledReasonTip(const std::string& why){
         gui::problemFieldTip(why);
@@ -683,7 +685,7 @@ private:
             const auto policy=prep::deepCadCpuPolicy();
             const bool ja=gui::japaneseTooltips();
             const auto denied=policy.error.empty()?policy.cpuDenied():policy.error;
-            const auto tooltip=ja?std::string(u8"CPU を許可するには neo2p_deepcad.exe と同じフォルダの neo2p_deepcad.yaml に allow_cpu: true を設定します。CPU 学習は非常に遅くなります。\n")+denied:denied;
+            const auto tooltip=ja?std::string(u8"CPU を許可するには neo2p_deepcad.exe と同じフォルダの neo2p_deepcad.yaml に allow_cpu: true を設定します。\nCPU 学習は非常に遅くなります。\n")+denied:denied;
             std::string deviceError;const bool deviceOk=policy.permits(d.device,deviceError);
             std::string deviceReason;
             if(!available)deviceReason=gui::pickText(ja,"DeepCAD executable was not found. Install the companion package.","DeepCAD の実行ファイルが見つかりません。コンパニオンを配置してください。");
@@ -780,7 +782,9 @@ private:
         const bool detectChanged=ImGui::Checkbox(gui::pickText(gui::japaneseTooltips(),"Use for detection","検出に使う"),&detect);
         tip("Use the filtered movie for detection bins and ROI detection. Off: use the original registered movie.", "フィルタ後の動画を検出用ビンと ROI 検出に使用します。オフなら元の登録済み動画を使用します。");
         const bool extractChanged=ImGui::Checkbox(gui::pickText(gui::japaneseTooltips(),"Use for ROI extraction","ROI の抽出に使う"),&extract);
-        tip("Use the filtered movie for F/Fneu/spks and saved data.bin. Off: extract from the original registered movie. With both off, Run skips denoising (preview/training still available).", "フィルタ後の動画を F/Fneu/spks と data.bin に使用します。オフなら元の登録済み動画から抽出します。両方オフなら Run はデノイズを行いません（プレビュー・学習は可能）。");
+        tip("Extract F/Fneu/spks and data.bin from the filtered movie. Off: from the registered movie. With both "
+            "off, Run skips denoising.", "フィルタ後の動画から F/Fneu/spks と data.bin を作ります。オフ: 登録済みの動画から。両方オフなら Run "
+            "はデノイズしません。");
         if(detectChanged||extractChanged){q_.filters.scope=prep::filterScope(detect,extract);saved_.clear();}
         if(!publicDeepCad&&extract&&q_.filters.configured()){ImGui::TextColored(warn,"%s",tr("Filtered F/Fneu may be biased","フィルタ後の F/Fneu に偏りの可能性"));tip("F/Fneu/spks use the filtered movie.","F/Fneu/spks にフィルタ後の動画を使用。");}
         ImGui::EndDisabled();
@@ -947,10 +951,10 @@ private:
             prep::removeHandoff(sessionPaths_,handedOff_.empty()?earlierHandoff_:handedOff_);
             handedOff_.clear();earlierHandoff_.clear();
         }
-        tip("On: the run settings are saved when the preview allows it (again after each change), and the Signal extraction window "
-            "of these recordings loads them by itself (Advanced preprocess settings there). Off: it stops using them.",
-            "オン: プレビューが保存できる状態になったら Run 設定を保存し (変えるたびに保存し直す)、同じ記録の Signal extraction のウィンドウが"
-            "自動で読み込む (そこの Advanced preprocess settings)。オフ: Signal extraction はこの設定を使うのをやめる");
+        tip("On: the run settings are saved and the Signal extraction window of these recordings loads them by "
+            "itself. Off: it stops using them.",
+            "オン: Run 設定を保存し、同じ記録の Signal extraction のウィンドウが自動で読み込みます。オフ: "
+            "使うのをやめます。");
         if(!useForExtraction_){
             if(!earlierHandoff_.empty()){
                 ImGui::TextDisabled("%s",tr("Signal extraction uses settings handed over before","Signal extraction は前に渡した設定を使っています"));
@@ -1249,8 +1253,10 @@ private:
             if(mode==int(RangeMode::Manual)){manualMin_=displayedRange_[1].first;manualMax_=displayedRange_[1].second;}
             rangeMode_=RangeMode(mode);rangeExplicit_=true;recolor();
         }
-        tip("Auto maps each image's p1–99.5 independently (may hide amplitude/offset changes); Common (After) uses After for both, so Before can clip to black or white. This affects display only, not pixel values or traces. Union spans both; Manual uses a shared numeric range.",
-            "Auto は各画像の p1–99.5（振幅・オフセット変化を隠す場合あり）。Common (After) は後画像基準のため Before が黒・白に飽和することがあります。表示のみで、画素値や時系列は不変。Union は両方、Manual は共通数値レンジ。");
+        tip("Display only. Auto: each image's own p1–99.5 (can hide amplitude changes). Common (After): After's "
+            "range for both. Union: both. Manual: your range.",
+            "表示のみ。Auto: 画像ごとの p1–99.5（振幅の変化が隠れることがあります）。Common (After): 両方に After "
+            "のレンジ。Union: 両方を含む。Manual: 数値で指定。");
         if(rangeMode_==RangeMode::Manual){
             ImGui::SetNextItemWidth(110);bool edit=ImGui::DragFloat("Min",&manualMin_,1.f);ImGui::SameLine();ImGui::SetNextItemWidth(110);edit|=ImGui::DragFloat("Max",&manualMax_,1.f);
             if(edit&&manualMax_>manualMin_&&neo2p::core::finiteBits(manualMin_)&&neo2p::core::finiteBits(manualMax_))recolor();

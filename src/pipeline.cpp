@@ -43,6 +43,8 @@
 #include "cells.h"
 #include "lccd.h"
 #include "cnn/project.h"
+#include "cnn/residual.h"
+#include "cellpose/detector.h"
 #include "raw_extract.h"
 #include "linalg.h"
 #include "npy.h"
@@ -63,6 +65,8 @@ using detail::fmt;
 using detail::u8;
 using nlohmann::json;
 using Clock = std::chrono::steady_clock;
+using run_detail::BinnedSwap;
+using run_detail::ownRunFile;
 
 static double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -236,6 +240,7 @@ private:
 struct PlaneRun {
     int k = 0;  // into the planes
     fs::path dir;
+    fs::path binnedPath;                     // the bins being made, under a name of this run's own (binned.npy: BinnedSwap)
     int frames = 0;
     std::vector<uint8_t> there;              // each frame read (not a missing one): the corrected frames are counted of these
     std::vector<double> sum, sq;             // the signal's sum and sum of squares over the frames read
@@ -247,7 +252,8 @@ struct PlaneRun {
     std::vector<int> invalidCount;
     std::vector<float> mx, mn;               // the maximum, the minimum over the bins done (mn: minImg, )
     std::vector<int> binCount;               // each bin's frames in the files
-    int flushed = 0;                         // the bins done (written to binned.npy, in order)
+    int flushed = 0;                         // the bins done (written to binnedPath, in order)
+    MissingBins missing;                     // (neoSoma CNN 1.0 Max)
     NpyWriter binned, movie, rawScaleBinned;
     fs::path rawScalePath;
     double rawScaleIo=0;
@@ -277,7 +283,7 @@ static void applyPreset(RunOptions& o, const PresetSettings& p) {
     o.tau = p.tau, o.fs = 0, o.nbins = p.nbins, o.binSize = 0;
     o.detect = p.detect;
     o.denoise = p.denoise, o.denoiseBlock = p.denoiseBlock;
-    std::copy(std::begin(p.margin), std::end(p.margin), std::begin(o.margin));
+    std::copy(std::begin(p.margin), std::end(p.margin), std::begin(o.margin)), o.marginAuto = false;
     o.extract = p.extract;
 }
 
@@ -492,9 +498,9 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 bool runPipeline(const std::vector<Member>& session, const RunOptions& opt, const fs::path& output, std::vector<PlaneOutput>& out,
                  std::string& report, std::string& err, const std::atomic<bool>& cancel, std::atomic<int>* progress,RunArtifacts* transaction,
                  json* pendingHistory) {
-    if (opt.optimize && opt.detect.method == DetectMethod::NeoSomaCnn) return err = cnnOptimizeError, false;
+    if (opt.optimize && fixedDetection(opt.detect.method)) return err = cnnOptimizeError(opt.detect.method), false;
     if (opt.classifier == kCnnClassifier && (!opt.cells || !opt.rois.empty() || opt.detect.method != DetectMethod::NeoSomaCnn))
-        return err = "The neoSoma CNN classifier requires a new neoSoma CNN detection", false;
+        return err = "The neoSoma CNN 1.0 Light classifier requires a new neoSoma CNN 1.0 Light detection", false;
     if (opt.classifier == kSomaClassifier && opt.detect.method != DetectMethod::NeoSoma && opt.rois.empty())
         return err = "Select the neoSoma detector to use its classifier", false;
     // A failure on the way (memory for the frames, which the motion pass's workers pass on; 2026-11-26) as the
@@ -525,6 +531,16 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     out.clear();
     report.clear();
     RunOptions o = opt;  // Auto changes some of them
+    if (o.cells && o.rois.empty() && usesMax(o.detect.method) &&
+        !cnn::residual::prepare(o.detect, err)) return false;
+    // Cellpose-SAM's model before anything is read: the local file, the downloaded one, or its download.
+    if (o.cells && o.rois.empty() && usesCellpose(o.detect.method)) {
+        int shown = -1;
+        if (!cellpose::prepare(o.detect, o.detect.cellposeDownload, err, [&](std::uint64_t done, std::uint64_t total) {
+                const int tenth = total ? int(done * 10 / total) : 0;
+                if (tenth != shown) shown = tenth, std::cerr << "  " << done / 1000000 << " / " << total / 1000000 << " MB" << std::endl;
+            }, &cancel, [](const std::string& text) { std::cerr << text << std::endl; })) return false;
+    }
     o.detect.cnnExtraCandidates = o.classifier == kCnnClassifier;
     json historyPlanes = json::array();
     if (session.empty()) return err = "no recording", false;
@@ -555,6 +571,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         report += ")\n";
     }
     if (T < 2 || W < 8 || H < 8) return err = "a time series (2 frames or more) is needed", false;
+    static constexpr int noMargin[4] = {0, 0, 0, 0};
+    if (o.cells && o.rois.empty() && o.xbin > 0 && !checkDetectRegion(H, W / o.xbin, o.marginAuto ? noMargin : o.margin, o.detectArea, o.detect.method, err)) return false;
     if (o.channel >= r.adCh) return err = fmt("--channel %d: the recording has %d AD channels", o.channel, r.adCh), false;
     const int xbin = o.xbin;
     if (xbin < 1 || xbin > 4 || W / xbin < 8) return err = "--xbin: 1 .. 4", false;
@@ -577,17 +595,31 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     }
     if (which.empty()) return err = "no plane to run", false;
     if(!checkRunOutput(outDir,which,err,o.preprocessing.noisePairs>0))return false;
+    if (!cnn::residual::safeForRun(o.detect, outDir, which, err)) return false;
     const int P = int(which.size());
     std::vector<int> need;  // their paths
     for (int k : which)
         if (std::find(need.begin(), need.end(), specs[size_t(k)].path) == need.end()) need.push_back(specs[size_t(k)].path);
 
-    // The frame rate: --fs, else the frame times, else the acquisition's session.json (the volume rate); a session's: its
-    // first recording's
+    // The frame rate: --fs, else the frame times, else the acquisition's session.json (the volume rate), else a ScanImage
+    // TIFF's own; a session's: its first recording's
     double fs = o.fs;
     std::string fsFrom = "given";
     if (fs <= 0) fs = frameRate(r, name, fsFrom);
-    if (fs <= 0) return err = "the frame rate is not in the recording (no Timestamp.csv, no session.json): give --fs", false;
+    else {
+        std::string from;
+        const double recorded = frameRate(r, name, from);
+        if (const std::string note = frameRateNote(fs, recorded, from); !note.empty()) report += "warning: " + note + "\n", std::cerr << "warning: " << note << std::endl;
+    }
+    if (o.fs > 0)
+        for (const Member& m : session)
+            if (!m.rateNote.empty()) {
+                const std::string note = m.rateNote + fmt(": joined, fs %.4f Hz is used for all", fs);
+                report += "warning: " + note + "\n", std::cerr << "warning: " << note << std::endl;
+            }
+    if (fs <= 0) return err = "the frame rate is not in the recording (no Timestamp.csv, no session.json, no ScanImage rate that holds): give --fs", false;
+    // Before the scan calibration and the motion correction, not after them
+    if (o.cells && o.rois.empty() && !validateCnnBins(o.detect.method, T, o.nbins, o.tau, fs, o.binSize, err)) return false;
 
     // The motion correction, measured a path at a time as the window measures it (the time-multiplex lanes apart; the
     // measurement before the pass: a second read of the recording, as --export --mc does), or the recording's own file.
@@ -847,7 +879,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     if(!artifacts.record(inputRecords,motionRecordingFingerprint(session),scanId,which,err))return false;
     chain.align(alignment.get());
     if(alignment)report+="day alignment: "+u8(alignUsed)+"\n";
-    // Each plane's lane (its motion), and the detection's crop: the largest rigid shift of it either way
+    // Each plane's lane (its motion)
     auto planeMotion = [&](const PlaneSpec& p) -> const PlaneMotion* {
         if (!mt) return nullptr;
         int lane = -1;
@@ -855,15 +887,16 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             if (std::find(lanes[l].begin(), lanes[l].end(), p.channel) != lanes[l].end()) lane = int(l);
         return mt->plane(p.path, lane);
     };
-    for (PlaneSpec& p : specs) {
-        const PlaneMotion* pm = planeMotion(p);
-        if (!pm) continue;
-        for (const PlaneMotion::Shift& sh : pm->frames)
-            if (sh.ok) {
-                p.xcut = neo2p::motionCrop(p.xcut, sh.rigid[0], sh.dx, xbin, Wo);
-                p.ycut = neo2p::motionCrop(p.ycut, sh.rigid[1], sh.dy, 1, H);
-            }
-    }
+    // The detection's crop, known with the motion: whether it leaves the detector its region, before the recording is read
+    if (mt) planeCrops(specs, *mt, lanes, W, H, xbin);
+    if (o.cells && o.rois.empty())
+        for (int k : which) {
+            const PlaneSpec& ps = specs[size_t(k)];
+            const auto margins = detectMargins(ps, o.marginAuto, o.margin, Wo, H, xbin);
+            report += marginsLine(ps, o.marginAuto, margins);
+            if (!checkDetectRegion(H, Wo, margins.data(), o.detectArea, o.detect.method, err))
+                return err = ps.name + ": " + err + (o.marginAuto ? " (margins from the motion correction: check it, or give the margins by hand)" : ""), false;
+        }
     Signal sig;
     sig.session = &session, sig.mt = mt.get(), sig.planes = specs, sig.readers = &readers, sig.W = W, sig.H = H, sig.Wo = Wo, sig.xbin = xbin;
     sig.strictAcquisition=o.preprocessing.filters.detect();
@@ -875,8 +908,6 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     // The bin is fixed before Step 8. --auto only changes detector settings.
     const int bin = detectionBinSize(o.detect.method, T, o.nbins, o.tau, fs, o.binSize);
     const int nb = binCount(T, o.nbins, bin);
-    if (o.cells && o.rois.empty() && o.detect.method == DetectMethod::NeoSomaCnn && nb < 2)
-        return err = "neoSoma CNN requires at least two time bins. Check frames per bin and nbins.", false;
     preprocess::Reader signalRead=baseRead,detectRead=baseRead;
     struct FilterScratch {
         fs::path dir;
@@ -1019,6 +1050,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 
     // Auto: the cells' size from 200 frames spread over the recording of every plane run
     if (o.autoSettings) {
+        // Matching the CNN input follows a diameter the user gives, never the estimate alone.
+        if (o.detect.cnnMatchDiameter) return err = "cnnMatchDiameter needs a given diameter, not the automatic estimate", false;
         const auto autoStart=Clock::now();
         if(o.stage)o.stage("Auto size",0,0);
         std::vector<SizeEstimate> per(static_cast<size_t>(P));
@@ -1172,11 +1205,13 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     const bool individual=floatScan||alignment||o.preprocessing.filters.detect();
 
     const bool selectRawScale=o.cells&&usesSuite2p(o.detect.method)&&o.preprocessing.filters.detect()&&o.preprocessing.filters.deepcad.enabled&&o.detect.spatialScale==0;
-    // The bins the detection reads (binned.npy, a plane each): kept (keepBinned) in each plane's folder; else written to a
+    // The bins the detection reads (a file a plane): kept (keepBinned) in each plane's folder; else written to a
     // folder of the local temporary directory, read back once and removed (2026-11-22: the output
     // folder is often on a NAS, and reading the bins back from there took the detection from 2.5 to 6.2 s a plane), or in
-    // the plane's folder as before when the temporary directory has not the room. Whatever is left of them goes when
-    // this goes (the planes' writers, in `runs` made before it, closed first).
+    // the plane's folder as before when the temporary directory has not the room. In the plane's folder they have a name
+    // of their own until they become binned.npy with the plane's ops: a run that stops leaves an earlier run's
+    // binned.npy with its ops. Whatever is left of them goes when this goes (the planes' writers, in `runs` made before
+    // it, closed first).
     struct TempBins {
         fs::path dir;
         std::vector<fs::path> files;
@@ -1192,33 +1227,31 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         ~TempBins() {clear();}
     } temp;
     temp.runs = &runs;
+    const auto makesBins = [&](const PlaneRun& p) { return o.keepBinned || (o.cells && p.given.empty()); };
     uint64_t binnedBytes = 0;
     for (const PlaneRun& p : runs){
-        if (o.keepBinned || (o.cells && p.given.empty())) binnedBytes += uint64_t(nb) * px * 4;
+        if (makesBins(p)) binnedBytes += uint64_t(nb) * px * 4;
         if(selectRawScale&&p.given.empty())binnedBytes+=uint64_t(nb)*px*4;
     }
     if (!o.keepBinned && binnedBytes) {
         std::error_code te;
         const fs::path base = core::localcache::tempDir(te);  // the local cache's _temp, else TEMP 
-        const fs::space_info room = te ? fs::space_info{} : neo2p::diskSpace(base, te);
+        fs::space_info room = te ? fs::space_info{} : neo2p::diskSpace(base, te);
+        if (o.binningTestHooks) room.available = std::min<uintmax_t>(room.available, o.binningTestHooks->tempBytes);
         if (!te && room.available >= binnedBytes + (uint64_t(256) << 20)) {
             temp.dir=createRunScratch(base,"neo2p-binned-",64,te);
         }
     }
     for(auto& p:runs)p.dir=ioPath(outDir/fs::u8path(fmt("plane%d",p.k)),80);
-    const auto binnedPath = [&](const PlaneRun& p) {
-        return ioPath(temp.dir.empty() ? p.dir / L"binned.npy" : temp.dir / fs::u8path(fmt("plane%d_binned.npy", p.k)));
-    };
     auto openBins=[&](PlaneRun& p){
-        if(o.keepBinned||(o.cells&&p.given.empty())){
-            if(!temp.dir.empty())temp.files.push_back(binnedPath(p));
-            if(!p.binned.open(binnedPath(p),"<f4",{nb,H,Wo}))return err="Cannot write: "+u8(binnedPath(p)),false;
+        if(makesBins(p)){
+            p.binnedPath=temp.dir.empty()?ownRunFile(p.dir,"binned"):ioPath(temp.dir/fs::u8path(fmt("plane%d_binned.npy",p.k)));
+            temp.files.push_back(p.binnedPath);
+            if(!p.binned.open(p.binnedPath,"<f4",{nb,H,Wo}))return err="Cannot write: "+u8(p.binnedPath),false;
         }
         if(selectRawScale&&p.given.empty()){
-            static std::atomic<unsigned> serial{0};
             const auto t0=Clock::now();
-            p.rawScalePath=ioPath((temp.dir.empty()?p.dir:temp.dir)/fs::u8path(
-                fmt(".neo2p-raw-scale-%llx-%u.npy",(unsigned long long)t0.time_since_epoch().count(),serial++)));
+            p.rawScalePath=ownRunFile(temp.dir.empty()?p.dir:temp.dir,"raw-scale");
             temp.files.push_back(p.rawScalePath);
             if(!p.rawScaleBinned.open(p.rawScalePath,"<f4",{nb,H,Wo}))return err="Cannot create raw scale bins",false;
             p.rawScaleIo+=since(t0);
@@ -1240,7 +1273,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     // What will be written, against the space there
     uint64_t needBytes = 0;
     for (const PlaneRun& p : runs) {
-        const bool binnedFile = temp.dir.empty() && (o.keepBinned || (o.cells && p.given.empty()));
+        const bool binnedFile = temp.dir.empty() && makesBins(p);  // (beside an earlier binned.npy, there until the plane is done)
         if(selectRawScale&&p.given.empty()&&temp.dir.empty())needBytes+=uint64_t(nb)*px*4;
         needBytes += px * 4 * 4 + (binnedFile ? uint64_t(nb) * px * 4 : 0) + (o.movie ? uint64_t(T) * px * 2 : 0) + (o.dataBin ? uint64_t(T) * px * 2 : 0) +
                      (o.cells ? uint64_t(p.given.empty() ? 2000 : p.given.size()) * uint64_t(T) * (rawExtract?28:12) : 0);  // traces and optional weight diagnostics
@@ -1253,6 +1286,13 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
     // The pre-denoise noise references, allocated before any file is opened or emptied
     for (PlaneRun& p : runs)
         if(rawNoiseGuard&&p.given.empty())p.rawNoise=std::make_unique<BinnedDetectionNoise>(nb,px,o.detect.highpassTime);
+    // An earlier binned.npy that cannot give way when its plane is done: said before the pass
+    for (const PlaneRun& p : runs) {
+        if (!makesBins(p)) continue;
+        neo2p::RunEntry earlier;
+        if (!neo2p::inspectRunEntry(p.dir / L"binned.npy", earlier, err)) return false;
+        if ((o.keepBinned || earlier == neo2p::RunEntry::File) && !neo2p::checkRunFileReplaceable(p.dir / L"binned.npy", err)) return false;
+    }
     // A locked data.bin must fail before any old image, trace or ROI is overwritten.
     if (!gui && o.dataBin) {
         movieFolders.emplace(report,err,true);
@@ -1269,9 +1309,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
         if (o.movie && !p.movie.open(p.dir / L"mov.npy", "<i2", {T, H, Wo})) return err = "Cannot write:" + u8(p.dir / L"mov.npy"), false;
         // the bins go to the file as they are done (the detection reads them back one plane at a time: RAM stays one
         // plane's binned movie, not all of them)
-        if(!temp.dir.empty()){
-            if(o.keepBinned||(o.cells&&p.given.empty()))neo2p::removeRunEntry(p.dir/L"binned.npy",ec);
-        }else if(!openBins(p))return false;
+        if(temp.dir.empty()&&!openBins(p))return false;
         if (o.dataBin && !p.bin.open(p.dir / L"data.bin.new")) return err = "Cannot write:" + u8(p.dir / L"data.bin.new"), false;
         p.sum.assign(px, 0.0), p.sq.assign(px, 0.0), p.binCount.assign(size_t(nb), 0), p.there.assign(size_t(T), 0);
         p.invalidCount.assign(px, 0);
@@ -1471,7 +1509,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 else b.assign(px, 0.f);
                 const auto counts = p.binInvalidCount.extract(p.flushed);
                 const int frames = p.binCount[p.flushed];
-                const bool cnnBins = o.cells && p.given.empty() && o.detect.method == DetectMethod::NeoSomaCnn;
+                const bool cnnBins = o.cells && p.given.empty() && usesCnn(o.detect.method);
                 const int* invalid = counts.empty() ? nullptr : counts.mapped().data();
                 const int chunks = int(std::min<size_t>(stripes, (px + 65535) / 65536));
                 passPool->run(chunks, [&](int chunk) {
@@ -1504,7 +1542,8 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     if (cnnBins) cnn::binMean(b.data(), px, frames, invalid);
                     else for(size_t i=0;i<px;++i){const int n=frames-(invalid?invalid[i]:0);b[i]=n?b[i]/float(n):std::numeric_limits<float>::quiet_NaN();}
                 }
-                if (p.binned.isOpen() && !p.binned.write(b.data(), px * 4)) return err = "Cannot write: " + u8(binnedPath(p)) + " (disk full?)", false;
+                if (cnnBins && usesMax(o.detect.method)) p.missing.add(b.data(), px);
+                if (p.binned.isOpen() && !p.binned.write(b.data(), px * 4)) return err = "Cannot write: " + u8(p.binnedPath) + " (disk full?)", false;
                 ++p.flushed;
             }
         if(streamFilter)passWrite+=since(stageStart);
@@ -1526,6 +1565,21 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
 
     passPool.reset();
     slots.clear();
+
+    // The detection's region of plane p (yrange / xrange): the image less the margins (detectMargins), with an area its
+    // bounding box inside that and its mask; for Max where enough bins have a value.
+    const auto planeRegion = [&](const PlaneRun& p, const std::array<int, 4>& margins, DetectRegion& region, MaxRegionUse& use) {
+        if (detectRegion(H, Wo, 0, 0, margins.data(), o.detectArea, region, err) &&
+            (!usesMax(o.detect.method) || maxDetectRegion(p.missing, H, Wo, o.detect, region, use, err))) return true;
+        return err = specs[size_t(p.k)].name + ": " + err, false;
+    };
+    // Whether every plane leaves Max its region, before an earlier run's images are replaced beside its ROIs and traces
+    if (o.cells && usesMax(o.detect.method))
+        for (const PlaneRun& p : runs) {
+            DetectRegion region;
+            MaxRegionUse use;
+            if (p.given.empty() && !planeRegion(p, detectMargins(specs[size_t(p.k)], o.marginAuto, o.margin, Wo, H, xbin), region, use)) return false;
+        }
 
     // The images, the detection, the traces, the settings
     const int optimizeQ = o.optimize && o.optimizePlane >= 0 ? int(std::find(which.begin(),which.end(),o.optimizePlane)-which.begin()) : 0;
@@ -1715,12 +1769,12 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             DetectOutput det;
             int y0 = 0, y1 = H, x0 = 0, x1 = Wo, Lyc = H, Lxc = Wo;
             if (p.given.empty()) {
-                // The detection's region: the motion crop (the largest rigid shift either way, as suite2p) and the margins
-                // asked for (yrange / xrange), the larger of the two at each side.
-                const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, Wo / 4);
-                // With an area (--detect-area): its bounding box inside that, and its mask for the detection.
+                const auto margins = detectMargins(ps, o.marginAuto, o.margin, Wo, H, xbin);
                 DetectRegion region;
-                if (!detectRegion(H, Wo, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+                MaxRegionUse maxUse;
+                if (!planeRegion(p, margins, region, maxUse)) return false;
+                ops["margins"] = marginsJson(ps, o.marginAuto, o.margin, margins);
+                if (maxUse.missing) ops["detect_missing"] = maxRegionJson(maxUse), report += maxRegionLine(ps.name, maxUse);
                 y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
                 Lyc = y1 - y0, Lxc = x1 - x0;
                 ops["detect_region"] = {y0, y1, x0, x1};
@@ -1757,15 +1811,18 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 }else if(o.preprocessing.filters.detect()&&o.preprocessing.filters.deepcad.enabled){
                     ops["deepcad_scale_selection"]=usesSuite2p(dop.method)?json{{"source","fixed"},{"scale_index",dop.spatialScale}}:json{{"source","not_applicable"},{"reason","detector does not use Suite2p spatial scale"}};
                 }
-                std::vector<float> cm;  // binned.npy read back, cropped in place
+                std::vector<float> cm;  // the bins read back, cropped in place
                 std::vector<int64_t> sh;
-                if (!readNpyAs(binnedPath(p), "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != Wo)
-                    return err = "Cannot read: " + u8(binnedPath(p)), false;
+                if (!readNpyAs(p.binnedPath, "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != Wo)
+                    return err = "Cannot read: " + u8(p.binnedPath), false;
                 for (int b = 0; b < nb; ++b)
                     for (int y = 0; y < Lyc; ++y)
                         std::memmove(&cm[(size_t(b) * Lyc + size_t(y)) * Lxc], &cm[(size_t(b) * H + size_t(y + y0)) * Wo + size_t(x0)], size_t(Lxc) * 4);
                 cm.resize(size_t(nb) * size_t(Lyc) * size_t(Lxc));
-                if (!o.keepBinned) neo2p::removeRunEntry(binnedPath(p), ec);  // only made for the detection
+                // Cellpose-SAM's images from the bins as they were read, whatever is done to them for the other detector.
+                std::shared_ptr<const cellpose::Projections> cellposeKept;
+                if (usesCellpose(o.detect.method)) cellposeKept = cellpose::keep(cm, nb, Lyc, Lxc, o.threads);
+                if (!o.keepBinned) neo2p::removeRunEntry(p.binnedPath, ec);  // only made for the detection
                 auto denoiseDiag=[&](const char* label){
                     if(!o.denoise||o.preprocessing.noisePairs<=0)return true;
                     const auto rawCuts=chain.boundaries();std::vector<int> cuts{0};
@@ -1802,9 +1859,11 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     ::s2p::applyOptimizeResult(search, o.detect, o.denoise);
                     if(o.optimized)*o.optimized=search;
                 }
-                if (o.detect.method != DetectMethod::NeoSoma && o.detect.method != DetectMethod::NeoSomaCnn)
+                if (o.detect.method != DetectMethod::NeoSoma && !usesCnn(o.detect.method))
                     fillNonFiniteBins(cm, nb, Lyc, Lxc);
+                if (maxUse.missing) interpolateMissingBins(cm, nb, Lyc, Lxc);
                 if (!rawSelected) { dop = o.detect; dop.threads = o.threads; dop.area = region.mask; }
+                dop.cellposeProjections = cellposeKept;
                 const bool appliedDenoise = o.denoise && usesSuite2p(o.detect.method);
                 ops["denoise"] = appliedDenoise;
                 LccdBlocks originalBlocks;
@@ -1826,11 +1885,12 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 }
                 const auto* blocks = originalBlocks.maps.empty() ? nullptr : &originalBlocks;
                 if (!detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, Wo, dop, det, err, &cancel, blocks, rawNoise.empty()?nullptr:&rawNoise)) return err = ps.name + ": " + err, false;
-                if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
+                if(det.limitReached){const auto warning=ps.name+": "+detectionLimitWarning(dop,det);report+=warning+"\n";std::cerr<<warning<<std::endl;}
                 ops["detection_limit_reached"]=det.limitReached;
-                if (dop.method == DetectMethod::NeoSomaCnn) addCnnMetadata(ops, dop, det);
+                if (usesCnn(dop.method)) addCnnMetadata(ops, dop, det);
+                if (usesCellpose(dop.method)) addCellposeMetadata(ops, dop, det);
                 if (dop.method == DetectMethod::NeoSoma) addSomaMetadata(ops, dop, det, p.there);
-                if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
+                if(det.limitReached)ops["detection_warning"]=detectionLimitWarning(dop,det);
                 if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
                 if(rawSelected)useDetectionScale(det,rawScale);
                 if(!rawNoise.empty()){
@@ -1871,6 +1931,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 alternate=[&](const Masks& masks,std::vector<float>& F,std::vector<float>& Fn,std::string& e){
                     RawTraceDiagnostics d;
                     RawTraceFrame get=[&](int t,float* v,float*,motion::Result& shift){
+                        if(o.traces)++o.traces->frames;
                         if(!chain.read(t,{ps.path,ps.channel},preprocess::Stage::Scan,v))return false;
                         if(mt)mt->shiftForLane(ps.path,ps.channel,t,0,W,H,shift);
                         return true;
@@ -1885,7 +1946,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                     {"weight_mass","F_weight_mass.npy, Fneu_weight_mass.npy"},
                     {"diagnostic_limit","scan correction/stored gaps can correlate raw samples; neuropil subtraction also has covariance"}};
             } else for(const auto* f:{"F_weight_sq.npy","Fneu_weight_sq.npy","F_weight_mass.npy","Fneu_weight_mass.npy"})neo2p::removeRunEntry(dir/f,ec);
-            if (!stat.empty() && !cellsAndSave(stat, H, Wo, T, frame, eo, o.classifier, dir, co, cellsLine, err,&cancel,alternate)) return cancel ? (err = "Canceled", false) : (err = ps.name + ": " + err, false);
+            if (!stat.empty() && !cellsAndSave(stat, H, Wo, T, frame, eo, o.classifier, dir, co, cellsLine, err,&cancel,alternate,o.traces)) return cancel ? (err = "Canceled", false) : (err = ps.name + ": " + err, false);
             if (stat.empty()) {  // the files still there (empty)
                 if(rawExtract&&!writeWeights({},0))return err="cannot write empty raw extraction weight diagnostics",false;
                 for (const wchar_t* f : {L"F.npy", L"Fneu.npy", L"spks.npy"}) writeNpy(dir / f, "<f4", {0, T}, std::vector<float>());
@@ -1916,7 +1977,11 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                         {"rois", po.rois},
                         {"cells", po.cells},
                         {"source", !p.given.empty() ? "given (--rois)" :
-                                   o.detect.method == DetectMethod::NeoSomaCnn ? "detected (neoSoma CNN Beta)" :
+                                   o.detect.method == DetectMethod::CellposeSam ? "detected (Cellpose-SAM)" :
+                                   o.detect.method == DetectMethod::MaxCellposeSam ? std::string("detected (") + cnnModelName(o.detect.cnnModel) + " x Cellpose-SAM)" :
+                                   o.detect.method == DetectMethod::Suite2pCellposeSam ? "detected (suite2p 1.1 sparsery x Cellpose-SAM)" :
+                                   o.detect.method == DetectMethod::NeoSomaResidualCnn ? std::string("detected (") + cnnModelName(o.detect.cnnModel) + ")" :
+                                   o.detect.method == DetectMethod::NeoSomaCnn ? "detected (neoSoma CNN 1.0 Light)" :
                                    o.detect.method == DetectMethod::NeoSoma ? "detected (neoSoma)" :
                                    o.detect.method == DetectMethod::Lccd ? "detected (LCCD)" :
                                    o.detect.method == DetectMethod::Hybrid ? "detected (Suite2p + LCCD)" :
@@ -1951,8 +2016,11 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             std::string sc;
             if (p.given.empty()) {  // suite2p's scale: the 50 strongest peaks' vote
                 sc = fmt(", spatial scale %d px", det.spatscalePix);
-                if (o.detect.method == DetectMethod::NeoSomaCnn) {
+                if (usesCnn(o.detect.method)) {
                     sc += " (native), " + cnnReport(det.cnn);
+                    if (!det.cnn.fallback.empty()) std::cerr << cnnReport(det.cnn) << "\n";
+                } else if (o.detect.method == DetectMethod::CellposeSam) {
+                    sc += " (the diameter given)";
                 } else if (o.detect.method == DetectMethod::NeoSoma) {
                     sc += " (NeoSoma diameter), polarity " + somaPolarityReport(o.detect.somaPolarity, det.somaPolarityUsed);
                 } else if (o.detect.method == DetectMethod::Lccd) {
@@ -1968,10 +2036,13 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                 } else {
                     sc += " (given)";
                 }
+                if (usesCellpose(o.detect.method)) sc += ", " + cellposeReport(o.detect, det.cellpose);
             }
             report += fmt("plane%d %s: cells %s (detection %.1f s%s), ", k, ps.name.c_str(), p.given.empty() ? "detected" : "given", detS, sc.c_str()) + cellsLine;
             if (small) report += fmt("  %d not cells: under %.1f um\n", small, o.minDiameterUm);
         }
+        BinnedSwap bins(dir, err);
+        if (makesBins(p) && !bins.place(o.keepBinned ? p.binnedPath : fs::path(), ownRunFile(dir, "earlier-binned"))) return unplaceBin(), false;
         if (!placeBin()) return false;
         {
             std::ofstream f(dir / L"ops.json", std::ios::binary | std::ios::trunc);
@@ -1979,6 +2050,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
             f.close();
             if (f.fail()) return err = "Cannot write:" + u8(dir / L"ops.json"), unplaceBin(), false;
         }
+        bins.keep(report);
         out.push_back(po);
         if (progress) *progress = qi + 1;
         if (o.cells && p.given.empty())
@@ -2022,7 +2094,7 @@ static bool runSession(const std::vector<Member>& session, const RunOptions& opt
                                       {"recordings", files},
                                       {"frames_per_recording", frames},
                                       {"decimate_x", o.xbin < 0},
-                                      {"margins_px", o.margin},
+                                      {"margins_px", o.marginAuto ? json("auto") : json(o.margin)},
                                       {"detect_area", o.detectArea.polygons},
                                       {"max_bins", o.nbins},
                                       {"denoise_block_px", o.denoiseBlock},

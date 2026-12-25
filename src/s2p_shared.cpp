@@ -6,6 +6,7 @@
 
 #include "finite_bits.h"
 #include "s2p_shared.h"
+#include "cnn/residual_match.h"
 #include "detection_history.h"
 #include "run_path.h"
 
@@ -27,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include "motion_correct.h"
+#include "view_process.h"
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 #define NEO2P_SHARED_AVX2 1
@@ -51,6 +53,13 @@
 #endif
 
 namespace neo2p {
+
+std::string frameRateNote(double given, double recorded, const std::string& from) {
+    if (!(given > 0) || !(recorded > 0) || from.rfind("ScanImage", 0) != 0 || std::fabs(given - recorded) <= .05 * recorded) return "";
+    char b[256];
+    std::snprintf(b, sizeof(b), "fs %.4f Hz is used, but the TIFF says %.4f Hz (%s)", given, recorded, from.c_str());
+    return b;
+}
 
 void saveDetectionHistory(const std::filesystem::path& output, nlohmann::json entry, std::string& report) {
     entry["build"] = {{"version", NEO2P_VIEW_VERSION}, {"commit", NEO2P_VIEW_COMMIT}, {"variant", NEO2P_BUILD_NOTE}};
@@ -247,14 +256,85 @@ PresetSettings jgcamp7fSettings() {
     return p;
 }
 
+bool doubtfulPixelSize(int W, int H, double umX, double umY, bool known, bool given, double objectiveResolution) {
+    if (!known || given || objectiveResolution != 15 || !(umX > 0) || !(umY > 0)) return false;
+    const PresetSettings p = rcamp3Settings();
+    return p.detect.diameter[0] * kPresetUm > .08 * H * umY || p.detect.diameter[1] * kPresetUm > .08 * W * umX;
+}
+
+bool checkDetectRegion(int Ly, int Lx, const int margin[4], const DetectArea& area, DetectMethod method, std::string& err) {
+    const bool max = usesMax(method);
+    const int need = max ? cnn::residual::minSide : 16;
+    int64_t m[4];
+    for (int k = 0; k < 4; ++k) m[k] = std::max(0, margin[k]);
+    const std::string needs = std::string(max ? "neoSoma CNN 1.0 Max" : "the detection") + " needs " + std::to_string(need) + " x " + std::to_string(need) + " px or more";
+    if (Ly - m[0] - m[1] < need || Lx - m[2] - m[3] < need) {
+        char b[512];
+        std::snprintf(b, sizeof b, "the detection's region is too small: margins %lld / %lld / %lld / %lld px (top / bottom / left / right) take %lld of %d px in x and %lld of %d px in y; ",
+                      (long long)m[0], (long long)m[1], (long long)m[2], (long long)m[3], (long long)(m[2] + m[3]), Lx, (long long)(m[0] + m[1]), Ly);
+        return err = b + needs, false;
+    }
+    if (area.empty()) return true;
+    DetectRegion r;
+    if (!detectRegion(Ly, Lx, 0, 0, margin, area, r, err)) return false;
+    if (r.y1 - r.y0 >= need && r.x1 - r.x0 >= need) return true;
+    return err = "the detection's region is too small: the area drawn is " + std::to_string(r.x1 - r.x0) + " x " + std::to_string(r.y1 - r.y0) + " px (x, y) inside the margins; " + needs, false;
+}
+
 int suite2pBinSize(int T, int nbins, double tau, double fs, int given) {
     const int bin = given > 0 ? given : std::max({1, T / std::max(1, nbins), int(std::nearbyint(tau * fs))});
     return std::min(bin, T);
 }
 
 int detectionBinSize(DetectMethod method, int T, int nbins, double tau, double fs, int given) {
+    if (usesMax(method)) {
+        if (!(fs > 0) || !std::isfinite(fs)) return 1;  // a preview before the rate is entered
+        return int(std::clamp(std::nearbyint(fs), 1., double(std::max(1, T))));
+    }
     if (method != DetectMethod::NeoSomaCnn || given > 0) return suite2pBinSize(T, nbins, tau, fs, given);
     return std::min(suite2pBinSize(T, nbins, 1., fs, 0), std::max(1, T / 2));
+}
+
+std::string maxBinsProblem(int T, int nbins, double fs, bool japanese) {
+    if (T <= 0 || !(fs > 0) || !std::isfinite(fs)) return "";
+    constexpr int need = cnn::residual::minBins;
+    // The width before detectionBinSize limits it to T: a recording shorter than one bin has none.
+    const double width = std::max(1., std::nearbyint(fs));
+    const int have = int(T / width);
+    const bool limited = nbins < need;
+    if (have >= need && !limited) return "";
+    char b[640];
+    if (have >= need) {
+        std::snprintf(b, sizeof(b), japanese ?
+            "neoSoma CNN 1.0 Max には約 1 秒のビンが %d 個必要ですが、ビン数の上限 (nbinned、--nbins) が %d です。上限を %d 以上にするか、neoSoma CNN 1.0 Light を選んでください。" :
+            "neoSoma CNN 1.0 Max needs %d one-second bins; the maximum number of bins (nbinned, --nbins) is %d. Set it to %d or more, or choose neoSoma CNN 1.0 Light.",
+            need, nbins, need);
+        return b;
+    }
+    std::snprintf(b, sizeof(b), japanese ?
+        "neoSoma CNN 1.0 Max には約 1 秒のビンが %d 個必要です。この記録は %d 個です (%d フレーム、%.6g Hz、1 ビン %.0f フレーム)。続きの記録をつないで合計 %.0f フレーム以上にするか、neoSoma CNN 1.0 Light を選んでください。" :
+        "neoSoma CNN 1.0 Max needs %d one-second bins; this recording has %d (%d frames at %.6g Hz, %.0f frames/bin). Join more recordings (%.0f frames or more in total), or choose neoSoma CNN 1.0 Light.",
+        need, have, T, fs, width, need * width);
+    std::string s = b;
+    if (limited) {
+        std::snprintf(b, sizeof(b), japanese ? "Max ではビン数の上限 (nbinned、--nbins) も %d 以上にしてください (今は %d)。" :
+                                               " For Max, also set the maximum number of bins (nbinned, --nbins) to %d or more (now %d).", need, nbins);
+        s += b;
+    }
+    return s;
+}
+
+bool validateCnnBins(DetectMethod method, int T, int nbins, double tau, double fs, int given, std::string& err) {
+    if (!usesCnn(method)) return true;
+    const int bin = detectionBinSize(method, T, nbins, tau, fs, given), count = binCount(T, nbins, bin);
+    if (method == DetectMethod::NeoSomaCnn && count < 2)
+        return err = "neoSoma CNN 1.0 Light requires at least two time bins. Check frames per bin and nbins.", false;
+    if (usesMax(method)) {
+        if (given > 0 && given != bin)
+            return err = "neoSoma CNN 1.0 Max needs one-second bins. Set frames per bin to automatic (omit --bin).", false;
+        if (std::string problem = maxBinsProblem(T, nbins, fs); !problem.empty()) return err = std::move(problem), false;
+    }
+    return true;
 }
 
 int binCount(int T, int nbins, int bin) { return std::max(1, std::min(std::max(1, nbins), T / bin)); }
@@ -517,6 +597,121 @@ void fillNonFiniteBins(std::vector<float>& mov, int nb, int Ly, int Lx) {
     }
 }
 
+void MissingBins::add(const float* bin, size_t px) {
+    ++bins;
+    const auto finite = [&](size_t i) { return core::finiteBits(bin[i]); };
+    size_t first = 0;
+    while (first < px && finite(first)) ++first;
+    if (first == px) return;
+    size_t any = first ? 0 : 1;
+    while (any < px && !finite(any)) ++any;
+    if (any == px) { ++empty; return; }
+    if (pixels.empty()) pixels.resize(px);
+    for (size_t i = first; i < px; ++i) pixels[i] += !finite(i);
+}
+
+// The bins a pixel needs a value in, of nb.
+static bool enoughBins(int with, int nb) { return 4 * int64_t(with) >= 3 * int64_t(nb); }
+
+bool maxDetectRegion(const MissingBins& b, int Ly, int Lx, const DetectOptions& o, DetectRegion& region, MaxRegionUse& use, std::string& err) {
+    using namespace cnn::residual;
+    use = {};
+    const int need = minNativeSide(o), h = region.y1 - region.y0, w = region.x1 - region.x0;
+    const auto size = [](int x, int y) { return std::to_string(x) + " x " + std::to_string(y) + " px"; };
+    const std::string needs = "neoSoma CNN 1.0 Max needs " + size(need, need) + " or more" +
+        (need > minSide ? " with the diameter matched. Turn diameter matching off, or use a larger area" : "");
+    if (h < need || w < need) return err = "the detection's region is too small: " + size(w, h) + " (x, y); " + needs, false;
+    const auto absent = [&](int y, int x) { return b.pixels.empty() ? 0 : b.pixels[size_t(y) * Lx + x]; };
+    for (int y = region.y0; y < region.y1 && !use.missing; ++y)
+        for (int x = region.x0; x < region.x1 && !use.missing; ++x) use.missing = absent(y, x) > 0;
+    use.missing |= b.empty > 0;
+    if (!use.missing) return true;
+    use.empty = b.empty;
+    const int recorded = b.bins - b.empty;
+    if (recorded < minBins || !enoughBins(recorded, b.bins))
+        return err = "only " + std::to_string(recorded) + " of " + std::to_string(b.bins) + " one-second bins have a value at any pixel (the others have no frame, or the "
+                     "motion correction or the day alignment moved the whole image out of view); neoSoma CNN 1.0 Max needs " +
+                     std::to_string(minBins) + " or more, and 75 % of them", false;
+    // The largest rectangle under each row's histogram of such pixels upwards, by a stack of the rising columns
+    std::vector<int> height(size_t(w) + 1), stack;
+    int64_t best = 0, widest = 0;
+    int box[4] = {}, most[2] = {};
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x)
+            height[size_t(x)] = enoughBins(recorded - absent(region.y0 + y, region.x0 + x), b.bins) ? height[size_t(x)] + 1 : 0;
+        stack.clear();
+        for (int x = 0; x <= w; ++x) {
+            while (!stack.empty() && height[size_t(stack.back())] >= height[size_t(x)]) {
+                const int tall = height[size_t(stack.back())];
+                stack.pop_back();
+                const int left = stack.empty() ? 0 : stack.back() + 1, wide = x - left;
+                const int64_t area = int64_t(tall) * wide;
+                if (area > widest) widest = area, most[0] = wide, most[1] = tall;
+                if (area > best && tall >= need && wide >= need) best = area, box[0] = y + 1 - tall, box[1] = y + 1, box[2] = left, box[3] = x;
+            }
+            stack.push_back(x);
+        }
+    }
+    if (!best)
+        return err = "the detection's region is too small: only " + size(most[0], most[1]) + " (x, y) of " + size(w, h) +
+                     " have a value in 75 % of the one-second bins or more; the motion correction or the day alignment brought the rest in from "
+                     "outside the image (check them, or use another detector); " + needs, false;
+    use.leftOut = {box[0], h - box[1], box[2], w - box[3]};
+    const int bh = box[1] - box[0], bw = box[3] - box[2];
+    size_t count = size_t(bh) * bw;
+    if (region.mask) {
+        auto mask = std::make_shared<std::vector<uint8_t>>(count);
+        for (int y = 0; y < bh; ++y) std::copy_n(region.mask->begin() + (size_t(y + box[0]) * w + size_t(box[2])), size_t(bw), mask->begin() + size_t(y) * bw);
+        count = size_t(std::count_if(mask->begin(), mask->end(), [](uint8_t v) { return v != 0; }));
+        if (!count) return err = "the detection area has no pixel with a value in 75 % of the one-second bins or more", false;
+        if (count == mask->size()) region.mask.reset();
+        else region.mask = std::move(mask);
+    }
+    region.y1 = region.y0 + box[1], region.y0 += box[0], region.x1 = region.x0 + box[3], region.x0 += box[2];
+    region.fraction = double(count) / (double(Ly) * Lx);
+    for (int y = region.y0; y < region.y1; ++y)
+        for (int x = region.x0; x < region.x1; ++x) use.interpolated += b.empty || absent(y, x);
+    return true;
+}
+
+void interpolateMissingBins(std::vector<float>& mov, int nb, int Ly, int Lx) {
+    const size_t px = size_t(Ly) * Lx;
+    constexpr size_t tile = 1024;
+    for (size_t first = 0; first < px; first += tile) {
+        const size_t n = std::min(tile, px - first);
+        int last[tile];  // the last bin with a value
+        std::fill_n(last, n, -1);
+        const auto at = [&](int t, size_t i) -> float& { return mov[size_t(t) * px + first + i]; };
+        for (int t = 0; t < nb; ++t)
+            for (size_t i = 0; i < n; ++i) {
+                const float v = at(t, i);
+                if (!core::finiteBits(v)) continue;
+                const int from = last[i];
+                last[i] = t;
+                if (from == t - 1) continue;
+                const double a = from < 0 ? v : at(from, i), step = (double(v) - a) / (t - from);
+                for (int k = from + 1; k < t; ++k) at(k, i) = float(a + step * (k - from));
+            }
+        for (size_t i = 0; i < n; ++i)
+            for (int t = last[i] + 1; t < nb && last[i] >= 0; ++t) at(t, i) = at(last[i], i);
+    }
+}
+
+nlohmann::json maxRegionJson(const MaxRegionUse& use) {
+    return {{"left_out_px", use.leftOut}, {"pixels_interpolated", use.interpolated}, {"empty_bins", use.empty}, {"least_bins_with_value", .75}};
+}
+
+std::string maxRegionLine(const std::string& plane, const MaxRegionUse& use) {
+    const auto& m = use.leftOut;
+    std::string s = plane + ": one-second bins without a value (pixels from outside the image, or no frame): ";
+    if (m != std::array<int, 4>{})
+        s += "in over 25 % of them, " + std::to_string(m[0]) + " / " + std::to_string(m[1]) + " / " + std::to_string(m[2]) + " / " + std::to_string(m[3]) +
+             " px more left out (top / bottom / left / right); ";
+    s += std::to_string(use.interpolated) + " pixels filled in between the bins before and after";
+    if (use.empty) s += "; " + std::to_string(use.empty) + " bins have no value at any pixel";
+    return s + "\n";
+}
+
 uint64_t linuxAvailableMemory(uint64_t fallback,const std::filesystem::path& proc,const std::filesystem::path& cgroup){
     uint64_t available=fallback;
     std::ifstream info(proc/"meminfo");std::string line;
@@ -590,6 +785,107 @@ int motionCrop(int current, float rigid, const std::vector<float>& blocks, int b
     include(rigid);
     for (float shift : blocks) include(shift);
     return current;
+}
+
+// scipy.signal.medfilt of a window of `side` (odd), zeros outside.
+static std::vector<double> runningMedian(const std::vector<double>& v, int side) {
+    const int n = int(v.size()), half = side / 2;
+    std::vector<double> out(v.size()), w(static_cast<size_t>(side));
+    for (int t = 0; t < n; ++t) {
+        for (int k = 0; k < side; ++k) w[size_t(k)] = t + k - half < 0 || t + k - half >= n ? 0. : v[size_t(t + k - half)];
+        std::nth_element(w.begin(), w.begin() + half, w.end());
+        out[size_t(t)] = w[size_t(half)];
+    }
+    return out;
+}
+
+MotionMargins motionMargins(const core::vproc::PlaneMotion& m, const core::vproc::MotionOptions& o, int W, int H) {
+    MotionMargins r;
+    const int n = int(m.frames.size());
+    if (n < 2 || !m.hasMeasuredShift()) return r;
+    r.corrected = true, r.frames = n;
+    std::vector<double> x(static_cast<size_t>(n)), y(static_cast<size_t>(n)), away(static_cast<size_t>(n));
+    core::vproc::PlaneMotion::Shift shift;
+    for (int t = 0; t < n; ++t) {
+        const auto& s = m.frames[size_t(t)];
+        const bool moved = s.ok || m.shiftAt(t, 0, n, 1, false, shift);  // (as the correction moves the frame)
+        const float* rigid = s.ok ? s.rigid : shift.rigid;
+        if (!moved || !core::finiteBits(rigid[0]) || !core::finiteBits(rigid[1])) continue;
+        x[size_t(t)] = rigid[0], y[size_t(t)] = rigid[1];
+    }
+    const int window = std::min(n / 2 * 2 - 1, 101);
+    const std::vector<double> mx = runningMedian(x, window), my = runningMedian(y, window);
+    double mean = 0;
+    for (size_t t = 0; t < away.size(); ++t) mean += away[t] = std::hypot(x[t] - mx[t], y[t] - my[t]);
+    mean /= n;
+    // The range searched (motion_correct.cpp's rigidShift)
+    const auto window2 = [](int side) { int p = 1; while (p * 2 <= std::min(side, 512)) p *= 2; return p; };
+    const double searched = std::min(o.maxRigid, std::min(window2(W), window2(H)) / 2 - 2);
+    const double limitX = .95 * (o.suite2p ? .1 * W : searched), limitY = .95 * (o.suite2p ? .1 * H : searched);
+    int bad = 0;
+    double all[2] = {0, 0}, good[2] = {0, 0};
+    for (size_t t = 0; t < away.size(); ++t) {
+        const double ax = std::fabs(x[t]), ay = std::fabs(y[t]);
+        const bool unmeasured = !m.frames[t].ok, outlier = away[t] > 100 * mean, atLimit = ax > limitX || ay > limitY;
+        r.unmeasured += unmeasured, r.outliers += outlier, r.atLimit += atLimit;
+        all[0] = std::max(all[0], ax), all[1] = std::max(all[1], ay);
+        if (unmeasured || outlier || atLimit) ++bad;
+        else good[0] = std::max(good[0], ax), good[1] = std::max(good[1], ay);
+    }
+    r.every = 2 * bad >= n;
+    const double* used = r.every ? all : good;
+    r.x = int(std::min<double>(W, std::ceil(used[0]))), r.y = int(std::min<double>(H, std::ceil(used[1])));
+    return r;
+}
+
+void planeCrops(std::vector<PlaneSpec>& planes, const core::vproc::MotionTable& table, const std::vector<std::vector<int>>& lanes, int W, int H, int xbin) {
+    for (PlaneSpec& p : planes) {
+        int lane = -1;
+        for (size_t l = 0; lanes.size() > 1 && l < lanes.size(); ++l)
+            if (std::find(lanes[l].begin(), lanes[l].end(), p.channel) != lanes[l].end()) lane = int(l);
+        const core::vproc::PlaneMotion* pm = table.plane(p.path, lane);
+        if (!pm) continue;
+        p.motion = motionMargins(*pm, table.opt, W, H);
+        for (const auto& s : pm->frames)
+            if (s.ok) {
+                p.xcut = motionCrop(p.xcut, s.rigid[0], s.dx, xbin, W / xbin);
+                p.ycut = motionCrop(p.ycut, s.rigid[1], s.dy, 1, H);
+            }
+    }
+}
+
+std::array<int, 4> detectMargins(const PlaneSpec& p, bool fromMotion, const int given[4], int W, int H, int xbin) {
+    if (fromMotion) {
+        const int x = (p.motion.x + xbin - 1) / xbin;
+        return {p.motion.y, p.motion.y, x, x};
+    }
+    const int y = std::min(p.ycut, H / 4), x = std::min(p.xcut, W / 4);
+    return {std::max({0, y, given[0]}), std::max({0, y, given[1]}), std::max({0, x, given[2]}), std::max({0, x, given[3]})};
+}
+
+nlohmann::json marginsJson(const PlaneSpec& p, bool fromMotion, const int given[4], const std::array<int, 4>& used) {
+    nlohmann::json j = {{"mode", fromMotion ? "auto" : "manual"}, {"px", used}};  // top, bottom, left, right; run px
+    if (!fromMotion) return j["given_px"] = {given[0], given[1], given[2], given[3]}, j;
+    const MotionMargins& m = p.motion;
+    j["rule"] = "suite2p 1.1.0 compute_crop";
+    j["motion_corrected"] = m.corrected;
+    if (m.corrected)
+        j.update({{"recording_px", {m.y, m.x}}, {"frames", m.frames}, {"frames_unmeasured", m.unmeasured},
+                  {"frames_outlying", m.outliers}, {"frames_at_search_limit", m.atLimit}, {"every_frame_counted", m.every}});
+    return j;
+}
+
+std::string marginsLine(const PlaneSpec& p, bool fromMotion, const std::array<int, 4>& used) {
+    std::string s = p.name + ": margins " + std::to_string(used[0]) + " / " + std::to_string(used[1]) + " / " + std::to_string(used[2]) + " / " + std::to_string(used[3]) +
+                    " px (top / bottom / left / right), ";
+    const MotionMargins& m = p.motion;
+    if (!fromMotion) return s + "manual (the motion's largest shift where that is more)\n";
+    if (!m.corrected) return s + "auto: no motion correction applied\n";
+    s += "auto, from the motion correction of " + std::to_string(m.frames) + " frames";
+    if (m.unmeasured || m.outliers || m.atLimit)
+        s += (m.every ? "; half of them or more are bad, every one counted: " : "; not counted: ") + std::to_string(m.unmeasured) + " with no clear peak, " +
+             std::to_string(m.outliers) + " outlying, " + std::to_string(m.atLimit) + " at the search limit";
+    return s + "\n";
 }
 
 }  // namespace neo2p

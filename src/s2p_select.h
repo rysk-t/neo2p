@@ -244,6 +244,8 @@ constexpr FeatureMask coreFeatures() {
 // Rows of the returned matrix are selected features, columns are ROIs.
 // Missing values are set to the feature mean for the scatter plots.
 std::vector<std::vector<double>> scatterFeatures(const std::vector<RoiStat>& stat, FeatureMask mask);
+// The same for the ROIs of several planes, one plane after another: each feature scaled over all of them together.
+std::vector<std::vector<double>> scatterFeatures(const std::vector<const std::vector<RoiStat>*>& planes, FeatureMask mask);
 bool scatterPca(const std::vector<std::vector<double>>& scores, std::vector<double>& x, std::vector<double>& y,
                 double (&variancePercent)[2]);
 

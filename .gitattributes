@@ -1,3 +1,6 @@
 *.sh text eol=lf
 *.bat text eol=crlf
 /res/neosoma_cnn.bin binary
+/res/neosoma_cnn_max.bin binary
+/res/neosoma_cnn_max_n.bin binary
+/res/neosoma_cnn_max11_ribo_beta.bin binary

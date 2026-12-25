@@ -208,6 +208,35 @@ void testAnisotropicAndEdgeCases() {
     check(!resOob.ok, "out-of-bounds seed rejected cleanly");
 }
 
+void testMaxInscribedCircle() {
+    const auto near = [](double a, double b, double tol) { return std::abs(a - b) <= tol; };
+    // A rectangle of 10 x 4 px: its short side, on the long middle line
+    const auto rect = s2p::maxInscribedCircle({2, 12, 12, 2}, {3, 3, 7, 7}, 1, 1);
+    check(near(rect.diameterUm, 4, .05) && near(rect.y, 5, .05) && rect.x > 3.9 && rect.x < 10.1, "inscribed: rectangle");
+    // The same in um: 10 x 0.5 um against 4 x 2 um, so the 5 um side is now the shorter
+    const auto aniso = s2p::maxInscribedCircle({2, 12, 12, 2}, {3, 3, 7, 7}, 0.5, 2);
+    check(near(aniso.diameterUm, 5, .05) && near(aniso.x, 7, .1), "inscribed: measured in um, not px");
+    // A right triangle 3-4-5: the incircle's diameter 2, its center (1, 1)
+    const auto tri = s2p::maxInscribedCircle({0, 4, 0}, {0, 0, 3}, 1, 1);
+    check(near(tri.diameterUm, 2, .02) && near(tri.x, 1, .05) && near(tri.y, 1, .05), "inscribed: triangle");
+    // An L: the center of the bounding box is outside it; and a disc with a thin spike keeps the disc's size
+    const auto ell = s2p::maxInscribedCircle({0, 12, 12, 3, 3, 0}, {0, 0, 3, 3, 12, 12}, 1, 1);
+    check(near(ell.diameterUm, 2 * 6 / (2 + std::sqrt(2.0)), .05) && ell.x < 3 && ell.y < 3, "inscribed: concave contour");
+    std::vector<float> x, y;
+    for (int t = 0; t < 72; ++t) {
+        const double th = 2 * 3.14159265358979 * t / 72, r = t == 0 ? 15 : 6;
+        x.push_back(float(30 + r * std::cos(th) / 0.8)), y.push_back(float(20 + r * std::sin(th) / 1.2));
+    }
+    const auto spike = s2p::maxInscribedCircle(x, y, 0.8, 1.2);
+    check(near(spike.diameterUm, 12, .2) && near(spike.x, 30, .3) && near(spike.y, 20, .3), "inscribed: a spike does not enlarge it");
+    // Nothing to fit in
+    check(s2p::maxInscribedCircle({1, 2}, {1, 2}, 1, 1).diameterUm == 0, "inscribed: fewer than three vertices");
+    check(s2p::maxInscribedCircle({1, 2, 3}, {1, 2, 3}, 1, 1).diameterUm == 0, "inscribed: no area");
+    check(s2p::maxInscribedCircle({1, 1, 1}, {2, 2, 2}, 1, 1).diameterUm == 0, "inscribed: a point");
+    check(s2p::maxInscribedCircle({0, 4, 0}, {0, 0, 3}, 0, 1).diameterUm == 0, "inscribed: no pixel size");
+    check(s2p::maxInscribedCircle({0, 4, std::numeric_limits<float>::quiet_NaN()}, {0, 0, 3}, 1, 1).diameterUm == 0, "inscribed: NaN");
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +247,7 @@ int main() {
     testNeighborNoLeak();
     testNoisyDisk();
     testAnisotropicAndEdgeCases();
+    testMaxInscribedCircle();
     if (gFailures) {
         std::fprintf(stderr, "FAILED (%d checks)\n", gFailures);
         return 1;

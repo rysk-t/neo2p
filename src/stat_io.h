@@ -19,6 +19,9 @@ namespace neo2p {
 nlohmann::json detectJson(const DetectOptions& options);
 void addCnnMetadata(nlohmann::json& metadata, const DetectOptions& options, const DetectOutput& result);
 std::string cnnReport(const CnnRun& run);
+// Cellpose-SAM's part of a run (alone, or joined to Max's or Suite2p's ROIs): what ran and what the joining did.
+void addCellposeMetadata(nlohmann::json& metadata, const DetectOptions& options, const DetectOutput& result);
+std::string cellposeReport(const DetectOptions& options, const CellposeRun& run);
 
 // Record the model even when another classifier supplies the initial Cell labels.
 void addSomaMetadata(nlohmann::json& metadata, const DetectOptions& options, const DetectOutput& result,

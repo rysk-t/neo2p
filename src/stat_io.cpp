@@ -5,12 +5,18 @@
 #include "extract.h"
 #include "cnn/fit.h"
 #include "cnn/cell_fit.h"
+#include "cnn/max11.h"
+#include "cnn/residual.h"
+#include "cnn/residual_match.h"
+#include "cnn/scale.h"
+#include "cellpose/detector.h"
 #include "lccd.h"
 #include "finite_bits.h"
 #include "soma_model.h"
 #include "shape.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -51,7 +57,30 @@ json detectJson(const DetectOptions& d) {
         result["cnn_device"] = cnnDeviceName(d.cnnDevice);
         result["cnn_wand"] = d.cnnWand;
         result["cnn_extra_candidates"] = d.cnnExtraCandidates;
+        if (d.cnnMatchDiameter) result["cnn_match_diameter"] = true;
         result["soma_crop"] = result["connected"] = false;
+    }
+    if (d.method == DetectMethod::CellposeSam) {
+        result["soma_crop"] = result["connected"] = false;
+        result["max_overlap"] = 1.;
+        result["npix_norm_min"] = 0.;
+    }
+    if (usesCellpose(d.method)) {
+        result["detector"] = detectMethodName(d.method);
+        result["cellpose_image"] = cellposeImageName(d.cellposeImage);
+        result["cellpose_model"] = cellpose::modelName;
+        result["cellpose_model_file"] = d.cellposeModel;
+    }
+    if (usesMax(d.method)) {
+        result["detector"] = detectMethodName(d.method);
+        result["cnn_device"] = cnnDeviceName(d.cnnDevice);
+        result["cnn_weights"] = d.cnnWeights;
+        if (d.cnnModel != CnnModel::Max10) result["max_model"] = cnnModelId(d.cnnModel);
+        if (d.cnnMatchDiameter) result["cnn_match_diameter"] = true;
+        result["soma_crop"] = result["connected"] = false;
+        result["max_overlap"] = 1.;
+        result["npix_norm_min"] = 0.;
+        result["npix_norm_max"] = cnn::residual::window * cnn::residual::window;
     }
     return result;
 }
@@ -62,10 +91,83 @@ static void addScaleMetadata(json& metadata, const DetectOptions& options, const
         metadata["soma_scale_candidates"] = {{"smaller", result.scaleCandidates[0]}, {"larger", result.scaleCandidates[1]}};
 }
 
+// DetectOptions::cnnMatchDiameter: what both CNN detectors record.
+static json matchMetadata(const CnnMatch& m, const char* resampling) {
+    return {{"diameter_px", m.diameter}, {"reference_px", cnn::matchReference},
+            {"factor_requested", m.requested}, {"factor", m.applied}, {"limits", {cnn::matchLow, cnn::matchHigh}},
+            {"clamped", m.clamped}, {"bypass", m.bypass}, {"bypass_tolerance", cnn::matchBypass},
+            {"native", m.native}, {"grid", m.grid}, {"resampling", m.bypass ? "none" : resampling}};
+}
+
 void addCnnMetadata(json& metadata, const DetectOptions& options, const DetectOutput& result) {
     const auto& run = result.cnn;
+    if (usesMax(options.method) && options.cnnModel == CnnModel::Max11RiboBeta) {
+        namespace beta = cnn::max11;
+        metadata.update({{"detector", detectMethodName(options.method)}, {"max_model", cnnModelId(options.cnnModel)},
+            {"cnn_model", beta::modelId}, {"cnn_device", cnnDeviceName(options.cnnDevice)}, {"cnn_backend", run.backend},
+            {"cnn_weights", options.cnnWeights}, {"cnn_weights_builtin", run.builtinWeights},
+            {"cnn_weights_sha256", run.weightsSha256}, {"cnn_source_sha256", run.sourceSha256}, {"cnn_weights_version", 1},
+            {"cnn_precision", "bfloat16 convolutions, float32 normalisation and accumulation"},
+            {"cnn_input", "one-second-summaries-26-v1"}, {"channels", beta::channelNames},
+            {"views", beta::views}, {"padding", "replicate"}, {"pad", beta::pad}, {"peak", beta::peakSize},
+            {"threshold", beta::centerCut}, {"floor", beta::floorCut}, {"window", beta::window},
+            {"mask_cut", beta::maskCut}, {"min_area_grid", beta::minArea}, {"min_area", beta::minPixels},
+            {"nms", {{"iou", beta::overlapCut}, {"contained", beta::containCut}}},
+            {"score", "centre probability x sqrt(mask quality)"},
+            {"cnn_scale", run.scale}, {"cnn_grid", run.grid}, {"cnn_scan", run.scan},
+            {"cnn_scan_columns", {"magnification", "detections", "summed_score"}},
+            {"cnn_scan_threshold", beta::scanCut}, {"cnn_scan_share", beta::share},
+            {"lam", "normalized_region_probability"}, {"cnn_peak_count", run.peaks},
+            {"before_nms", run.beforeNms}, {"cnn_diagnostics", options.cnnDiagnostics}});
+        if (!run.fallback.empty()) metadata["cnn_fallback"] = run.fallback;
+        return;
+    }
+    if (usesMax(options.method)) {
+        namespace maxcnn = cnn::residual;
+        // (max_model only for another model than Max 1.0, whose metadata stays as it was before there was a choice)
+        if (options.cnnModel != CnnModel::Max10) metadata["max_model"] = cnnModelId(options.cnnModel);
+        metadata.update({{"detector", detectMethodName(options.method)}, {"cnn_model", maxcnn::modelId},
+            {"cnn_device", cnnDeviceName(options.cnnDevice)}, {"cnn_backend", run.backend},
+            {"cnn_weights", options.cnnWeights}, {"cnn_weights_builtin", run.builtinWeights},
+            {"cnn_weights_sha256", run.weightsSha256},
+            {"cnn_source_sha256", run.sourceSha256}, {"cnn_weights_version", 1},
+            {"cnn_precision", "bfloat16 tensors, float32 accumulation"},
+            {"cnn_input", "one-second-projections-activity-v1"}, {"channels", maxcnn::channelNames},
+            {"grid", "standard"}, {"stride", maxcnn::stride}, {"views", maxcnn::directions},
+            {"smoothing", {.125, .75, .125}}, {"padding", "replicate"}, {"pad", maxcnn::pad},
+            {"peak", maxcnn::peakSize}, {"threshold", .40}, {"window", maxcnn::window},
+            {"mask_cut", maxcnn::maskCut}, {"min_area", maxcnn::minArea}, {"nms", maxcnn::nmsPercent / 100.},
+            {"lam", "normalized_region_probability"}, {"cnn_peak_count", run.peaks},
+            {"before_nms", run.beforeNms}, {"cnn_diagnostics", options.cnnDiagnostics}});
+        if (run.brightnessOffset > 0) metadata["cnn_brightness_offset"] = run.brightnessOffset;
+        if (run.matched) {
+            const auto& m = run.match;
+            json match = matchMetadata(m, "one-second bins before the 32 planes, antialiased bilinear");
+            // stride, window, peak and min_area above are on the grid. Masks and centres are on the native image.
+            match["mask"] = m.bypass ? "none" : "bilinear at native pixel centres, zero outside the region";
+            match["min_area_native"] =
+                m.bypass ? maxcnn::minArea : maxcnn::NativeGrid(m.native[0], m.native[1], m.grid[0], m.grid[1]).minArea;
+            metadata["cnn_match_diameter"] = true;
+            metadata["cnn_match"] = match;
+        }
+        if (!run.fallback.empty()) metadata["cnn_fallback"] = run.fallback;
+        return;
+    }
     addScaleMetadata(metadata, options, result);
-    if (!run.scaleBackends[0].empty()) metadata["cnn_scale_backends"] = run.scaleBackends;
+    // (A matched diameter can skip the first supplemental pass.)
+    if (!run.scaleBackends[0].empty() || !run.scaleBackends[1].empty()) metadata["cnn_scale_backends"] = run.scaleBackends;
+    if (run.matched) {
+        const auto& m = run.match;
+        json match = matchMetadata(m, "bins before projection, antialiased bilinear");
+        if (!m.bypass && options.somaMultiScale) {
+            json passes = json::array();
+            for (size_t k = 0; k < m.passFactors.size(); ++k)
+                passes.push_back({{"factor", m.passFactors[k]}, {"grid", m.passGrids[k]}, {"skipped", m.passSkipped[k]}});
+            match["supplemental"] = passes;
+        }
+        metadata["cnn_match_diameter"] = true;
+        metadata["cnn_match"] = match;
+    }
     metadata["detector"] = detectMethodName(options.method);
     metadata["cnn_device"] = cnnDeviceName(options.cnnDevice);
     metadata["cnn_backend"] = run.backend;
@@ -86,11 +188,64 @@ void addCnnMetadata(json& metadata, const DetectOptions& options, const DetectOu
     if (!run.fallback.empty()) metadata["cnn_fallback"] = run.fallback;
 }
 
+void addCellposeMetadata(json& metadata, const DetectOptions& options, const DetectOutput& result) {
+    const auto& run = result.cellpose;
+    json j = {{"implementation", "neo2p (C++), after cellpose 4.2.1"}, {"model", cellpose::modelName},
+              {"model_revision", cellpose::modelRevision}, {"model_sha256", run.modelSha256},
+              {"image", cellposeImageName(options.cellposeImage)}, {"backend", run.backend}, {"precision", "float32"},
+              {"diameter", "none (the image is not resized)"}, {"flow_threshold", cellpose::flowThreshold},
+              {"cellprob_threshold", cellpose::probabilityThreshold}, {"min_size", cellpose::minimumSize},
+              {"niter", cellpose::flowSteps}, {"tile", cellpose::tile}, {"tile_overlap", cellpose::tileOverlap},
+              {"masks", run.masks}, {"outside_area", run.outside}, {"added", run.added},
+              {"network_s", run.networkSeconds}, {"masks_s", run.maskSeconds}};
+    if (combinesCellpose(options.method))
+        j.update({{"first_detector", detectMethodName(firstDetector(options.method))}, {"first_rois", run.first},
+                  {"duplicates", run.duplicates}, {"covered", run.covered},
+                  {"rule", {{"order", "the first detector's ROIs, then Cellpose-SAM's masks by label"},
+                            {"duplicate_share_of_smaller_mask", cellpose::duplicateShare},
+                            {"covered_share_of_mask", cellpose::coveredShare}, {"scores_compared", false}}}});
+    metadata["detector"] = detectMethodName(options.method);
+    metadata["cellpose"] = std::move(j);
+}
+
+std::string cellposeReport(const DetectOptions& options, const CellposeRun& run) {
+    char text[512];
+    const char* image = options.cellposeImage == CellposeImage::Max ? "max projection" :
+                        options.cellposeImage == CellposeImage::Enhanced ? "enhanced mean" : "mean";
+    if (combinesCellpose(options.method))
+        std::snprintf(text, sizeof text, "Cellpose-SAM (%s image, %s, %.1f s): %d masks, %d the same cells as the %d ROIs of %s, %d inside them, %d added%s",
+                      image, run.backend.c_str(), run.networkSeconds + run.maskSeconds, run.masks, run.duplicates, run.first,
+                      usesMax(options.method) ? cnnModelName(options.cnnModel) : "Suite2p", run.covered, run.added,
+                      run.outside ? (", " + std::to_string(run.outside) + " outside the area").c_str() : "");
+    else
+        std::snprintf(text, sizeof text, "Cellpose-SAM (%s image, %s, %.1f s): %d masks%s", image, run.backend.c_str(),
+                      run.networkSeconds + run.maskSeconds, run.masks,
+                      run.outside ? (", " + std::to_string(run.outside) + " outside the area").c_str() : "");
+    return text;
+}
+
 std::string cnnReport(const CnnRun& run) {
-    std::string text = "neoSoma CNN (Beta), " + run.backend;
+    std::string text = (run.weightsSha256.empty() ? std::string("neoSoma CNN 1.0 Light") : cnnModelName(run.model)) + ", " + run.backend;
     if (!run.fallback.empty()) text += " (GPU unavailable: " + run.fallback + ")";
+    if (run.brightnessOffset > 0) text += ", brightness offset +" + std::to_string(run.brightnessOffset);
     if (run.refined) text += ", Wand refined " + std::to_string(run.refined) + " masks";
+    if (run.matched) {
+        const auto& m = run.match;
+        char factor[64];
+        std::snprintf(factor, sizeof factor, "%.4g", m.applied);
+        if (m.bypass) text += ", diameter matching bypassed (|factor - 1| < 0.05)";
+        else text += std::string(", input matched to the diameter x") + factor + (m.clamped ? " (limited)" : "") + ", " +
+                     std::to_string(m.grid[0]) + " x " + std::to_string(m.grid[1]) + " px";
+    }
+    if (run.model == CnnModel::Max11RiboBeta) {
+        char factor[64];
+        std::snprintf(factor, sizeof factor, "%.4g", run.scale);
+        text += run.scale > 0 ? std::string(", magnification x") + factor + " (chosen by the model), " +
+                                std::to_string(run.grid[0]) + " x " + std::to_string(run.grid[1]) + " px"
+                              : std::string(", nothing found at any magnification");
+    }
     text += ", " + std::to_string(run.peaks) + " candidate peaks";
+    if (!run.weightsSha256.empty()) text += ", " + std::to_string(run.beforeNms) + " before suppression, " + (run.builtinWeights ? "built-in" : "external") + " weights SHA-256 " + run.weightsSha256;
     return text;
 }
 
@@ -220,6 +375,10 @@ bool writeStatNpy(const fs::path& file, const std::vector<RoiStat>& stat, std::s
         p.str("xpix"), p.array(x.data(), x.size() * 8, "<i8");
         p.str("lam"), p.array(s.lam.data(), s.lam.size() * 4, "<f4");
         p.str("med"), p.op(']'), p.op('('), p.integer(s.med[0]), p.integer(s.med[1]), p.op('e');
+        if (core::finiteBits(s.residualScore)) {
+            p.str("residual_center"), p.op(']'), p.op('('), p.real(s.residualCenter[0]), p.real(s.residualCenter[1]), p.op('e');
+            p.str("residual_score"), p.real(s.residualScore);
+        }
         p.str("footprint"), p.real(s.footprint);
         p.str("npix"), p.integer(s.npix);
         p.str("soma_crop"), p.array(s.somaCrop.data(), s.somaCrop.size(), "|b1");
@@ -237,6 +396,7 @@ bool writeStatNpy(const fs::path& file, const std::vector<RoiStat>& stat, std::s
         p.str("std"), p.real(s.std);
         p.str("roughness"), p.real(s.roughness);
         p.str("solidity"), p.real(s.solidity);
+        if (!s.detectedBy.empty()) p.str("detected_by"), p.str(s.detectedBy);
         p.op('u');
     }
     if (!stat.empty()) p.op('e');
@@ -279,8 +439,13 @@ bool writeStatJson(const fs::path& file, const std::vector<RoiStat>& stat, std::
                      {"manual", s.manual}});
         if (!s.type.empty()) a.back()["type"] = s.type;  // 
         if (s.somaDiameterOffset) a.back()["soma_diameter_offset_pct"] = s.somaDiameterOffset;
+        if (!s.detectedBy.empty()) a.back()["detected_by"] = s.detectedBy;
         if (!s.somaOutlineExtra.empty()) a.back()["soma_outline_extra"] = s.somaOutlineExtra;
         if (core::finiteBits(s.cnnScore) && s.cnnScore >= 0 && s.cnnScore <= 1) a.back()["cnn_score"] = s.cnnScore;
+        if (core::finiteBits(s.residualScore)) {
+            a.back()["residual_center"] = s.residualCenter;
+            a.back()["residual_score"] = s.residualScore;
+        }
         if (core::finiteBits(s.somaScore) && s.somaScore >= 0 && s.somaScore <= 1) a.back()["soma_score"] = s.somaScore;
         if (core::finiteBits(s.somaMotionR2) && s.somaMotionR2 >= 0 && s.somaMotionR2 <= 1)
             a.back()["soma_motion_r2"] = s.somaMotionR2;
@@ -325,9 +490,21 @@ bool readStatJson(const fs::path& file, std::vector<RoiStat>& stat, std::string&
             }
             if (q.contains("soma_outline_extra")) q.at("soma_outline_extra").get_to(s.somaOutlineExtra);
             s.cnnScore = num("cnn_score", std::numeric_limits<double>::quiet_NaN());
+            if (q.contains("residual_score") || q.contains("residual_center")) {
+                s.residualScore = q.at("residual_score").get<double>();
+                const auto& center = q.at("residual_center");
+                if (!center.is_array() || center.size() != 2 || !core::finiteBits(s.residualScore) ||
+                    s.residualScore < 0 || s.residualScore > 1)
+                    return err = "stat: invalid Max centre or score", false;
+                center.get_to(s.residualCenter);
+                // (y, x) of the pixels' centres: the image begins at -0.5. A matched diameter has centres below 0.
+                for (double v : s.residualCenter)
+                    if (!core::finiteBits(v) || v < -.5) return err = "stat: invalid Max centre", false;
+            }
             s.somaScore = num("soma_score", std::numeric_limits<double>::quiet_NaN());
             s.somaMotionR2 = num("soma_motion_r2", std::numeric_limits<double>::quiet_NaN());
             if (q.contains("type") && q["type"].is_string()) s.type = q["type"].get<std::string>();
+            if (q.contains("detected_by") && q["detected_by"].is_string()) s.detectedBy = q["detected_by"].get<std::string>();
             for (auto [key, v] : {std::pair<const char*, double*>{"roughness", &s.roughness}, {"solidity", &s.solidity}})
                 if (q.contains(key) && q[key].is_number()) *v = q[key].get<double>();  // null (NaN) or missing: not computed
             if (q.contains("soma_crop"))

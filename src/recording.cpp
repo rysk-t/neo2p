@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <new>
+#include <optional>
 #include <regex>
 #include <sstream>
 
@@ -86,6 +87,90 @@ bool parseConfig(const fs::path& file, ConfigInfo& c, std::string& err) {
     return true;
 }
 
+// A TIFF's ScanImage metadata, SI.*: the Software tag's, else the description's; empty: none (ScanImage 4's are
+// scanimage.SI4.*, not these). Not a text in JSON that has "SI." somewhere: ScanImage's own in JSON is made into these lines
+// on reading (scanImageJson).
+static std::string scanImageText(const TiffInfo& t) {
+    for (const std::string* s : {&t.software, &t.description}) {
+        const size_t a = s->find_first_not_of(" \t\r\n");
+        if (a != std::string::npos && (*s)[a] != '{' && s->find("SI.") != std::string::npos) return *s;
+    }
+    return "";
+}
+
+// ScanImage's metadata in JSON as the lines it otherwise writes: "SI.hChannels.channelSave = [1 2]", rows after ";",
+// text in ' ', an array of objects as name__1, name__2.
+static void scanImageLines(const nlohmann::json& j, const std::string& name, std::string& out) {
+    const auto value = [](const nlohmann::json& v) {
+        if (v.is_null()) return std::string("[]");
+        if (!v.is_string()) return v.dump();
+        std::string s = v.get<std::string>();
+        std::replace_if(s.begin(), s.end(), [](char c) { return c == '\r' || c == '\n'; }, ' ');
+        return "'" + s + "'";
+    };
+    if (j.is_object()) {
+        for (const auto& [key, v] : j.items()) scanImageLines(v, name + "." + key, out);
+        return;
+    }
+    if (!j.is_array()) return void(out += name + " = " + value(j) + "\n");
+    if (std::any_of(j.begin(), j.end(), [](const nlohmann::json& v) { return v.is_object(); })) {
+        for (size_t k = 0; k < j.size(); ++k) scanImageLines(j[k], name + "__" + std::to_string(k + 1), out);
+        return;
+    }
+    std::string list;
+    for (size_t k = 0; k < j.size(); ++k) {
+        if (k) list += j[k].is_array() ? ";" : " ";
+        if (!j[k].is_array()) list += value(j[k]);
+        else
+            for (size_t i = 0; i < j[k].size(); ++i) list += (i ? " " : "") + value(j[k][i]);
+    }
+    out += name + " = [" + list + "]\n";
+}
+// A Software tag in JSON (a setting of ScanImage's; its documentation, "ScanImage BigTiff Specification"): made into SI.*
+// lines. Left as it is when it is not ScanImage's. False: ScanImage's, but not to be read.
+static bool scanImageJson(std::string& software, std::string& err) {
+    const size_t a = software.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos || software[a] != '{') return true;
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(software);
+    } catch (const std::exception& e) {
+        if (software.find("\"SI\"") == std::string::npos && software.find("\"hChannels\"") == std::string::npos) return true;
+        return err = std::string("Cannot read this ScanImage TIFF's header, written in JSON (the Software tag): ") + e.what(), false;
+    }
+    const nlohmann::json* root = j.contains("SI") && j["SI"].is_object() ? &j["SI"] : j.contains("hChannels") && j["hChannels"].is_object() ? &j : nullptr;
+    if (!root) return true;
+    std::string lines;
+    scanImageLines(*root, "SI", lines);
+    if (tiffValue(lines, "SI.hChannels.channelSave").empty())
+        return err = "Cannot read this ScanImage TIFF's header, written in JSON (the Software tag): it does not say which channels were saved (hChannels.channelSave)", false;
+    software = std::move(lines);
+    return true;
+}
+
+// The fields of a ScanImage frame at the start of its ImageDescription (name = value a line, or JSON's "name": value).
+static TiffInfo::PageStamp pageStamp(const uint8_t* b, uint64_t n, uint64_t at, uint64_t length) {
+    TiffInfo::PageStamp s;
+    if (at >= n) return s;
+    const std::string text(reinterpret_cast<const char*>(b + at), size_t(std::min<uint64_t>({length, n - at, 2048})));
+    const auto field = [&](const char* name) {
+        const size_t size = std::strlen(name);
+        for (size_t p = 0; (p = text.find(name, p)) != std::string::npos; p += size) {
+            if (p && !std::strchr("\r\n\"", text[p - 1])) continue;
+            size_t q = p + size;
+            while (q < text.size() && std::strchr(" \"", text[q])) ++q;
+            if (q >= text.size() || (text[q] != '=' && text[q] != ':')) continue;
+            char* end = nullptr;
+            const double v = std::strtod(text.c_str() + q + 1, &end);
+            return end != text.c_str() + q + 1 && v >= 0 && v < 1e15 ? v : -1.0;
+        }
+        return -1.0;
+    };
+    s.frame = field("frameNumbers"), s.inAcquisition = field("frameNumberAcquisition");
+    s.acquisition = field("acquisitionNumbers"), s.seconds = field("frameTimestamps_sec");
+    return s;
+}
+
 bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool previewFloat) {
     // II: little-endian; MM: big-endian (ImageJ's own TIFFs; 2026-11-28), its numbers read with their bytes the other way.
     const bool be = n >= 2 && b[0] == 'M' && b[1] == 'M';
@@ -109,11 +194,16 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
         return 0;
     };
     uint64_t ifd = big ? u64(8) : u32(4), pageBytes = 0;
+    bool scanImage = false;  // the frames' own fields kept too (t.stamps)
     while (ifd && ifd + head <= n && t.pages.size() < 8000000) {
         const uint64_t count = big ? u64(ifd) : u16(ifd);
-        if (ifd + head + count * entry + fit > n) break;
+        if (ifd + head + count * entry + fit > n) {
+            if (!t.pages.empty()) t.ended = fmt("The file is cut short: %zu pages are whole, the next is not. ", t.pages.size());
+            break;
+        }
         uint64_t W = 0, H = 0, bits = 0, comp = 1, spp = 1, sfmt = 1, predictor = 1, rowsPerStrip = 0;
         std::vector<uint64_t> offs, lens;
+        uint64_t descAt = 0, descLen = 0;
         const bool first = t.pages.empty();
         for (uint64_t k = 0; k < count; ++k) {
             const uint64_t e = ifd + head + k * entry;
@@ -145,13 +235,15 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
             case 278: rowsPerStrip = value(0); break;
             case 273: for (uint64_t i = 0; i < cnt && i < 100000; ++i) offs.push_back(value(i)); break;
             case 279: for (uint64_t i = 0; i < cnt && i < 100000; ++i) lens.push_back(value(i)); break;
-            case 270: if (first) t.description = text(); break;
+            case 270: descAt = at, descLen = cnt; if (first) t.description = text(); break;
             case 305: if (first) t.software = text(); break;
             case 282: if (first && u32(at + 4)) t.res[0] = double(u32(at)) / double(u32(at + 4)); break;
             case 283: if (first && u32(at + 4)) t.res[1] = double(u32(at)) / double(u32(at + 4)); break;
             case 296: if (first) t.resUnit = int(value(0)); break;
             }
         }
+        if (first && !scanImageJson(t.software, err)) return false;
+        if (first) scanImage = !scanImageText(t).empty();
         const uint64_t next = big ? u64(ifd + head + count * entry) : u32(ifd + head + count * entry);
         // PackBits (32773) as well as none (1), not for an external preview TIFF (read page by page from the file)
         const bool packBits = comp == 32773 && !previewFloat;
@@ -167,6 +259,8 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
             t.compression = int(comp);
             pageBytes = W * H * (bits/8);
         } else if (W != uint64_t(t.W) || H != uint64_t(t.H)) {
+            t.ended = fmt("Page %zu is of another size (%llu x %llu px, not %d x %d): the stack ends before it. ", t.pages.size() + 1,
+                          (unsigned long long)W, (unsigned long long)H, t.W, t.H);
             break;  // another image (a thumbnail): the stack ends here
         } else if (!previewFloat) {
             // A page of the same size stored otherwise (compressed differently, other bits, samples or a predictor; a
@@ -197,6 +291,7 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
             t.rowsPerStrip.push_back(int(rps));
             t.strips.push_back(std::move(s));
             t.ifds.push_back(ifd);
+            if (scanImage) t.stamps.push_back(pageStamp(b, n, descAt, descLen));
             ifd = next;
             continue;
         }
@@ -211,14 +306,18 @@ bool readTiff(const uint8_t* b, uint64_t n, TiffInfo& t, std::string& err, bool 
         if (!together || offs[0] + pageBytes > n) {
             if (first) return err = "TIFF pixel data is not contiguous (unsupported layout)", false;
             t.stopped = true;
+            t.ended = !together ? fmt("Page %zu's pixels are not in one piece: the stack ends before it. ", t.pages.size() + 1)
+                                : fmt("The file is cut short: %zu pages are whole, the next is not. ", t.pages.size());
             break;
         }
         t.oddPages = t.oddPages || offs[0] % 2;  // (read through a copy: Recording::openTiff)
         t.pages.push_back(offs[0]);
         t.ifds.push_back(ifd);
+        if (scanImage) t.stamps.push_back(pageStamp(b, n, descAt, descLen));
         ifd = next;
     }
     if (t.pages.empty()) return err = "No pages in the TIFF", false;
+    if (ifd && ifd + head > n) t.ended = fmt("The file is cut short: %zu pages are whole, the next is not. ", t.pages.size());
     if (t.compression == 32773) {  // a page is known by its first strip: two pages sharing one are not read
         std::vector<uint64_t> first = t.pages;
         std::sort(first.begin(), first.end());
@@ -265,6 +364,292 @@ std::string tiffValue(const std::string& text, const std::string& key) {
 namespace {
 
 int intOf(const std::string& v, int def) { return v.empty() ? def : std::atoi(v.c_str()); }
+
+// The channels a ScanImage TIFF saves (its SI.* metadata), numbered from 1.
+std::vector<int> savedChannels(const std::string& si) {
+    std::vector<int> saved;
+    std::string list = tiffValue(si, "SI.hChannels.channelSave");
+    for (char& ch : list)
+        if (ch == '[' || ch == ']' || ch == ';' || ch == ',') ch = ' ';
+    std::stringstream ss(list);
+    for (int v; ss >> v;) saved.push_back(v);
+    return saved;
+}
+
+// A true or false of a ScanImage header, which may be written 1 or 0 too (its JSON's; laserGate = 0 in a line of ScanImage
+// 2021's). Nothing: neither, or not there.
+std::optional<bool> flagOf(const std::string& v) {
+    if (v == "true" || v == "1") return true;
+    if (v == "false" || v == "0") return false;
+    return std::nullopt;
+}
+// Those of a list ("[true false]", "[1;0]"); one that is neither counts as false.
+std::vector<bool> flagsOf(std::string list) {
+    for (char& ch : list)
+        if (ch == '[' || ch == ']' || ch == ';' || ch == ',') ch = ' ';
+    std::vector<bool> flags;
+    std::stringstream ss(list);
+    for (std::string v; ss >> v;) flags.push_back(flagOf(v).value_or(false));
+    return flags;
+}
+
+// Which channels a ScanImage TIFF has its offset subtracted from (SI.hChannels.channelSubtractOffset: a true or false per
+// channel, from channel 1; the channels saved are fewer).
+struct OffsetSubtracted {
+    bool any = false;    // from a channel, saved or not
+    bool saved = false;  // from a channel saved
+    bool all = false;    // from each channel saved (no channelSave: from each channel)
+};
+OffsetSubtracted offsetSubtracted(const std::string& si) {
+    const std::vector<bool> flag = flagsOf(tiffValue(si, "SI.hChannels.channelSubtractOffset"));
+    std::vector<int> channels = savedChannels(si);
+    if (channels.empty())
+        for (size_t i = 0; i < flag.size(); ++i) channels.push_back(int(i) + 1);
+    OffsetSubtracted o;
+    o.any = std::find(flag.begin(), flag.end(), true) != flag.end();
+    o.all = !channels.empty();
+    for (int c : channels) {
+        const bool on = c >= 1 && size_t(c) <= flag.size() && flag[size_t(c) - 1];
+        o.saved = o.saved || on, o.all = o.all && on;
+    }
+    return o;
+}
+
+// The numbers of a ScanImage list ("[560 590]", "[560;590]", "560") and its rows (one unless ";"); false: not numbers,
+// or rows of different lengths.
+bool numberList(const std::string& text, std::vector<double>& values, size_t& rows) {
+    values.clear(), rows = 0;
+    size_t a = text.find_first_not_of(" \t"), b = text.find_last_not_of(" \t");
+    if (a == std::string::npos) return false;
+    if (text[a] == '[') {
+        if (text[b] != ']' || b <= a) return false;
+        ++a, --b;
+    }
+    std::stringstream lines(text.substr(a, b + 1 - a));
+    size_t columns = 0;
+    for (std::string line; std::getline(lines, line, ';'); ++rows) {
+        std::replace(line.begin(), line.end(), ',', ' ');
+        std::stringstream ss(line);
+        size_t n = 0;
+        for (std::string v; ss >> v; ++n) {
+            char* end = nullptr;
+            const double x = std::strtod(v.c_str(), &end);
+            if (*end || !std::isfinite(x)) return false;
+            values.push_back(x);
+        }
+        if (!n || (rows && n != columns)) return false;
+        columns = n;
+    }
+    return rows > 0;
+}
+
+// A ScanImage count: a whole number from 1; 0: not given, or not one.
+int countOf(const std::string& si, const char* key) {
+    std::vector<double> v;
+    size_t rows = 0;
+    if (!numberList(tiffValue(si, key), v, rows) || v.size() != 1 || v[0] < 1 || v[0] > 1e6 || v[0] != std::floor(v[0])) return 0;
+    return int(v[0]);
+}
+
+// Whether the channels a ScanImage TIFF saves (two or more) are one input split by time after the laser pulse
+// (SI.hScan2D.virtualChannelSettings__<channel number>): the same source, laserGate on, no two laserFilterWindows with a
+// sample in common (their ends counted in). Two PMTs have a source each.
+bool timeGated(const std::string& si) {
+    const std::vector<int> saved = savedChannels(si);
+    if (saved.size() < 2) return false;
+    std::string source;
+    std::vector<std::array<double, 2>> windows;
+    for (int channel : saved) {
+        const std::string key = fmt("SI.hScan2D.virtualChannelSettings__%d.", channel);
+        const std::string from = tiffValue(si, key + "source"), gate = tiffValue(si, key + "laserGate");
+        std::vector<double> w;
+        size_t rows = 0;
+        if (from.empty() || from == "''" || (!source.empty() && from != source) || !flagOf(gate).value_or(false)) return false;
+        if (!numberList(tiffValue(si, key + "laserFilterWindow"), w, rows) || w.size() != 2 || w[1] <= w[0]) return false;
+        source = from;
+        windows.push_back({w[0], w[1]});
+    }
+    std::sort(windows.begin(), windows.end());
+    for (size_t i = 1; i < windows.size(); ++i)
+        if (windows[i][0] <= windows[i - 1][1]) return false;
+    return true;
+}
+
+// How a ScanImage TIFF's frames (each its channels' pages) follow one another: the frames of a slice, the slices, then a
+// fast-Z volume's flyback frames, which are saved too (ScanImage's documentation, "Opening ScanImage Tiffs in ImageJ and
+// Fiji": actualNumSlices z positions per volume, numFramesPerVolumeWithFlyback images per channel in each).
+struct SliceOrder {
+    int slices = 1;      // z positions per volume
+    int frames = 1;      // at each, one after another
+    int volume = 1;      // frames per volume, flyback's too (fast Z)
+    bool changed = false;  // from numSlices slices and a fast-Z frame at each, all that was read before 2026-12-22
+    double step = 0;     // between the slices [um]; 0: not evenly spaced
+    std::string note;
+};
+// numSlices is the number set for evenly spaced slices: it stays as it was when the positions are given one by one
+// (stackDefinition = 'arbitrary'; seen in a recording: 15 there, 2 positions recorded). So the slices are
+// actualNumSlices, or the positions in zs; numSlices only where neither says (ScanImage before them) and the positions
+// were not given one by one. arbitraryZs is not looked at: it stays after an evenly spaced stack, and its columns are
+// the actuators.
+bool sliceOrder(const std::string& si, bool fastZ, SliceOrder& o, std::string& err) {
+    o = {};
+    const std::string definition = tiffValue(si, "SI.hStackManager.stackDefinition");
+    const bool arbitrary = definition.find("arbitrary") != std::string::npos;
+    const int set = std::max(1, intOf(tiffValue(si, "SI.hStackManager.numSlices"), 1));
+    const int actual = countOf(si, "SI.hStackManager.actualNumSlices");
+    std::vector<double> zs;
+    size_t rows = 0;
+    const bool listed = numberList(tiffValue(si, "SI.hStackManager.zs"), zs, rows);
+    const size_t at = !listed ? 0 : rows > 1 ? rows : zs.size();  // positions: a row each, or all in one row
+    const auto said = [&] {
+        return "actualNumSlices = " + tiffValue(si, "SI.hStackManager.actualNumSlices").substr(0, 32) + ", zs = " +
+               tiffValue(si, "SI.hStackManager.zs").substr(0, 64) + ", numSlices = " + tiffValue(si, "SI.hStackManager.numSlices").substr(0, 32);
+    };
+    const bool agree = !actual || !at || size_t(actual) == at;
+    if (arbitrary) {
+        if (!agree || (!actual && !at) || at > 1000000)
+            return err = "Cannot read a ScanImage TIFF whose slices are not known (stackDefinition = " + definition.substr(0, 32) + ", " + said() + ")", false;
+        o.slices = actual ? actual : int(at);
+        if (o.slices != set) o.note += fmt("ScanImage's Z positions given one by one: %d slices (numSlices = %d not used). ", o.slices, set);
+    } else {
+        o.slices = actual && agree ? actual : set;
+        if (!agree || o.slices != set) o.note += fmt("%d slices (%s). ", o.slices, said().c_str());
+    }
+    // The spacing: numSlices's own, or the positions' where they are evenly spaced
+    o.step = std::atof(tiffValue(si, "SI.hStackManager.stackZStepSize").c_str());
+    if (arbitrary) {
+        o.step = 0;
+        if (at > 1) {
+            const size_t columns = zs.size() / rows, stride = rows > 1 ? columns : 1;
+            const double d = zs[stride] - zs[0];
+            bool even = d != 0;
+            for (size_t k = 1; k < at; ++k) even = even && std::fabs(zs[k * stride] - zs[(k - 1) * stride] - d) <= 1e-3 * std::fabs(d);
+            if (even) o.step = std::fabs(d);
+        }
+    }
+    o.changed = o.slices != set;
+    const int perSlice = std::max(1, intOf(tiffValue(si, "SI.hStackManager.framesPerSlice"), 1));
+    if (!fastZ) return o.frames = perSlice, true;
+    if (o.slices == 1) return true;
+    // A fast-Z volume. framesPerSlice counts only where the volume's own count has it (a time series leaves its frames
+    // there). Without these counts (ScanImage before them): one frame per slice, no flyback.
+    o.volume = o.slices;
+    const int volume = countOf(si, "SI.hStackManager.numFramesPerVolume"), whole = countOf(si, "SI.hStackManager.numFramesPerVolumeWithFlyback");
+    if (!volume && !whole) return true;
+    const bool several = volume && volume == int64_t(o.slices) * perSlice;
+    if ((!several && volume != o.slices && (volume || perSlice > 1)) || (whole && whole < std::max(volume, o.slices))) {
+        const std::string counts = fmt("%d slices, framesPerSlice = %d, numFramesPerVolume = %d, numFramesPerVolumeWithFlyback = %d", o.slices, perSlice, volume, whole);
+        if (arbitrary) return err = "Cannot read a ScanImage TIFF whose volumes are not known (" + counts + ")", false;
+        return o.note += "The volume's frame counts do not agree (" + counts + "): read as one frame per slice. ", true;
+    }
+    if (several) o.frames = perSlice, o.volume = volume;
+    o.volume = std::max(o.volume, whole);
+    o.changed = o.changed || o.volume != o.slices;
+    return true;
+}
+
+// How far a ScanImage frame's number goes on from one saved frame to the next when every frame is there: 1, or
+// logAverageFactor where the numbers are the scanned frames' and not the averaged ones'.
+int frameStep(const std::string& si, const std::vector<TiffInfo::PageStamp>& frames) {
+    const int averaged = countOf(si, "SI.hScan2D.logAverageFactor");
+    if (averaged <= 1) return 1;
+    size_t steps = 0, all = 0;
+    for (size_t k = 1; k < frames.size(); ++k)
+        if (frames[k].frame >= 0 && frames[k - 1].frame >= 0) ++all, steps += frames[k].frame == frames[k - 1].frame + averaged;
+    return steps * 2 > all ? averaged : 1;
+}
+// A ScanImage frame's own number: frameNumbers count from 1 through the files of one acquisition; a later acquisition starts
+// a volume of its own, so frameNumberAcquisition there. -1: no number (a later acquisition's frameNumbers alone do not say
+// where it started).
+double numberInAcquisition(const TiffInfo::PageStamp& s) { return s.acquisition > 1 ? s.inAcquisition : s.frame; }
+// How a recording's frames are numbered: how far from one to the next (frameStep), and the first number of each count: 1,
+// as ScanImage's, or 0 where a frame has that number.
+struct Numbering {
+    int step = 1;
+    double frame = 1, inAcquisition = 1;
+    Numbering(int step, const std::vector<TiffInfo::PageStamp>& frames) : step(step) {
+        for (const TiffInfo::PageStamp& s : frames) {
+            if (s.frame == 0) frame = 0;
+            if (s.inAcquisition == 0) inAcquisition = 0;
+        }
+    }
+    // How many frames of its acquisition were before it (-1: no number), and which of its volume it is by that, from 0
+    int64_t before(const TiffInfo::PageStamp& s) const {
+        const double number = numberInAcquisition(s);
+        return number < 0 ? -1 : int64_t(number - (s.acquisition > 1 ? inAcquisition : frame)) / step;
+    }
+    int place(const TiffInfo::PageStamp& s, int volume) const {
+        const int64_t n = before(s);
+        return n < 0 ? -1 : int(n % volume);
+    }
+};
+
+// The frames a ScanImage acquisition numbered that are not in the file, said ("": every number is there).
+std::string missingFrames(const std::vector<TiffInfo::PageStamp>& frames, int step) {
+    double missing = 0, from = 0, to = 0;
+    size_t places = 0;
+    const double every = frames.size() > 2 ? (frames[1].frame - frames[0].frame) / step : 0;
+    bool regular = every > 1 && frames[0].frame >= 0;
+    for (size_t k = 1; regular && k < frames.size(); ++k) regular = (frames[k].frame - frames[k - 1].frame) / step == every;
+    if (regular) return fmt("Only one of every %.0f frames is in the file by their numbers (frameNumbers). ", every);
+    for (size_t k = 1, last = 0; k < frames.size(); ++k) {  // last: the numbered frame before (those between have none)
+        const TiffInfo::PageStamp &a = frames[last], &b = frames[k];
+        if (b.frame < 0) continue;
+        const double apart = double(k - last);
+        last = k;
+        if (a.frame < 0 || a.acquisition != b.acquisition || b.frame <= a.frame + step * apart) continue;
+        if (!places++) from = a.frame, to = b.frame;
+        missing += std::ceil((b.frame - a.frame) / step) - apart;
+    }
+    if (!places) return "";
+    return fmt("%.0f frames are missing by their numbers (frameNumbers), in %zu place(s), first between %.0f and %.0f: the frames after are earlier in time than they were. ",
+               missing, places, from, to);
+}
+
+// The steps per second of a ScanImage time series: frames[lead], frames[lead + volume], ... start its volumes (volume 1:
+// its frames), `each` steps in each. The header's rate only where it holds as it is: a step a volume, no frames averaged
+// into one when saved, no frame number left out, and the frames' own times (where given) within 1 %. Else the usual
+// interval between those times, when 9 of 10 are within 5 % of it; else none (0). None too where the frames are of several
+// acquisitions and no two of one acquisition can be timed (a frame or a volume per trigger): the time from one trigger to
+// the next is not in the header (a review, 2026-12-23).
+// stated, timed: the header's rate where it holds but for the times, and the times' own, each 0 if none.
+double scanImageRate(const std::string& si, const std::vector<TiffInfo::PageStamp>& frames, size_t lead, int volume, int each, std::string& from,
+                     double& stated, double& timed) {
+    stated = timed = 0;
+    const char* key = volume > 1 ? "SI.hRoiManager.scanVolumeRate" : "SI.hRoiManager.scanFrameRate";
+    const double header = std::atof(tiffValue(si, key).c_str());
+    bool whole = each == 1 && std::atof(tiffValue(si, "SI.hScan2D.logAverageFactor").c_str()) <= 1;
+    for (size_t k = 1; k < frames.size(); ++k)
+        if (frames[k].frame >= 0 && frames[k - 1].frame >= 0 && frames[k].acquisition == frames[k - 1].acquisition)
+            whole = whole && frames[k].frame == frames[k - 1].frame + 1;
+    std::vector<double> steps;
+    for (size_t k = lead; k + size_t(volume) < frames.size(); k += size_t(volume)) {
+        const TiffInfo::PageStamp &a = frames[k], &b = frames[k + size_t(volume)];
+        if (a.seconds >= 0 && b.seconds >= 0 && a.acquisition == b.acquisition) steps.push_back(b.seconds - a.seconds);
+    }
+    bool uneven = false;
+    if (!steps.empty()) {
+        std::vector<double> s = steps;
+        std::nth_element(s.begin(), s.begin() + std::ptrdiff_t(s.size() / 2), s.end());
+        const double usual = s[s.size() / 2];
+        const auto steady = std::count_if(steps.begin(), steps.end(), [&](double v) { return std::fabs(v - usual) <= .05 * usual; });
+        if (usual > 0 && size_t(steady) * 10 >= steps.size() * 9) timed = each / usual;
+        else uneven = usual > 0;
+    }
+    if (timed <= 0) {
+        double first = -1;  // the first acquisition's number
+        for (size_t k = lead; k < frames.size(); ++k) {
+            if (frames[k].acquisition < 0) continue;
+            if (first < 0) first = frames[k].acquisition;
+            else if (frames[k].acquisition != first) return 0;
+        }
+    }
+    if (whole && !uneven && header > 0 && header < 1e6) stated = header;
+    if (stated > 0 && (timed <= 0 || std::fabs(timed - header) <= .01 * header))
+        return from = std::string("ScanImage ") + key, header;
+    if (timed > 0) return from = "ScanImage frameTimestamps_sec", timed;
+    return 0;
+}
 
 // A Snap's TIFFs: <time>_<prefix>[_path<n>]_ch<n>[-delayed].tif.
 const std::regex& snapNameRe() {
@@ -382,17 +767,16 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
     const TiffInfo& t0 = info[0];
     W = t0.W, H = t0.H;
     const std::string& desc = t0.description;
-    const std::string si = t0.software.find("SI.") != std::string::npos       ? t0.software
-                           : t0.description.find("SI.") != std::string::npos ? t0.description
-                                                                              : std::string();
+    const std::string si = scanImageText(t0);
     // ScanImage 4's TIFFs (scanimage.SI4.* in the description; a public recording: int16, values below
     // 0 V too): its pages as time, one channel; read signed, as the values are (below).
     const bool si4 = si.empty() && t0.description.find("scanimage.SI4.") != std::string::npos;
     if (si4)
         for (const TiffInfo& t : info) scanImage4Descriptions.push_back(t.description);
     const bool imagej = startsWith(desc, "ImageJ=");
-    // Signed pages are read as AD values only from the acquisition software's ScanImage TIFFs (int16 with 0 V at the AD
-    // zero, refused below when the offset is taken off); others, as the TIFF written with Subtract offset, not.
+    // Signed pages are read as AD values from the acquisition software's ScanImage TIFFs (int16 with 0 V at the AD zero),
+    // and as signed values (0 V at 0) from ScanImage's own with the offset subtracted (below) and ScanImage 4's; others, as
+    // the TIFF written with Subtract offset, not.
     if (t0.sampleFormat == 2 && si.empty() && !si4)
         return err = "Cannot read a signed TIFF (e.g. written with Subtract offset: 0 V = 0)", false;
     std::vector<const uint16_t*> all;  // every page of every file, in order
@@ -408,6 +792,10 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         return micron ? 1 / r : 0.0;
     };
     std::string kind;
+    double rate = 0;  // a ScanImage time series's (headerRate)
+    std::string rateFrom;
+    double stated = 0, timed = 0;  // (statedRate, timedRate)
+    bool subtracted = false;  // a ScanImage TIFF (SI.*) whose int16 values are less the offset: 0 V at 0
     Z = 1, T = 1, planes = 1;
     channelFiles_ = !roles.empty();
     if (!roles.empty()) {  // a Snap: one page (or a time series) per path and channel
@@ -459,38 +847,218 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         cfg.step[3] = std::atof(tiffValue(desc, "spacing").c_str());
     } else if (!si.empty()) {  // ScanImage: channel fastest, then slice (frames per slice), then volume
         kind = "ScanImage";
-        if (tiffValue(si, "SI.hChannels.channelSubtractOffset").find("true") != std::string::npos)
-            return err = "Cannot read a ScanImage TIFF with the offset subtracted (signed)", false;
-        std::vector<int> saved;
-        std::string list = tiffValue(si, "SI.hChannels.channelSave");
-        for (char& ch : list)
-            if (ch == '[' || ch == ']' || ch == ';' || ch == ',') ch = ' ';
-        std::stringstream ss(list);
-        for (int v; ss >> v;) saved.push_back(v);
+        const std::vector<int> saved = savedChannels(si);
+        // The offset subtracted (a public recording of ScanImage 2019b, 2026-12-22: int16, 0 V at 0, below it too): read
+        // signed, as ScanImage 4's, only when every file says so of every channel it saves and its pages are signed.
+        const OffsetSubtracted offset = offsetSubtracted(si);
+        subtracted = offset.any;
+        if (subtracted) {
+            std::error_code ec;
+            if (!offset.all)
+                return err = "Cannot read a ScanImage TIFF with the offset not subtracted from every channel saved (channelSave = " +
+                             tiffValue(si, "SI.hChannels.channelSave") + ", channelSubtractOffset = " +
+                             tiffValue(si, "SI.hChannels.channelSubtractOffset") + ")",
+                       false;
+            if (t0.sampleFormat != 2)
+                return err = "Cannot read a ScanImage TIFF with the offset subtracted whose pages are not signed", false;
+            // (the acquisition software's own, by its session.json: the 0 of its missing blocks would be taken as 0 V)
+            if (assumeRig || (!sessionFile.empty() && fs::exists(sessionFile, ec)))
+                return err = "Cannot read the acquisition software's TIFF with the offset subtracted (signed)", false;
+        }
+        for (size_t f = 1; f < info.size(); ++f) {  // the parts of one recording: their values taken off the same 0 V
+            const std::string part = scanImageText(info[f]);
+            const OffsetSubtracted o = offsetSubtracted(part);
+            if (subtracted ? !o.all || info[f].sampleFormat != 2 || savedChannels(part) != saved : o.saved)
+                return err = "ScanImage TIFFs with the offset subtracted (signed) and not, or of other channels: not read as one recording: " +
+                             u8(paths[0].filename()) + ", " + u8(paths[f].filename()),
+                       false;
+        }
         adCh = std::max(1, int(saved.size()));
         chNo = saved;
-        const int S = std::max(1, intOf(tiffValue(si, "SI.hStackManager.numSlices"), 1));
-        const int F = std::max(1, intOf(tiffValue(si, "SI.hStackManager.framesPerSlice"), 1));
-        const bool fastZ = tiffValue(si, "SI.hFastZ.enable") == "true";
+        const bool fastZ = flagOf(tiffValue(si, "SI.hFastZ.enable")).value_or(false);
+        SliceOrder order;
+        if (!sliceOrder(si, fastZ, order, err)) return false;
+        note += order.note;
+        const int S = order.slices, F = order.frames;
+        std::vector<TiffInfo::PageStamp> frames;  // each frame's fields: its first channel's page
+        {
+            size_t k = 0;
+            for (const TiffInfo& t : info)
+                for (size_t i = 0; i < t.pages.size(); ++i, ++k)
+                    if (k % size_t(adCh) == 0) frames.push_back(i < t.stamps.size() ? t.stamps[i] : TiffInfo::PageStamp());
+        }
+        // Where in a volume the first frame is (a recording split into files is cut at any frame, and its later files are
+        // opened each on its own): the slices follow from it. Not looked at in the acquisition software's TIFFs, which
+        // start at a volume and have no such numbers.
+        const int volume = fastZ ? order.volume : S * F;  // frames
+        int start = 0;
+        std::error_code sessionError;
+        const bool ownSoftware = assumeRig || (!sessionFile.empty() && fs::exists(sessionFile, sessionError));
+        const int step = frameStep(si, frames);
+        // Numbers that do not fit refuse a file only where how ScanImage counts was seen in real recordings: fast Z and time
+        // series . A stage Z stack whose numbers do not fit (they may start again at each slice) and
+        // frames without numbers are read in the pages' order, as before the numbers were looked at, and it is said.
+        // Averaged stacks not: those were read at wrong slices.
+        const int averaged = countOf(si, "SI.hScan2D.logAverageFactor");
+        const bool stageStack = S > 1 && !fastZ && averaged <= 1;
+        std::string unfit;  // how a stage Z stack's numbers do not fit
+        if (!ownSoftware) {
+            {  // (one channel, or those before what is not a number, as it was read before; said, 2026-12-23)
+                std::vector<double> listed;
+                size_t rows = 0;
+                const std::string save = tiffValue(si, "SI.hChannels.channelSave");
+                if (!numberList(save, listed, rows))
+                    note += "The channels saved are not in the header (SI.hChannels.channelSave" + (save.empty() ? std::string() : " = " + save.substr(0, 32)) +
+                            fmt("): read as %d channel%s; with more, the pages of the channels are mixed. ", adCh, adCh == 1 ? "" : "s");
+            }
+            for (size_t f = 0; f < info.size(); ++f)
+                if (!info[f].ended.empty()) note += u8(paths[f].filename()) + ": " + info[f].ended;
+            // The pages of a frame's channels have one number: a page lost would have the channels swapped after it
+            size_t k = 0;
+            for (const TiffInfo& t : info)
+                for (size_t i = 0; i < t.pages.size(); ++i, ++k)
+                    if (i < t.stamps.size() && t.stamps[i].frame >= 0 && frames[k / size_t(adCh)].frame >= 0 && t.stamps[i].frame != frames[k / size_t(adCh)].frame) {
+                        if (stageStack) {
+                            if (unfit.empty()) unfit = fmt("the channels' pages of frame %zu have %.0f and %.0f", k / size_t(adCh) + 1, frames[k / size_t(adCh)].frame, t.stamps[i].frame);
+                            continue;
+                        }
+                        return err = fmt("Cannot read a ScanImage TIFF whose pages are not %d channels of each frame in turn (page %zu: frameNumbers = %.0f, the frame's first page %.0f)",
+                                         adCh, k + 1, t.stamps[i].frame, frames[k / size_t(adCh)].frame),
+                               false;
+                    }
+            note += missingFrames(frames, step);
+        }
+        // Without the volume's count with its flyback, whether flyback frames were saved is not known
+        if (fastZ && S > 1 && !ownSoftware && !countOf(si, "SI.hStackManager.numFramesPerVolumeWithFlyback")) {
+            const int flyback = countOf(si, "SI.hFastZ.numDiscardFlybackFrames");
+            if (flyback && flagOf(tiffValue(si, "SI.hFastZ.discardFlybackFrames")).value_or(true))
+                return err = fmt("Cannot read a ScanImage fast-Z TIFF with flyback frames (numDiscardFlybackFrames = %d) and without its volume's frame count "
+                                 "(numFramesPerVolumeWithFlyback): which frames are the slices' is not known", flyback),
+                       false;
+            note += fmt("Fast Z: the header does not say how many flyback frames a volume has (numFramesPerVolumeWithFlyback): read as none, %d frames a volume. ", volume);
+        }
+        // Averaged when saved, a slice has fewer frames than framesPerSlice, and how many is not in the header: the slices are
+        // known only where the file has all the frames the header counts. One frame a slice: nothing of a slice to average, so
+        // the factor is taken as not applied (its frames then are numbered one by one), whatever count of volumes was set.
+        if (S > 1 && !ownSoftware && averaged > 1) {
+            const int done = countOf(si, "SI.hStackManager.actualNumVolumes"), set = countOf(si, "SI.hStackManager.numVolumes");
+            const int64_t counted = int64_t(volume) * std::max(1, done ? done : set);
+            const bool notApplied = F == 1 && step == 1;
+            if (notApplied && int64_t(frames.size()) != counted)
+                note += fmt("logAverageFactor = %d with one frame a slice: taken as not averaged. ", averaged);
+            if (F == 1 ? step != 1 : int64_t(frames.size()) != counted)
+                return err = fmt("Cannot read a ScanImage TIFF of %d slices whose frames were averaged when saved (logAverageFactor = %d): it has %zu frames, the header counts %lld "
+                                 "(%d a volume), so the frames of each slice are not known", S, averaged, frames.size(), (long long)counted, volume),
+                       false;
+        }
+        const bool oneNumber = !stageStack && averaged <= 1 && frames.size() > 1 && frames[0].frame >= 0 &&
+                               std::all_of(frames.begin(), frames.end(), [&](const TiffInfo::PageStamp& s) { return s.frame == frames[0].frame && s.acquisition == frames[0].acquisition; });
+        if (S > 1 && !ownSoftware && oneNumber)  // (another program's copy of one description to every page: it says nothing)
+            note += fmt("Every frame has the same number (frameNumbers = %.0f): read in the pages' order from the first slice; whether the file starts there and has every frame could not be checked. ", frames[0].frame);
+        else if (S > 1 && !ownSoftware && !frames.empty() && unfit.empty()) {
+            const Numbering numbers(step, frames);
+            const auto numbered = [&](size_t k) { return frames[k].frame >= 0 || numbers.before(frames[k]) >= 0; };
+            size_t unnumbered = 0, unplaced = 0;  // without a number; with frameNumbers only, in a later acquisition
+            size_t placed = frames.size(), last = frames.size();  // the first frame whose place is known; the numbered frame before
+            for (size_t k = frames.size(); k-- > 0;) {
+                if (numbers.before(frames[k]) >= 0) placed = k;
+                else ++(numbered(k) ? unplaced : unnumbered);
+                if (numbered(k)) last = k;
+            }
+            if (unnumbered && averaged > 1)
+                return err = fmt("Cannot read a ScanImage TIFF of %d slices averaged when saved without its frames' numbers (frameNumbers): the slice it starts at is not known", S), false;
+            if (last == frames.size())
+                note += "The frames have no numbers (frameNumbers): read in the pages' order from the first slice; whether the file starts there and has every frame could not be checked. ";
+            else {
+                if (placed < frames.size()) start = int((size_t(numbers.place(frames[placed], volume)) + size_t(volume) - placed % size_t(volume)) % size_t(volume));
+                if (unplaced)  // (what opened before is not refused, nor read otherwise, without evidence)
+                    note += fmt("%zu of the %zu frames are of a later acquisition without their numbers in it (frameNumberAcquisition): read in the pages' order%s; whether each is at its slice could not be checked. ",
+                                unplaced, frames.size(), placed < frames.size() ? "" : " from the first slice");
+                if (unnumbered) note += fmt("%zu of the %zu frames have no number (frameNumbers): their slices are by the pages' order, not checked. ", unnumbered, frames.size());
+            }
+            // Every frame at its place: with some left out (only some saved, or lost) the later pages are of other slices
+            size_t f = 0, end = info[0].pages.size(), restarts = 0;
+            for (size_t k = last + 1; k < frames.size(); ++k) {
+                bool newFile = false;
+                while (k * size_t(adCh) >= end && f + 1 < info.size()) end += info[++f].pages.size(), newFile = true;
+                if (!numbered(k)) continue;
+                const int place = numbers.place(frames[k], volume), expected = int((size_t(start) + k) % size_t(volume));
+                const TiffInfo::PageStamp& before = frames[last];
+                const int64_t apart = int64_t(k - last);
+                last = k;
+                const bool same = frames[k].acquisition == before.acquisition, back = same && frames[k].frame <= before.frame;
+                // (place not known: the numbers from the frame before still tell a frame left out)
+                if (!back && (place >= 0 ? place == expected : !same || before.frame < 0 || (int64_t(frames[k].frame - before.frame) / step - apart) % volume == 0)) continue;
+                // The files numbered each from the first number, every one from a whole volume on: the slices are as they were
+                if (back && newFile && !stageStack && averaged <= 1 && !expected && !numbers.before(frames[k]) && !numbers.before(frames[0])) {
+                    ++restarts;
+                    continue;
+                }
+                if (stageStack) {
+                    const double now = place < 0 ? frames[k].frame : numberInAcquisition(frames[k]), then = place < 0 ? before.frame : numberInAcquisition(before);
+                    unfit = fmt(now <= then ? "they start again at frame %zu in the file, %.0f after %.0f" : "frame %zu in the file is %.0f after %.0f", k + 1, now, then);
+                    start = 0;
+                    break;
+                }
+                if (newFile)
+                    return err = "Cannot read ScanImage TIFFs whose frames do not go on from one file to the next (frameNumbers): " +
+                                 u8(paths[f - 1].filename()) + ", " + u8(paths[f].filename()),
+                           false;
+                return err = fmt("Cannot read a ScanImage TIFF of %d slices with only some of its frames: frame %zu in the file is frameNumbers = %.0f after %.0f, "
+                                 "so the frames from there on are not at the slices their order gives", S, k + 1, frames[k].frame, before.frame),
+                       false;
+            }
+            if (restarts)
+                note += fmt("The frames' numbers (frameNumbers) start again in %zu of the %zu files, each at a whole volume: read one file after another in the order of their names; whether anything is between them could not be checked. ", restarts, info.size());
+        }
+        if (!unfit.empty())
+            note += "The frames' numbers (frameNumbers) do not go on through the Z stack: " + unfit + ". Read in the pages' order from the first slice; whether each frame is at its slice could not be checked. ";
+        size_t cycle = size_t(adCh);  // the pages after which the order repeats
+        size_t skip = 0;              // the frames before the first whole volume (fast Z)
         if (fastZ || S == 1) {  // a time series (fast Z: the slices are the planes, side by side)
             planes = fastZ ? S : 1;
             C = planes * adCh;
-            T = std::max(1, int(all.size() / size_t(C)));
+            if (planes > 1) cycle *= size_t(order.volume);
+            if (start) {
+                skip = size_t(volume - start);
+                if (skip >= frames.size())
+                    return err = fmt("Cannot read a ScanImage TIFF without a whole volume (it starts at frame %d of %d in a volume and has %zu frames)", start + 1, volume, frames.size()), false;
+                note += fmt("The file starts within a volume (at frame %d of %d): its first %zu frames, up to the next volume, are left out. ", start + 1, volume, skip);
+            }
+            const size_t before = skip * size_t(adCh), pages = all.size() - before;
+            const int volumes = std::max(1, int(pages / cycle));
+            const int each = planes > 1 ? F : 1;  // of a plane in a volume
+            T = volumes * each;
             pagePtr.assign(size_t(T) * C, nullptr);
-            for (size_t k = 0; k < all.size() && k < pagePtr.size(); ++k) pagePtr[k] = all[k];
+            for (size_t k = 0; k < pages && k < size_t(volumes) * cycle; ++k) {
+                const size_t v = k / cycle, f = k % cycle / size_t(adCh), p = f / size_t(each);
+                if (p < size_t(planes)) pagePtr[((v * size_t(each) + f % size_t(each)) * size_t(planes) + p) * size_t(adCh) + k % size_t(adCh)] = all[before + k];
+            }
+            if (const int back = planes > 1 ? order.volume - S * F : 0; back > 0)
+                note += fmt("Fast Z: the last %d of each volume's %d frames are the flyback, left out. ", back, order.volume);
+            rate = scanImageRate(si, frames, skip, planes > 1 ? order.volume : 1, each, rateFrom, stated, timed);
+            if (each > 1) note += fmt("Fast Z: %d frames at each slice in turn, so a plane's frames are not evenly spaced in time. ", each);
         } else {  // a stage Z stack: the frames kept per slice as time
             C = adCh, Z = S, T = F;
             pagePtr.assign(size_t(T) * Z * C, nullptr);
             for (size_t k = 0; k < all.size(); ++k) {
-                const int c = int(k % size_t(adCh)), f = int((k / size_t(adCh)) % size_t(F)), z = int(k / (size_t(adCh) * F));
+                const size_t at = size_t(start) + k / size_t(adCh);
+                const int c = int(k % size_t(adCh)), f = int(at % size_t(F)), z = int(at / size_t(F));
                 if (z < Z) pagePtr[(size_t(f) * Z + z) * C + c] = all[k];
             }
-            cfg.step[3] = std::atof(tiffValue(si, "SI.hStackManager.stackZStepSize").c_str());
+            if (start) note += fmt("The file starts within the Z stack (at frame %d of %d): the slices before it are empty. ", start + 1, volume);
+            const size_t held = size_t(start) + frames.size();  // a page of a last frame cut short counted as one
+            if (held > size_t(volume) && !ownSoftware)
+                note += fmt("The Z stack was repeated: only the first is read (%d slices of %d frames), the %zu frames after it are left out. ", S, F, held - size_t(volume));
+            cfg.step[3] = order.step;
         }
-        if (all.size() % size_t(adCh * (fastZ ? std::max(1, S) : 1))) note += "Page count not a multiple of ch x planes. ";
+        if ((all.size() - skip * size_t(adCh)) % cycle) note += "Page count not a multiple of ch x planes. ";
+        if (order.changed || start) pageOrder = fmt("slices=%d,frames=%d,volume=%d", S, F, fastZ ? order.volume : 0);
+        if (start) pageOrder += fmt(",start=%d", start);
     } else if (si4) {  // ScanImage 4: one channel saved (its channelsSave) as time
         kind = "ScanImage 4";
-        if (tiffValue(desc, "scanimage.SI4.channelsSubtractOffset").find("true") != std::string::npos)
+        const std::vector<bool> subtracts = flagsOf(tiffValue(desc, "scanimage.SI4.channelsSubtractOffset"));
+        if (std::find(subtracts.begin(), subtracts.end(), true) != subtracts.end())
             return err = "Cannot read a ScanImage TIFF with the offset subtracted (signed)", false;
         const std::string saved = tiffValue(desc, "scanimage.SI4.channelsSave");
         if (!saved.empty() && saved.find_first_of(";,") != std::string::npos)
@@ -524,12 +1092,13 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
             note += fmt("ImageJ calibration (cf=%d, c0=%g, c1=%g) not applied: the stored values. ", cf, c0, c1);
         }
     }
-    // A signed ScanImage 4 TIFF: the values as they are (below 0 too), 16384 added to each (0 V at 16384), as the AD
-    // values neo2p takes are 0 .. 32767; beyond -16384 .. 16383 clamped.
-    const bool signed16 = si4 && t0.sampleFormat == 2;
+    // A signed ScanImage 4 TIFF, or a later ScanImage's with the offset subtracted: the values as they are (below 0 too),
+    // 16384 added to each (0 V at 16384), as the AD values neo2p takes are 0 .. 32767; beyond -16384 .. 16383 clamped.
+    const bool signed16 = (si4 && t0.sampleFormat == 2) || subtracted;
     if (signed16) {
         cfg.adZero = 16384;
-        note += "ScanImage 4 int16: read with 16384 added (0 V at 16384). ";
+        note += subtracted ? "ScanImage int16 with the offset subtracted: read with 16384 added (0 V at 16384). "
+                           : "ScanImage 4 int16: read with 16384 added (0 V at 16384). ";
     }
     // A PackBits TIFF: each page's strips decoded into the temporary file the first time it is handed out.
     const bool packBits = t0.compression == 32773;
@@ -580,6 +1149,12 @@ bool Recording::openTiff(const std::vector<fs::path>& paths, const std::vector<s
         readSession(sessionFile, true);
         readFilled(sessionFile);
         rigColours = !session.is_null();  // the acquisition software's (its session.json)
+        if (!si.empty() && session.is_null() && !assumeRig) {
+            const double um = std::atof(tiffValue(si, "SI.objectiveResolution").c_str());
+            if (um > 0 && std::isfinite(um)) objectiveResolution = um;
+            timeGatedChannels = timeGated(si);
+            headerRate = rate, headerRateFrom = rateFrom, statedRate = stated, timedRate = timed;
+        }
         // Not the acquisition software's TIFF: no session.json, not ScanImage, and its AD zero not set
         // above: the values as stored, 0 V at 0 (another microscope's or a camera's, whose values start at 0, would
         // otherwise come out 8192 below). neo2p's own export says where its values' 0 V is (ad_zero= in the description).
@@ -917,6 +1492,8 @@ bool Recording::splitFrames(int n, std::string& err) {
         frameSeconds.swap(s);
     }
     pagePtr.swap(v);
+    if (headerRate > 0) headerRate /= n, headerRateFrom += fmt(" / %d", n);
+    statedRate /= n, timedRate /= n;
     T = T2, C = C2, planes = n, framesPerCycle = n;
     cfg.signalCh = C, cfg.repeat = T;
     planeNames.clear();
@@ -1574,6 +2151,8 @@ bool Recording::join(std::vector<std::shared_ptr<Recording>> members, const std:
     cfg = a.cfg, W = a.W, H = a.H, C = a.C, Z = a.Z, joinCode = kT, adCh = a.adCh, planes = a.planes;
     planeNames = a.planeNames, session = a.session, chNo = a.chNo, chLabel = a.chLabel, chPlace = a.chPlace, chPmt = a.chPmt;
     chDelayed = a.chDelayed, lanesAsPlanes = a.lanesAsPlanes, tiff = a.tiff, scaleKnown = a.scaleKnown, scaleGiven = a.scaleGiven;
+    pageOrder = a.pageOrder, objectiveResolution = a.objectiveResolution, timeGatedChannels = a.timeGatedChannels;
+    headerRate = a.headerRate, headerRateFrom = a.headerRateFrom, statedRate = a.statedRate, timedRate = a.timedRate;
     fileStep[0] = a.fileStep[0], fileStep[1] = a.fileStep[1], nd2 = a.nd2, dcimg = a.dcimg, displayMax = a.displayMax;
     valueShift = a.valueShift, rigColours = a.rigColours, cameraOffset = a.cameraOffset, framesPerCycle = a.framesPerCycle;
     gapMask = a.gapMask, gapsPerFrame = a.gapsPerFrame;
@@ -1918,8 +2497,14 @@ fs::path cacheBase(const Recording& r) {
     return first.empty() ? fs::path() : first.parent_path() / "_cached";
 }
 
+std::string pageOrderFolder(const Recording& r) {  // pageOrder: "slices=<n>,..."
+    int n = 0;
+    return std::sscanf(r.pageOrder.c_str(), "slices=%d", &n) == 1 ? fmt("slices_%d", n) : std::string();
+}
+
 fs::path cacheDir(const Recording& r) {
-    const fs::path b = cacheBase(r);
+    fs::path b = cacheBase(r);
+    if (const std::string order = pageOrderFolder(r); !b.empty() && !order.empty()) b /= order;
     return b.empty() || r.framesPerCycle <= 1 ? b : b / fmt("planes_by_frame_%d", r.framesPerCycle);
 }
 
@@ -1928,7 +2513,7 @@ fs::path cachedOrBeside(const Recording& r, const std::string& file) {
     if (d.empty()) return {};
     std::error_code ec;
     const fs::path beside = r.firstFile().parent_path() / fs::u8path(file);
-    if (r.framesPerCycle <= 1 && !fs::exists(neo2p::ioPath(d / fs::u8path(file)), ec) && fs::exists(neo2p::ioPath(beside), ec)) return beside;
+    if (r.framesPerCycle <= 1 && r.pageOrder.empty() && !fs::exists(neo2p::ioPath(d / fs::u8path(file)), ec) && fs::exists(neo2p::ioPath(beside), ec)) return beside;
     return d / fs::u8path(file);
 }
 

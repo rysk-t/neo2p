@@ -16,8 +16,10 @@ inline void scanTip(const char* en,const char* ja){
     }
 }
 inline void scanFillTip(){
-    scanTip("Positive fill is the fraction of one resonant half-period spent acquiring the image. It determines the per-column dwell of the sinusoidal scan. Fill 0 means the uniform-dwell model, not zero acquired pixels. Brackets give an approximate image-derived uncertainty interval when available.",
-        "正の fill は共振走査の半周期のうち画像を取得する時間の割合です。正弦走査での列ごとの画素滞在時間を決めます。0 は等速（一定滞在時間）モデルで、取得画素がないという意味ではありません。角括弧は画像から推定できた場合のおおよその不確かさの区間です。");
+    scanTip("Fill: the fraction of a resonant half-period spent acquiring the image. 0 means the uniform-dwell "
+        "model. Brackets: an approximate uncertainty interval.",
+        "fill: 共振走査の半周期のうち画像を取得する時間の割合です。0 は等速 (一定滞在時間) "
+        "モデルを表します。角括弧はおおよその不確かさの区間です。");
 }
 inline const char* scanStatus(const std::string& s){
     return s=="present"?scanText("Present","あり"):s=="none"?scanText("None","なし"):scanText("Unknown","不明");
@@ -41,8 +43,10 @@ inline void drawScanSummary(const nlohmann::json& rows){
     }
     if(applied)ImGui::Text(scanText("%zu member(s), %zu corrected lanes: Δ %.3f, τ %.3f","%zu 記録・補正 lane %zu: Δ %.3f, τ %.3f"),rows.size(),applied,delta,tau);
     else ImGui::TextDisabled(scanText("%zu member(s): no correction","%zu 記録: 補正なし"),rows.size());
-    scanTip("Total number of members, number of corrected lanes, and the first applied lane's Δ and τ (central-pixel dwell times). Details shows all members, image evidence, geometry and lane values.",
-        "記録数と補正する lane の数、最初の補正 lane の Δ と τ（中央画素の滞在時間単位）です。詳細には全記録の画像判定、走査形状、lane ごとの値があります。");
+    scanTip("Members, corrected lanes, and the first applied lane's Δ and τ. Details shows every member, the image "
+        "evidence, geometry and lane values.",
+        "記録数、補正する lane の数、最初の補正 lane の Δ と τ。詳細には全記録の画像判定、走査形状、lane "
+        "ごとの値があります。");
 }
 inline void drawScanValues(const nlohmann::json& e){
     using Json=nlohmann::json;
@@ -50,8 +54,10 @@ inline void drawScanValues(const nlohmann::json& e){
     const auto status=e.value("status",std::string("unknown"));
     if(metadata)ImGui::Text(scanText("Metadata available; image: %s","メタデータあり・画像: %s"),scanStatus(status));
     else ImGui::Text(scanText("Image phase: %s","画像判定: %s"),scanStatus(status));
-    scanTip("Image evidence of alternating-row phase: Present means a repeatable odd/even horizontal shift was detected; None means no significant repeatable shift; Unknown means the image evidence is inconclusive. Neither None nor Unknown proves unidirectional scanning.",
-        "画像から判定した奇数行・偶数行の水平方向の位相ずれです。ありは再現性のあるずれを検出、なしは有意なずれを検出せず、不明は画像だけでは判定できない状態です。なし・不明でも片方向走査とは断定できません。");
+    scanTip("Present: a repeatable odd/even row shift was found. None: no significant shift. Unknown: inconclusive. "
+        "None and Unknown do not prove unidirectional scanning.",
+        "あり: 奇数行・偶数行の再現性のあるずれを検出。なし: 有意なずれなし。不明: "
+        "画像だけでは判定できません。なし・不明でも片方向走査とは断定できません。");
     if(e.contains("shift_pixels")&&e.at("shift_pixels").is_number()){
         const auto a=e.value("band_range_pixels",Json::array());
         ImGui::Text(scanText("Odd/even %.3f px","奇数/偶数行 %.3f px"),e.at("shift_pixels").get<double>());
@@ -73,23 +79,28 @@ inline void drawScanValues(const nlohmann::json& e){
             "画像上の奇数・偶数行のずれ（画素）を確かに推定できませんでした。記録のメタデータや明示的な指定から走査形状を決めることはできます。");
     }
     ImGui::TextWrapped(scanText("Source: %s","出どころ: %s"),scanOrigin(e.value("choice_source",std::string("off"))));
-    scanTip("Origin of the selected scan geometry/correction choice: recording metadata, an image-derived automatic proposal, a saved recording choice in _cached, user settings/calibration, or Off.",
-        "選択した走査形状・補正の出どころです。記録メタデータ、画像からの自動判定、_cached に保存した記録ごとの選択、ユーザー指定・校正、またはオフです。");
+    scanTip("Where the scan geometry and correction come from: the recording's metadata, an automatic proposal from "
+        "the image, a saved choice, your settings, or Off.",
+        "走査形状と補正の出どころ: 記録メタデータ、画像からの自動判定、保存した選択、ユーザー設定、またはオフ。");
     const auto g=e.value("resolved_geometry",Json::object());
     if(g.is_object()&&!g.empty()){
         const bool bidi=g.value("bidirectional",false);
         if(bidi)ImGui::Text("%s",scanText("Geometry: bidirectional","形状: 往復"));
         else ImGui::TextWrapped("%s",metadata?scanText("Geometry: no supported bidirectional scan","形状: 往復補正なし")
             :scanText("Geometry: no bidirectional assumption","形状: 往復の仮定なし"));
-        scanTip("Scan geometry used by correction: bidirectional means increasing-x and decreasing-x rows alternate. No bidirectional assumption means the alternating-row correction model is not used; it does not establish the hardware's true direction.",
-            "補正に用いる走査形状です。往復は x が増える走査線と減る走査線が交互に並ぶモデルです。往復の仮定なしはこの補正モデルを使わないという意味で、装置が片方向であると断定するものではありません。");
+        scanTip("Bidirectional: rows alternate between increasing and decreasing x. No bidirectional assumption: the "
+            "alternating-row correction is not used; the true direction is unknown.",
+            "往復: x が増える走査線と減る走査線が交互に並ぶモデルです。往復の仮定なし: この補正を使いません "
+            "(装置が片方向と断定するものではありません)。");
         if(bidi){
             const auto forward=g.value("forward_parity",Json(nullptr));
             if(forward.is_number_integer()){
                 ImGui::Text(scanText("Forward: %s (0-based)","往路: %s (0 始まり)"),
                     forward==0?scanText("even rows","偶数行"):scanText("odd rows","奇数行"));
-                scanTip("Rows acquired in the increasing-x (forward) direction in an even physical scan frame, counting rows from 0. With an odd number of physical lines per frame the parity flips in the next physical frame.",
-                    "偶数番目の物理走査フレームで x が増える方向（往路）に走査した行です。行番号は 0 始まりです。1 フレームの物理走査線数が奇数なら次の物理フレームでは偶奇が反転します。");
+                scanTip("The rows scanned in the increasing-x direction in an even scan frame (rows from 0). With an odd number "
+                    "of lines per frame the parity flips each frame.",
+                    "偶数番目の走査フレームで x が増える方向に走査した行です (行番号は 0 始まり)。1 "
+            "フレームの走査線数が奇数なら、フレームごとに偶奇が反転します。");
             }
             const auto fill=g.value("fill_time",Json(nullptr)),range=g.value("fill_interval",Json(nullptr));
             if(fill.is_number()){
@@ -109,8 +120,10 @@ inline void drawScanValues(const nlohmann::json& e){
             }else {ImGui::TextDisabled("%s",scanText("Fill: unavailable / custom dwell","fill: 不明・個別の滞在時間"));scanFillTip();}
         }
         ImGui::Text(scanText("Interpolation kernel: %s","補間核: %s"),g.value("kernel",std::string("short")).c_str());
-        scanTip("Interpolation for scan phase correction. Short uses a local 6-tap Lanczos-3 phase-only kernel; Long uses a longer bounded FIR. When an independently identified response tail τ > 0 is corrected, the general FIR is used even with Short.",
-            "走査位相補正の補間方法です。Short は位相のみ補正する局所 6 タップ Lanczos-3、Long は長い有界 FIR を使います。独立に同定できた応答の尾 τ > 0 も補正する場合は Short 指定でも一般の FIR を使います。");
+        scanTip("Interpolation of the scan phase correction. Short: a local 6-tap Lanczos-3. Long: a longer FIR. When a "
+            "response tail τ > 0 is corrected, the FIR is used.",
+            "走査位相補正の補間方法です。Short: 局所 6 タップの Lanczos-3。Long: 長い FIR。応答の尾 τ > 0 "
+            "も補正する場合は FIR を使います。");
     }
     bool any=false;
     for(const auto& c:e.value("corrections",Json::array())){
@@ -120,12 +133,16 @@ inline void drawScanValues(const nlohmann::json& e){
             const auto interval=c.value("interval95",Json(nullptr));
             ImGui::Text(scanText("P%d C%d: Δ %.3f, τ %.3f","P%d C%d: Δ %.3f, τ %.3f"),p+1,l+1,
                 c.at("phase_or_delay").get<double>(),c.value("tau",0.));
-            scanTip("P/C are the one-based path and AD lane numbers. Δ is the signed timing offset along the scan, and τ is the first-order response time constant (e.g. PMT/amplifier tail), both in central-pixel dwell times. If only effective phase Δ+τ is identifiable, that phase is displayed as Δ, τ=0, and only phase is corrected; zero does not prove a physically zero tail.",
-                "P/C は 1 始まりの path と AD lane です。Δ は走査方向の符号付き時間ずれ、τ は PMT・増幅器などの一次応答の尾の時定数です。単位はともに中央画素の滞在時間です。実効位相 Δ+τ だけ同定できる場合、Δ 欄にその値、τ=0 と表示し位相だけを補正します。物理的な尾がゼロとは断定できません。");
+            scanTip("P/C: path and AD lane (from 1). Δ: timing offset along the scan; τ: response time constant, both in "
+                "pixel dwell times. τ = 0 can mean only Δ+τ was identifiable.",
+                "P/C: path と AD lane (1 始まり)。Δ: 走査方向の時間ずれ、τ: 応答の時定数 (単位は画素の滞在時間)。τ = 0 "
+            "は Δ+τ だけ同定できた場合もあります。");
             if(interval.is_array()&&interval.size()==2&&interval[0].is_number()&&interval[1].is_number()){
                 ImGui::TextDisabled("  Δ [%.3f, %.3f]",interval[0].get<double>(),interval[1].get<double>());
-                scanTip("Approximate block-based 95% uncertainty interval from the directional phase fit (effective phase when phase-only, joint Δ otherwise), in central-pixel dwell times. Not a calibrated instrument confidence interval.",
-                    "方向別位相の推定からブロック単位で求めた近似 95% 不確かさの区間です。位相のみの場合は実効位相、分離時は joint Δ の区間で、単位は中央画素の滞在時間です。装置の計測による校正済みの信頼区間ではありません。");
+                scanTip("Approximate 95% uncertainty interval of the phase fit, in pixel dwell times. Not a calibrated "
+                    "instrument confidence interval.",
+                    "位相の推定の近似 95% 不確かさ区間です "
+            "(単位は画素の滞在時間)。装置の計測による校正済みの信頼区間ではありません。");
             }
         }else {
             ImGui::TextDisabled(scanText("P%d C%d: no correction","P%d C%d: 補正しない"),p+1,l+1);

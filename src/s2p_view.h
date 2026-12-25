@@ -33,6 +33,48 @@ inline int advanceMovieFrame(int frame, int count, double fps, double now, doubl
     return int((int64_t(frame) + int64_t(std::fmod(steps, double(count)))) % count);
 }
 
+// A seek changes the playhead without changing Play/Pause or the user's rate.
+// During playback the reader may trail the clock. After a seek, wait for the
+// exact requested frame and start a fresh interval when it reaches the screen.
+struct MoviePlayback {
+    int frame = 0;  // request to the reader, which may be ahead of the displayed frame
+    bool playing = false;
+    double last = -1;
+
+    void stop() {
+        playing = waiting = dragging = false;
+        displayed = -1;
+        last = -1;
+    }
+    int shown() const { return displayed < 0 ? frame : displayed; }
+    int sliderFrame() const { return waiting || dragging ? frame : shown(); }
+    void toggle(double now) {
+        playing = !playing;
+        if (!playing && !waiting) frame = shown();
+        last = now;
+    }
+    void advance(int count, double fps, double now) {
+        if (playing && !waiting && !dragging) frame = advanceMovieFrame(frame, count, fps, now, last);
+    }
+    void seek(int target) {
+        frame = target;
+        waiting = true;
+    }
+    void holdSlider(bool held, double now) {
+        if (dragging && !held) last = now;
+        dragging = held;
+    }
+    bool accept(int delivered, double now) {
+        if (delivered < 0 || (delivered != frame && (waiting || dragging || !playing))) return false;
+        if (waiting) last = now, waiting = false;
+        displayed = delivered;
+        return true;
+    }
+private:
+    bool waiting = false, dragging = false;
+    int displayed = -1;
+};
+
 // One reader per Movie worker. Keep overlapping frames so advancing by one
 // frame costs only one source read, even with the longest display average.
 class MovieFrameReader {
@@ -80,18 +122,31 @@ struct Info {
     std::string name, label;           // the recording's name and its label as the view lists it
     std::filesystem::path folder;      // where it is (the default output: <folder>\<outName>)
     // The default output's folder name: neo2p (suite2pf before 2026-11-30); for an ND2 (many in one folder) neo2p_<name>, and a split by Planes by
-    // frame adds _planes_by_frame_<n> (one split's planes are not another's).
+    // frame adds _planes_by_frame_<n> (one split's planes are not another's), a recording whose pages are taken otherwise
+    // than before 2026-12-22 _slices_<n> (Recording::pageOrder: an earlier result's planes are not these).
     std::string outName = "neo2p";
     int W = 0, H = 0, T = 0, Z = 0;
     double fs = 0;
     std::string fsFrom;
+    std::string ratesDiffer;  // a session whose recordings' frame rates are not within 1 %: which (fs is 0: to be given for Run)
+    std::string rateNames[2];  // its first recording and the first that differs from it, and their rates (the window's words)
+    double rates[2] = {0, 0};
+    std::string ratesFrom[2];  // where those come from, if not from the same place
     std::vector<s2p::PlaneSpec> planes;  // every path x AD channel (crops not known yet)
     bool motionFile = false;           // _cached\<name>_motion.json there for this recording (a session: its own file)
     double umPerPxX = 1, umPerPxY = 1;
     bool scaleKnown = false;  // the recording gives its pixel size (else 1 x 1)
+    bool scaleGiven = false;  // by hand, in the main window
+    double objectiveResolution = 0;  // Recording::objectiveResolution
+    bool timeGatedChannels = false;  // Recording::timeGatedChannels
     std::vector<int> framesPerFile;    // a session's: each recording's frames (one recording: empty)
+    std::vector<std::string> pageOrders;  // each recording's Recording::pageOrder
 };
 bool inspect(const std::filesystem::path& path, Info& info, std::string& err);
+// The window's "Each channel as a plane": on, every channel of every path detected and extracted as a
+// plane; off, the first channel and its own delayed copy. On opening it is Info::timeGatedChannels (channels that are one
+// input split by time are usually other depths). Not the motion correction: a path's channels are registered together.
+std::vector<char> channelPlanes(const Info& info, bool everyChannel);
 
 // A session ("choose recordings of one folder, join them, and extract them as one session", as suite2p reads a
 // folder): recordings joined in time into one movie, motion-corrected against one reference, one set of ROIs; ops.json
@@ -120,9 +175,12 @@ std::vector<std::filesystem::path> sessionResultsWith(const std::filesystem::pat
 // The recordings kept open for sessions (memberOf) other than these are let go (their files, and what they hold of them
 // in memory); the window calls it when the recordings ticked change.
 void keepOnlyMembers(const std::vector<std::filesystem::path>& paths);
-// (frames: each recording's frames as the session has them; given, a result with other counts is not it)
+// Whether the run that made this plane (its ops.json) took its recordings' pages as they are taken now (orders:
+// Info::pageOrders). A run that kept no order read them as before 2026-12-22. suite2p's own results: true.
+bool samePageOrders(const std::filesystem::path& results, const nlohmann::json& ops, const std::vector<std::string>& orders);
+// (frames, orders: each recording's frames and pageOrder as the session has them; given, a result with others is not it)
 std::filesystem::path sessionResultOf(const std::filesystem::path& dir, const std::vector<std::filesystem::path>& members,
-                                      const std::vector<int>& frames = {});
+                                      const std::vector<int>& frames = {}, const std::vector<std::string>& orders = {});
 // A session result's time axis (frame / fs, its first frame 0; "post-process the joined recordings too"): each
 // recording's file, frames and start [s] (events: none in neo2p, which
 // does not read the acquisition's events.log; kept for the files' layout). False: not a session.
@@ -133,6 +191,7 @@ struct SessionAxis {
     std::vector<std::pair<double, double>> events;
 };
 bool sessionAxis(const std::filesystem::path& results, double fs, SessionAxis& out);
+bool sessionAxisForOps(const nlohmann::json& ops, double fs, SessionAxis& out);
 
 // The recording opened and its motion correction ready (loaded or measured, the measurement kept in _cached as the
 // view keeps it): src serves the corrected frames (and keeps the recording open while it lives); xbin 2: each pair of columns
@@ -180,6 +239,8 @@ bool loadResults(const std::filesystem::path& results, std::vector<LoadedPlane>&
 // already exists (directory or file) is followed by _1, _2, ... .
 bool createPostExportDirectory(const std::filesystem::path& results, const std::string& stamp,
                                std::filesystem::path& dir, std::string& err);
+bool reservePostExport(const std::filesystem::path& parent, const std::string& stamp,
+                       std::filesystem::path& dir, std::string& err);
 // traces.npy (rows x T float32) + rows.csv (row, plane, plane_name, roi, cell, n, cluster, dff_floor, type) when npy, traces.csv (time [s]
 // and a column per row) when csv.
 bool writePostTable(const std::filesystem::path& dir, const s2p::post::Table& t, const std::vector<LoadedPlane>& planes, double fs,

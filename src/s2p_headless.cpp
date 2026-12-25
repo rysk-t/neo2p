@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "npy.h"
+#include "post_run.h"
 #include "roi_wand.h"
 #include "s2p_post.h"
 #include "s2p_select.h"
@@ -105,8 +106,12 @@ bool loadResults(const fs::path& results, std::vector<LoadedPlane>& planes, std:
 }
 
 bool createPostExportDirectory(const fs::path& results,const std::string& stamp,fs::path& dir,std::string& err){
+    return reservePostExport(results/"post",stamp,dir,err);
+}
+
+bool reservePostExport(const fs::path& folder,const std::string& stamp,fs::path& dir,std::string& err){
     dir.clear();err.clear();
-    const auto parent=neo2p::ioPath(results/"post",64);
+    const auto parent=neo2p::ioPath(folder,64);
     std::error_code ec;fs::create_directories(parent,ec);
     if(ec)return err="Cannot create: "+parent.u8string(),false;
     // Only the creator owns a timestamp directory. A successful exists
@@ -214,16 +219,26 @@ int fail(const fs::path& out, const std::string& err) {
 int postHeadless(const fs::path& path, const fs::path& specFile, const fs::path& out, bool readOnly) {
     fs::path results, folder;
     std::string name, err;
-    if (!resolveResults(path, results, folder, name, err, !readOnly)) return fail(out, err);
+    json spec = json::object();
+    if (!specFile.empty() && !readJson(specFile, spec, err)) return fail(out, err);
+    if (!resolveResults(path, results, folder, name, err, !readOnly && postOutput(path) == path)) return fail(out, err);
     std::vector<LoadedPlane> planes;
-    // any plane that cannot be read fails the table (the window shows the rest; here a plane would go missing unseen)
-    if (!loadResults(results, planes, err) || !err.empty()) return fail(out, err);
+    const bool replay = savedPostRun(spec, results);
+    if (replay) {
+        // A partial rerun may have left unrelated planes in the very same folder.
+        const auto dir = neo2p::normalizedLogicalPath(results);
+        std::string note;
+        const auto runs = postRuns(postOutput(dir), note);
+        const auto run = std::find_if(runs.begin(), runs.end(), [&](const PostRun& r) {
+            return samePostPath(r.results, dir) && r.matches(spec);
+        });
+        if (run == runs.end()) return fail(out, "Saved run changed or missing: " + dir.u8string() + "\n" + note);
+        if (!run->load(planes, err)) return fail(out, err);
+    } else if (!loadResults(results, planes, err) || !err.empty()) return fail(out, err);
     s2p::post::Options o;
     s2p::post::Selection s;
     const json& ops = planes[0].d.ops;  // the extraction's own neuropil coefficient and maximin as defaults
     o.neucoeff = ops.value("neucoeff", 0.7), o.winS = ops.value("win_baseline", 60.0), o.sigFrames = ops.value("sig_baseline", 10.0);
-    json spec = json::object();
-    if (!specFile.empty() && !readJson(specFile, spec, err)) return fail(out, err);
     if (!s2p::post::fromJson(spec, o, s, err)) return fail(out, err);
     if (s.plane >= int(planes.size())) return fail(out, "plane index out of range");
     o.fs = planes[0].d.fs > 0 ? planes[0].d.fs : 1.0;
@@ -235,8 +250,9 @@ int postHeadless(const fs::path& path, const fs::path& specFile, const fs::path&
     if (ec) return fail(out, "cannot make " + out.u8string());
     if (!writePostTable(out, t, planes, o.fs, true, spec.value("csv", false), err)) return fail(out, err);
     SessionAxis axis;
-    const bool session = sessionAxis(results, o.fs, axis);  // a session: every recording's events on the joined axis
-    const json settings = postSettings(o, s, t, planes, axis.events, results, session ? &axis : nullptr);
+    const bool session = sessionAxisForOps(ops, o.fs, axis);
+    json settings = postSettings(o, s, t, planes, axis.events, results, session ? &axis : nullptr);
+    if (replay) settings["run_id"] = spec["run_id"];
     {  // (checked: one left from an earlier table would be read with this table's traces)
         std::ofstream f(out / "settings.json", std::ios::binary);
         f << settings.dump(2) << "\n";

@@ -26,9 +26,9 @@ The tests compare this page with the package and the package with the program (`
 | Setting | Option | Value | Meaning [default] |
 |---|---|---|---|
 | `preset` | `--preset` | `"rcamp3"`, `"jgcamp7f"` | An indicator's settings, applied before every other setting. `rcamp3`: `tau` 1.5, `xbin` 2, `diameter` 10, `spatial_scale` 1, `threshold` 0.5, `high_pass` 50, `denoise` on, `margins` 20, 4, 16, 16. `jgcamp7f`: `tau` 0.7, `diameter` 10. [none] |
-| `tau` | `--tau` | seconds | The decay time for deconvolution and for automatic binning outside neoSoma CNN. [1] |
-| `fs` | `--fs` | Hz | The frame rate. [from the recording; a TIFF that does not say needs it] |
-| `diameter` | `--diameter` | px, 2 to 200 | The cells' diameter. For neoSoma this is the outer diameter. For neoSoma CNN it affects ROI statistics only. [12] |
+| `tau` | `--tau` | seconds | The decay time for deconvolution and for automatic binning outside the two CNNs. [1] |
+| `fs` | `--fs` | Hz | The frame rate. [from the recording (ScanImage TIFFs too); another TIFF needs it] |
+| `diameter` | `--diameter` | px, 2 to 200 | The cells' diameter. For neoSoma this is the outer diameter. For either CNN it affects ROI statistics only, unless `cnn_match_diameter` is on. [12] |
 | `auto` | `--auto` | `True` | The cells' size is estimated from the mean image, and `diameter`, `spatial_scale` and `min_size` are set from it. [off] |
 | `threads` | `--threads` | count | Worker threads. [0: one per logical processor] |
 
@@ -97,16 +97,23 @@ Optional and off by default: a run without these settings leaves the scan geomet
 | Setting | Option | Value | Meaning [default] |
 |---|---|---|---|
 | `cells` | `--no-cells` | `False` | `False` stops after the summary images: no detection, traces or labels. [`True`] |
-| `detector` | `--detector` | `"neosoma"`, `"neosoma-cnn"`, `"suite2p"`, `"lccd"`, `"hybrid"` | The detector. `hybrid` adds LCCD's ROIs that do not overlap to suite2p's. [neosoma] |
-| `cnn_device` | `--cnn-device` | `"auto"`, `"cpu"`, `"gpu"` | Only for neoSoma CNN (Beta). Auto tries an OpenCL GPU and falls back to CPU. GPU requires a compatible driver. [auto] |
-| `cnn_wand` | `--cnn-wand`, `--no-cnn-wand` | bool | Refine near-circular CNN masks before extraction. [True] |
+| `detector` | `--detector` | `"neosoma"`, `"neosoma-cnn"`, `"neosoma-residual-cnn"`, `"suite2p"`, `"lccd"`, `"cellpose-sam"`, `"max-cellpose-sam"`, `"suite2p-cellpose-sam"` | `"neosoma"` selects the default neoSoma detector. `"neosoma-cnn"` selects the bundled neoSoma CNN 1.0 Light. `"neosoma-residual-cnn"` selects native neoSoma CNN 1.0 Max. `"cellpose-sam"` selects Cellpose-SAM alone; `"max-cellpose-sam"` keeps neoSoma CNN 1.0 Max's ROIs and adds the masks of Cellpose-SAM that are not the same cells; `"suite2p-cellpose-sam"` does the same after Suite2p ([docs/cellpose-sam.md](../../docs/cellpose-sam.md)). The retired `"hybrid"` (Suite2p's ROIs, then LCCD's that do not overlap) still runs for earlier scripts and is never turned into another detector. [neosoma] |
+| `cnn_device` | `--cnn-device` | `"auto"`, `"cpu"`, `"gpu"` | Light defaults to auto and Max to CPU. GPU requires OpenCL. Only auto allows CPU fallback. Max accelerates the encoder on GPU. |
+| `cnn_weights` | `--cnn-weights` | path | Max only: a converted `.n2pm` file. [the built-in weights] |
+| `cnn_weights_sha256` | `--cnn-weights-sha256` | 64 hex digits | Optional expected SHA-256 of the native Max weights. A mismatch stops the run. |
+| `max_model` | `--max-model` | `"max-1.0"`, `"max-1.0n"`, `"max-1.1ribo-beta"` | Max only (alone or with Cellpose-SAM): the model. `max-1.0n` has the same network with weights trained with added noise (built-in weights only). `max-1.1ribo-beta` is experimental and takes no `cnn_match_diameter`. See [the models](../../docs/neosoma-max-models.md). [`"max-1.0"`] |
+| `cnn_wand` | `--cnn-wand`, `--no-cnn-wand` | bool | Refine near-circular neoSoma CNN 1.0 Light masks before extraction. [True] |
+| `cnn_match_diameter` | `--cnn-match-diameter`, `--no-cnn-match-diameter` | bool | Either CNN: resample the bins so that `diameter` becomes the 12 px reference diameter (the product default), for cells much smaller (coarse imaging) or larger than that. Factor 12 / `diameter`, limited to 0.5 to 3; within 5% of 1 (about 11.43 to 12.63 px) nothing changes. Masks return to the original pixels and `ops["cnn_match"]` records the factor and grids. At the default `diameter` of 12 nothing changes. Not with `auto`. [False] |
+| `cellpose_image` | `--cellpose-image` | `"mean"`, `"enhanced"`, `"max"` | With Cellpose-SAM: the image it reads, computed from the detection's bins: the mean image, Suite2p's enhanced mean image, or the maximum projection (`"max"` here is that projection, not the detector neoSoma CNN 1.0 Max). [mean] |
+| `cellpose_model` | `--cellpose-model` | path | With Cellpose-SAM: a copy of the official model file `cpsam_v2` on this PC, used after its size and SHA-256 are checked. [the downloaded copy in the user's folder] |
+| `cellpose_download` | `--cellpose-download` | `"yes"`, `"no"` | With Cellpose-SAM: whether the model file (1.23 GB) may be downloaded when it is not on the PC. With `"no"` the run stops and says where to put the file. A download is not asked for: it is printed when it starts, with its terms (see NOTICE.md), whatever `verbose` is. [yes] |
 | `nbins` | `--nbins` | count | At most this many bins for the detection. [5000] |
-| `bin` | `--bin` | frames | Frames per bin. By default neoSoma CNN targets one second and needs at least two bins. Other detectors target `tau` × `fs`. Both respect `nbins`. |
+| `bin` | `--bin` | frames | Light targets one second (minimum two bins). Max fixes the width to the nearest whole number of frames in one second and needs at least 32 bins. Leave this unset for Max. Other detectors target `tau` × `fs`. `nbins` limits the count. |
 | `threshold` | `--threshold` | 0.01 to 100 | suite2p's `threshold_scaling`: higher finds fewer ROIs. [1] |
 | `spatial_scale` | `--spatial-scale` | 0 to 4 | suite2p's spatial scale; 0 estimates it. [0] |
 | `high_pass` | `--high-pass` | bins | The window of the detection's high-pass along time. [100] |
 | `denoise` | `--denoise`, `--no-denoise` | `True`, `False` | suite2p's PCA denoising before the detection (suite2p, and hybrid's suite2p pass). `False` is passed as `--no-denoise`, which turns a preset's off. [off] |
-| `margins` | `--margins` | `(top, bottom, left, right)` px | Borders left out of the detection. [0, 0, 0, 0] |
+| `margins` | `--margins` | `(top, bottom, left, right)` px, or `"auto"` | Borders left out of the detection. The largest shift of the motion correction is used where it is more. `"auto"`: worked out for each plane from the motion correction, by the rules of suite2p's `compute_crop` (the GUI's default). `ops["margins"]` keeps the px used. neoSoma CNN 1.0 Max also leaves out the pixels at the edge that have a value in fewer than 75% of the one-second bins (`ops["detect_missing"]`). [0, 0, 0, 0] |
 | `detect_area` | `--detect-area` | a polygon `[(x, y), ...]`, or a list of polygons | ROIs are looked for inside it only. Corners as fractions (0 to 1) of the image; several polygons: their union. [the whole image] |
 | `max_iterations` | `--max-iterations` | count | The limit of ROIs (suite2p 1.x's `max_ROIs`, not a count of iterations). [20000] |
 | `connected` | `--connected` | `True` | Each ROI is cut to the part connected to its strongest pixel. [off] |
@@ -114,10 +121,10 @@ Optional and off by default: a run without these settings leaves the scan geomet
 | `soma_polarity` | `--soma-polarity` | `"auto"`, `"bright"`, `"dark"`, `"both"` | Which somata neoSoma looks for: bright and active ones, dark ones with a bright ring, or both. `auto`: the bright ones unless dark rings dominate, then only the dark ones (a field with vessels and shadows can lose most of its cells). Only with neoSoma. [both] |
 | `soma_wand` | `--soma-wand`, `--no-soma-wand` | bool | Refine near-circular neoSoma masks before scoring and extraction. [True] |
 | `soma_wand_grow` | `--soma-wand-grow` | bool | Let neoSoma's Wand add pixels when the images support a wider contour. Requires `soma_wand`. [False] |
-| `soma_multiscale` | `--soma-multiscale`, `--no-soma-multiscale` | bool | Search ±15% around the reference diameter for both neoSoma detectors. Extra candidates have `soma_diameter_offset_pct` in `stat.json` and start with label 0 after extraction. [True] |
+| `soma_multiscale` | `--soma-multiscale`, `--no-soma-multiscale` | bool | Search ±15% around the reference diameter for neoSoma and neoSoma CNN 1.0 Light. Extra candidates have `soma_diameter_offset_pct` in `stat.json` and start with label 0 after extraction. [True] |
 | `lccd_threshold` | `--lccd-threshold` | above 0 | LCCD's candidate threshold. [3.5] |
 | `min_size` | `--min-size` | µm | ROIs smaller across than this are labelled not cells. [0: none] |
-| `optimize` | `--optimize` | `True` | Search detection settings on one plane. Unavailable for neoSoma CNN. [off] |
+| `optimize` | `--optimize` | `True` | Search detection settings on one plane. Unavailable for both CNNs. [off] |
 | `optimize_trials` | `--optimize-trials` | count | At most this many trials. [0: all] |
 | `optimize_bins` | `--optimize-bins` | 0, or 2 or more | At most this many bins are searched. [1000; 0: all] |
 
@@ -131,20 +138,30 @@ Optional and off by default: a run without these settings leaves the scan geomet
 
 | Setting | Option | Value | Meaning [default] |
 |---|---|---|---|
-| `classifier` | `--classifier` | a classifier `.json`, `"builtin:suite2p"`, `"builtin:neosoma"`, `"builtin:neosoma-cnn"` | The two neoSoma classifiers require scores from their matching detector. The CNN classifier is off by default. Enabling it on a CNN run adds candidates and uses their traces to score them after extraction. This requires a new detection with `cells=True` and no `rois`. The initial cutoff is 0.30. [neoSoma uses `builtin:neosoma`. The remaining detectors and `rois` use `neo2p_classifier.json`, `rcamp3_classifier.json` or `s2p_classifier.json` beside the program, then in `~/.neo2p`, then `builtin:suite2p`] |
+| `classifier` | `--classifier` | a classifier `.json`, `"builtin:suite2p"`, `"builtin:neosoma"`, `"builtin:neosoma-cnn"` | The two neoSoma classifiers require scores from their matching detector. The neoSoma CNN 1.0 Light classifier (`builtin:neosoma-cnn`) is off by default. Enabling it adds candidates and uses their traces to score them after extraction. This requires a new detection with `cells=True` and no `rois`. The initial cutoff is 0.30. [neoSoma uses `builtin:neosoma`. Both CNNs default to off. The remaining detectors and `rois` use `neo2p_classifier.json`, `rcamp3_classifier.json` or `s2p_classifier.json` beside the program, then in `~/.neo2p`, then `builtin:suite2p`] |
 
 ## The options of the other functions
 
-`neo2p.detect()` (`neo2p --detect`):
+For **neoSoma CNN 1.0 Max**, set `detector="neosoma-residual-cnn"`. Only standalone `neo2p.detect()` has a `cnn_backend` option. Without `cnn_weights` it defaults to `"native"`, the executable with its built-in weights. With `cnn_weights` it defaults to the existing `"torch"` comparison, so select `"native"` for a `.n2pm` file. Both accept `image`, `crop` and `threads`. See the [one-second input and examples](../README.md#neosoma-cnn-10-max).
+
+`neo2p.detect()` forwards the following options to the native `neo2p --detect` command.
 
 | Option | Value | Meaning [default] |
 |---|---|---|
 | `image` | `(Ly, Lx)` | The size of the whole image, when the movie is a crop of it. |
 | `crop` | `(y0, x0)` | Where the crop begins in the whole image. |
-| `detector` | `"neosoma"`, `"neosoma-cnn"`, `"suite2p"` | The detector. [neosoma] |
-| `cnn_device` | `"auto"`, `"cpu"`, `"gpu"` | For neoSoma CNN. See the run setting above. [auto] |
-| `cnn_wand` | bool | Apply Magic wand to near-circular CNN masks. [True] |
+| `detector` | `"neosoma"`, `"neosoma-cnn"`, `"neosoma-residual-cnn"`, `"suite2p"`, `"cellpose-sam"`, `"max-cellpose-sam"`, `"suite2p-cellpose-sam"` | `"neosoma"` selects the default neoSoma detector. `"neosoma-cnn"` selects the bundled neoSoma CNN 1.0 Light. Max is described above; the three with Cellpose-SAM are as a run's. [neosoma] |
+| `cnn_device` | `"auto"`, `"cpu"`, `"gpu"`, `"cuda"` | As for a run. The PyTorch comparison supports only CPU (default) or explicit CUDA without fallback. |
+| `cnn_weights` | path | For Max, a `.n2pm` file for native execution [the built-in weights] or a trusted PyTorch state dict, which the comparison requires. |
+| `cnn_weights_sha256` | 64 hex digits | Optional expected SHA-256 of the native Max weights. |
+| `max_model` | `"max-1.0"`, `"max-1.0n"`, `"max-1.1ribo-beta"` | As for a run. The last two are native only. [`"max-1.0"`] |
+| `cnn_diagnostics` | bool | With Max and `out`, also save feature planes and intermediate arrays. [False] |
+| `cnn_wand` | bool | Apply Magic wand to near-circular neoSoma CNN 1.0 Light masks. [True] |
+| `cnn_match_diameter` | bool | As a run's (either CNN, with `diameter`). The PyTorch comparison refuses more than 2 GiB of resampled bins. [False] |
 | `cnn_extra_candidates` | bool | Keep about 1.5 times as many candidates for `extract(..., classifier="builtin:neosoma-cnn")`. [False] |
+| `cellpose_image` | `"mean"`, `"enhanced"`, `"max"` | With Cellpose-SAM: the image it reads, computed from the detection's bins: the mean image, Suite2p's enhanced mean image, or the maximum projection (`"max"` here is that projection, not the detector neoSoma CNN 1.0 Max). [mean] |
+| `cellpose_model` | path | With Cellpose-SAM: a copy of the official model file `cpsam_v2` on this PC, used after its size and SHA-256 are checked. [the downloaded copy in the user's folder] |
+| `cellpose_download` | `"yes"`, `"no"` | With Cellpose-SAM: whether the model file (1.23 GB) may be downloaded when it is not on the PC. With `"no"` the run stops and says where to put the file. A download is not asked for: it is printed when it starts, with its terms (see NOTICE.md), whatever `verbose` is. [yes] |
 | `diameter` | px | As a run's. [12] |
 | `spatial_scale` | 0 to 4 | As a run's. [0] |
 | `threshold` | 0.01 to 100 | As a run's. [1] |
@@ -154,7 +171,7 @@ Optional and off by default: a run without these settings leaves the scan geomet
 | `soma_polarity` | as a run's | As a run's. [both] |
 | `soma_wand` | bool | Refine near-circular neoSoma masks before scoring and extraction. [True] |
 | `soma_wand_grow` | bool | Let neoSoma's Wand add pixels when the images support a wider contour. Requires `soma_wand`. [False] |
-| `soma_multiscale` | bool | Search ±15% around the reference diameter for both neoSoma detectors. Extra candidates have `soma_diameter_offset_pct` in `stat.json` and start with label 0 after extraction. [True] |
+| `soma_multiscale` | bool | Search ±15% around the reference diameter for neoSoma and neoSoma CNN 1.0 Light. Extra candidates have `soma_diameter_offset_pct` in `stat.json` and start with label 0 after extraction. [True] |
 | `threads` | count | Worker threads. [all] |
 
 `neo2p.extract()` (`neo2p --extract`):
@@ -164,7 +181,7 @@ Optional and off by default: a run without these settings leaves the scan geomet
 | `fs` | Hz | The frame rate. Needed. |
 | `tau` | seconds | The indicator's decay time. Needed. |
 | `image` | `(Ly, Lx)` | The image's size, for a raw int16 movie without an `ops.json` beside it. |
-| `classifier` | as a run's | Without it there is no `iscell`. For `builtin:neosoma-cnn` pass ROIs with `cnn_score` from `detect` or `stat.json`. |
+| `classifier` | as a run's | Without it there is no `iscell`. For `builtin:neosoma-cnn` pass ROIs with neoSoma CNN 1.0 Light scores (`cnn_score`) from `detect` or `stat.json`. |
 | `valid` | a vector of 0 / 1, one a frame | The frames to use. |
 | `threads` | count | Worker threads. [all] |
 

@@ -574,8 +574,10 @@ bool exportDeepCadPreview(const PreviewRequest& q,const PreviewResult& a,const f
 json recordingIdentity(const Recording& r){
     json files=json::array();for(const auto& p:r.dataFiles())files.push_back(fileIdentity(p));
     json configs=json::array();for(const auto& p:r.parts)if(!p.config.empty())configs.push_back(fileIdentity(p.config));
-    return {{"files",files},{"configs",configs},{"width",r.W},{"height",r.H},{"frames",r.T},{"z",r.Z},{"channels",r.C},{"paths",r.planes},{"lanes",r.adCh},
+    json id={{"files",files},{"configs",configs},{"width",r.W},{"height",r.H},{"frames",r.T},{"z",r.Z},{"channels",r.C},{"paths",r.planes},{"lanes",r.adCh},
         {"ad_zero",r.cfg.adZero},{"value_shift",r.valueShift},{"frames_per_cycle",r.framesPerCycle},{"metadata_fingerprint",fingerprint({{"session",r.session},{"gaps",r.gapMask},{"channels",r.chNo},{"steps",r.cfg.step}})}};
+    if(!r.pageOrder.empty())id["page_order"]=r.pageOrder;  // (only then: the identities kept before stay the same)
+    return id;
 }
 json previewPresetIdentity(const std::vector<neo2p::Member>& members){
     if(members.size()==1)return recordingIdentity(*members.front().r);

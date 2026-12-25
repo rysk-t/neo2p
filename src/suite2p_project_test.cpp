@@ -359,6 +359,44 @@ void playback() {
     require(s2pview::advanceMovieFrame(0, 1, 120., 201., last) == 0, "single-frame playback");
     require(s2pview::advanceMovieFrame(2, 100, 240., 201.25, last) == 62, "240 fps playback");
 
+    s2pview::MoviePlayback play;
+    play.playing = true;
+    play.advance(100, 20, 0);
+    play.seek(40);
+    play.advance(100, 20, 1);
+    require(play.playing && play.frame == 40 && !play.accept(19, 1), "seek accepted a late pre-seek frame");
+    play.seek(90);
+    require(!play.accept(40, 2) && play.accept(90, 3), "consecutive seeks did not wait for the latest frame");
+    play.advance(100, 20, 3.04);
+    require(play.frame == 90, "seek reused time before the requested frame arrived");
+    play.advance(100, 20, 3.55);
+    require(play.frame == 1, "playback speed or wraparound changed after seek");
+    require(play.accept(0, 3.55) && play.shown() == 0 && play.sliderFrame() == 0, "cursor led the displayed image");
+    play.toggle(3.55);
+    require(!play.playing && play.frame == 0 && !play.accept(1, 3.56), "pause advanced to a queued frame");
+    play.toggle(3.6);
+    play.holdSlider(true, 4);
+    play.seek(25);
+    require(play.accept(25, 4.1), "slider target rejected");
+    play.advance(100, 20, 5);
+    require(play.frame == 25, "clock ran while dragging");
+    play.holdSlider(false, 5);
+    play.advance(100, 20, 5.1);
+    require(play.playing && play.frame == 27, "slider release did not resume at the original rate");
+    play.seek(61);
+    play.toggle(5.2);  // manual pause while the seek is in flight
+    require(play.accept(61, 6) && !play.playing, "seek overrode a manual pause");
+    play.seek(70);
+    require(play.accept(70, 7), "paused seek failed");
+    play.advance(100, 20, 8);
+    require(!play.playing && play.frame == 70 && !play.accept(71, 8), "a paused seek started playback");
+    play.seek(30);
+    play.stop();
+    play.playing = true;
+    play.advance(100, 20, 20);
+    play.advance(100, 20, 20.1);
+    require(play.frame == 32, "a stopped movie kept a pending seek");
+
     s2p::Source src;
     src.W=3;src.H=1;src.T=9;src.framesPerFile={6,3};
     int reads=0;

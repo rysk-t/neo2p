@@ -7,7 +7,7 @@
 // --extract is). It reads the extraction's results (<output>\plane<k>: F, Fneu, spks, iscell, ops) and never writes
 // them; the traces (s2p_post.h: the signal, its baseline, smoothing, scale) of every plane's or one plane's cells, not
 // cells or all ROIs, or each plane's mean, one row each, as a heatmap or as lines stacked, time along x. Export (only
-// what is ticked) goes to <output>\post\<YYYYMMDD_HHMMSS>\: traces.npy (rows x T float32) + rows.csv, traces.csv (time
+// what is ticked) goes to the selected run's folder under <output>\post (PostRun::postDirectory): traces.npy + rows.csv, traces.csv (time
 // and a column per row), traces.png (the view drawn again, 2000 px wide), and settings.json always.
 #include "finite_bits.h"
 #include "run_artifacts.h"
@@ -30,9 +30,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -44,6 +46,7 @@
 #include "gui_dx11.h"
 #include "ui_language.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "implot.h"
 #include "error_log.h"
 #include "motion_correct.h"  // ThreadPool (the correlation map's frames)
@@ -51,6 +54,9 @@
 #include "colormap_data.h"  // turbo, RdBu (the correlation map's window)
 #include "colorbar.h"
 #include "png_write.h"
+#include "plane_grid.h"  // All planes in the map windows
+#include "post_run.h"
+#include "post_run_link.h"
 #include "recording.h"  // the maximum number of paths and channels
 #include "roi_cluster.h"  // the cluster map
 #include "s2p_post.h"
@@ -69,10 +75,19 @@ std::string fmt(const char* f, ...) {
     va_end(ap);
     return b;
 }
+// A tooltip wrapped at 42 font sizes (2026-12-26: ImGui's SetTooltip puts a sentence on one line as wide as the screen).
+void wrappedTooltip(const char* text) {
+    if (!ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_None)) return;  // as SetTooltip: the last one wins
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 42.f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
 void tip(const std::string& en, const std::string& ja) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", gui::pickText(gui::japaneseTooltips(), en.c_str(), ja.c_str()));
+        wrappedTooltip(gui::pickText(gui::japaneseTooltips(), en.c_str(), ja.c_str()));
 }
+const char* tr(const char* en, const char* ja) { return gui::pickText(gui::japaneseTooltips(), en, ja); }
 bool chooseFolder(std::string& out) {
     BROWSEINFOW bi = {};
     bi.lpszTitle = L"Extraction output folder (containing plane0, plane1, ...)";
@@ -128,8 +143,13 @@ public:
     // --gain=G / --gap=G / --clip (the lines' height, the gap between rows, cut at the range), --width=W / --colours (the lines' width, a colour per row), --select=PLANE,ROI (that row chosen), --offset=V, --floor=K (x noise), --median=N (frames), --savgol=S,ORDER
     // (Savitzky-Golay over S seconds), --spec=SPEC.json (the signal, baseline, smoothing and scale as --post-run takes them;
     // its rows and order not), --export (export once the traces are ready; for scripts and tests).
-    PostApp(const fs::path& path, const std::vector<std::wstring>& args) : path_(path) {
-        for (const std::wstring& a : args) {
+    PostApp(const fs::path& path, const std::vector<std::wstring>& args) {
+        std::vector<fs::path> session{path};
+        unsigned long extraction = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            const std::wstring& a = args[i];
+            if (a == L"--join" && i + 1 < args.size()) { session.emplace_back(args[++i]); continue; }
+            if (a.rfind(L"--from-extraction=", 0) == 0) extraction = std::wcstoul(a.c_str() + 18, nullptr, 10);
             if (a == L"--lines") mode_ = 1;
             if (a == L"--csv") exCsv_ = true;
             if (a == L"--export") exportAtStart_ = true;
@@ -160,18 +180,22 @@ public:
                 if (comma != std::wstring::npos) o_.sgOrder = std::clamp(_wtoi(a.c_str() + comma + 1), 0, 6);
             }
         }
-        fs::path results;
-        if (!s2pview::resolveResults(path_, results, folder_, name_, openErr_)) return;
-        outDir_ = results.u8string();
-        load();
+        nlohmann::json spec;
+        if (!spec_.empty()) {
+            std::ifstream in(spec_, std::ios::binary);
+            if (!in) openErr_ = "--spec " + spec_.u8string() + ": cannot read it";
+            else spec = nlohmann::json::parse(in, nullptr, false);
+            if (spec.is_discarded()) openErr_ = "--spec " + spec_.u8string() + ": not JSON";
+            if (!openErr_.empty()) return;
+        }
+        openInitial(session, extraction, spec);
+        if (planes_.empty()) exportAtStart_ = false;
         if (!spec_.empty()) {  // after load: the spec's values over the extraction's, all or none (a spec not
                                // taken stops the window, so nothing is exported with other settings)
-            std::ifstream in(spec_, std::ios::binary);
-            const nlohmann::json j = in ? nlohmann::json::parse(in, nullptr, false) : nlohmann::json();
             s2p::post::Options o = o_;
             s2p::post::Selection ignored;
-            std::string why = !in ? "cannot read it" : j.is_discarded() ? "not JSON" : "";
-            if (why.empty() && !s2p::post::fromJson(j, o, ignored, why) && why.empty()) why = "not taken";
+            std::string why;
+            if (!s2p::post::fromJson(spec, o, ignored, why) && why.empty()) why = "not taken";
             if (why.empty() && (o.sgOrder < 0 || o.sgOrder > 6)) why = "savgol_order outside 0 - 6";
             if (!why.empty()) {
                 openErr_ = "--spec " + spec_.u8string() + ": " + why;
@@ -180,6 +204,7 @@ public:
             }
             o_ = o;
         }
+        savedSettings_ = s2p::post::toJson(o_, selection());
     }
 
     void frame(float scale) {
@@ -194,11 +219,13 @@ public:
             ImGui::End();
             return;
         }
-        ImGui::BeginChild("left", ImVec2(330 * scale, 0), ImGuiChildFlags_None);
+        ImGui::BeginChild("left", ImVec2(330 * scale, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        runControls();
+        ImGui::BeginChild("controls");
         controls();
         ImGui::EndChild();
+        ImGui::EndChild();
         ImGui::SameLine();
-        if (dirty_) recompute();
         // Up / Down: the previous / next row , while no text field takes the keys.
         if (selRow_ >= 0 && selRow_ < int(rows_.size()) && !ImGui::GetIO().WantTextInput &&
             ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows | ImGuiFocusedFlags_NoPopupHierarchy) &&
@@ -227,28 +254,136 @@ public:
 
 private:
     // ------------------------------------------------------------------ data
-    void load() {
+    void openInitial(const std::vector<fs::path>& files, unsigned long extraction, const nlohmann::json& spec) {
+        std::optional<int> plane;
+        const auto given = s2pview::postResultPath(files.front(), plane);
+        fs::path results, folder;
+        std::optional<std::string> id;
+        std::error_code ec;
+        if (plane || s2pview::postOutput(given) != given || fs::is_directory(neo2p::ioPath(given / "detection_history"), ec)) {
+            results = given;  // explicit output or snapshot, even when its planes are missing
+        } else if (gui::PostRunLink::read(extraction, files, results, id)) {
+            recording_ = given;
+        } else if (files.size() > 1) {
+            s2pview::Info info;
+            if (!s2pview::inspectSession(files, info, loadErr_)) return;
+            results = info.folder / fs::u8path(info.outName);
+            recording_ = given;
+        } else {
+            // Keep the expected output even before the first run so Refresh can find it.
+            if (!s2pview::resolveResults(given, results, folder, name_, loadErr_) && results.empty()) return;
+            if (neo2p::normalizedLogicalPath(results) != given) recording_ = given;
+        }
+        const auto requested = neo2p::normalizedLogicalPath(results);
+        outDir_ = requested.u8string();
+        refreshRuns(s2pview::postOutput(requested));
+        const bool replay = s2pview::savedPostRun(spec, requested);
+        for (const auto& r : runs_) {
+            if (!s2pview::samePostPath(r.results, requested)) continue;
+            if (r.planes.empty()) {
+                loadErr_ = tr("This run has settings only. Choose a run with traces.",
+                              "この run は設定のみです。信号のある run を選んでください。");
+                return;
+            }
+            if (plane && std::find(r.planes.begin(), r.planes.end(), *plane) == r.planes.end()) continue;
+            if ((id && r.id != *id) || (replay && !r.matches(spec))) continue;
+            if (r.split && !id && !plane && !replay) {
+                loadErr_ = tr("These planes belong to different runs. Choose a run above.",
+                              "異なる run の plane があります。上で run を選んでください。");
+                return;
+            }
+            load(r, true);
+            return;
+        }
+        if (loadErr_.empty() || !runs_.empty())
+            loadErr_ = tr("No matching run. Choose a run above.", "該当する run がありません。上で run を選んでください。");
+    }
+    void refreshRuns(const fs::path& output) {
+        runs_ = s2pview::postRuns(output, historyNote_);
+        if (!planes_.empty() && !run_.check(loadErr_)) exportAtStart_ = false;
+    }
+    void requestFolder(const std::string& path) {
+        if (path.empty()) return;
+        std::optional<int> plane;
+        const auto results = s2pview::postResultPath(fs::u8path(path), plane);
+        std::string note;
+        for (const auto& r : s2pview::postRuns(s2pview::postOutput(results), note)) {
+            if (!s2pview::samePostPath(r.results, results) || r.planes.empty()) continue;
+            if (plane && std::find(r.planes.begin(), r.planes.end(), *plane) == r.planes.end()) continue;
+            if (r.split && !plane && (!s2pview::samePostPath(run_.results, results) || run_.id != r.id)) {
+                note = tr("Multiple runs. Choose a plane folder.", "複数の run があります。plane フォルダを選んでください。");
+                continue;
+            }
+            pending_ = r;
+            return;
+        }
+        loadErr_ = tr("Cannot open results: ", "結果を開けません: ") + path + "\n" + note;
+    }
+    void load(const s2pview::PostRun& next, bool initial = false) {
+        std::vector<s2pview::LoadedPlane> planes;
+        std::string err;
+        if (!next.load(planes, err)) {
+            loadErr_ = tr("Cannot open run: ", "run を開けません: ") + next.results.u8string() + "\n" + err;
+            return;
+        }
+        const bool reload = !initial && run_.same(next);
+        s2p::post::Options options = initial || reload ? o_ : s2p::post::Options{};
+        try {
+            if (!reload) {
+                const auto& ops = planes.front().d.ops;
+                options.neucoeff = ops.value("neucoeff", 0.7);
+                options.winS = ops.value("win_baseline", 60.0);
+                options.sigFrames = ops.value("sig_baseline", 10.0);
+            }
+        } catch (const std::exception& e) {
+            loadErr_ = e.what();
+            return;
+        }
+        const bool anotherOutput = !initial && next.output != run_.output;
+        if (anotherOutput) recording_.clear();
+        if (!initial) {
+            selected_ = false;
+            selRow_ = selPlane_ = selRoi_ = -1;
+            exportAtStart_ = false;
+        }
+        if (!initial && !reload) {
+            planeSel_ = -1;
+            which_ = sort_ = clusters_ = 0;
+            average_ = mixPlanes_ = false;
+        }
+        run_ = next;
+        planes_ = std::move(planes);
+        outDir_ = run_.results.u8string();
+        o_ = options;
+        if (!reload) savedSettings_ = s2p::post::toJson(o_, selection());
+        const auto& ops = planes_.front().d.ops;
+        session_ = s2pview::sessionAxisForOps(ops, fs(), axis_);
+        events_ = axis_.events;
+        path_ = recording_.empty() ? run_.output.parent_path() : recording_;
+        if (session_) path_ = fs::u8path(axis_.files.front());
+        else if (ops.contains("recording") && ops["recording"].is_string() && ops["recording"] != "")
+            path_ = fs::u8path(ops["recording"].get<std::string>());
+        name_ = path_.filename().u8string();
+        loadErr_.clear();
+        if (anotherOutput) refreshRuns(run_.output);
+        // No plot, selected ROI, cached map, worker or save status belongs to
+        // the next set of planes, even if the plane numbers and dimensions match.
         if (corr_) corr_->cancel = true;
         corr_.reset();
-        corrView_ = false;
+        corrView_ = cplView_ = cluView_ = false;
+        corrViewPlane_ = cplPlane_ = cluPlane_ = 0;
         corrTexFor_ = corrViewFor_ = nullptr;
         corrViewKey_.clear();
         corrViewRgba_.clear();
         corrSaved_.clear();
-        planes_.clear(), loadErr_.clear(), dirty_ = true;
-        if (!loadedDir_.empty() && outDir_ != loadedDir_) selected_ = false, selRow_ = -1;  // another result: its rows are other ROIs (not the first one read: --select)
-        loadedDir_ = outDir_;
-        selTexFor_ = {-1, -1, -1, -1};  // the panel's image made again from what is read now
-        s2pview::loadResults(fs::u8path(outDir_), planes_, loadErr_);
-        // A session's result ("post-process the joined recordings too"): every recording's events on the joined axis
-        session_ = s2pview::sessionAxis(fs::u8path(outDir_), fs(), axis_);
-        events_ = axis_.events;  // (none in neo2p: it does not read the acquisition's events.log)
-        if (!planes_.empty()) {
-            const nlohmann::json& ops = planes_[0].d.ops;
-            o_.neucoeff = ops.value("neucoeff", 0.7);
-            o_.winS = ops.value("win_baseline", 60.0), o_.sigFrames = ops.value("sig_baseline", 10.0);
-        }
-        planeSel_ = std::clamp(planeSel_, -1, int(planes_.size()) - 1);
+        cplKey_.clear(), cplSaved_.clear(), cplRgba_.clear(), cplMax_ = 0;
+        cluFor_.clear(), cluKey_.clear(), cluErr_.clear(), cluSaved_.clear(), cluRgba_.clear();
+        cluRes_ = {};
+        exportMsg_.clear(), exportDir_.clear();
+        selTexFor_ = {-1, -1, -1, -1};
+        rows_.clear(), groups_.clear(), values_.clear(), heat_.clear(), lineX_.clear(), lineY_.clear();
+        T_ = maxSet_ = 0;
+        dirty_ = fitNow_ = true;
     }
     std::string planeLabel(int pi) const {
         const s2pview::LoadedPlane& p = planes_[size_t(pi)];
@@ -417,6 +552,80 @@ private:
     float rowY(int r, float v) const { return float(r * linePitch()) + 1.f - gain_ * lineUnit(v) * 0.95f - 0.025f; }
 
     // ------------------------------------------------------------------ the controls
+    std::string runLabel(const s2pview::PostRun& r) const {
+        if (r.planes.empty() && r.label.empty()) return tr("Choose a run", "run を選択");
+        std::string label = r.history() ? r.label : tr("Current result", "現在の結果");
+        // Preserve the suffix when runs created in the same second have identical ROI counts.
+        if (r.history()) {
+            const auto key = r.results.filename().u8string();
+            if (key.size() > 17 && key.substr(15, 2) == "Z-") label = "[" + key.substr(17) + "] " + label;
+        }
+        if (r.split) label = fmt("plane%d%s | ", r.planes.front(), r.planes.size() > 1 ? "+" : "") + label;
+        if (!r.history() || r.split) label += " | " + (r.id.empty() ? std::string(tr("No run ID", "run ID なし")) : r.id);
+        return label;
+    }
+    void saveTip(const char* en, const char* ja) const {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s\n%s", tr(en, ja), neo2p::logicalPath(run_.postDirectory()).u8string().c_str());
+    }
+    void runControls() {
+        // Apply a request before drawing any of the result controls. Never
+        // make the pending folder a save destination while confirming.
+        if (pending_) {
+            if (planes_.empty() || run_.same(*pending_) || savedSettings_ == s2p::post::toJson(o_, selection())) {
+                load(*pending_);
+                pending_.reset();
+            } else {
+                const auto title = tr("Discard post-process settings?###switch_run", "後処理の設定を破棄しますか？###switch_run");
+                if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+                if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                    ImGui::TextUnformatted(tr("These settings have not been exported. Discard them and open this result?",
+                                              "処理設定がまだ書き出されていません。破棄して次の結果を開きますか？"));
+                    ImGui::TextUnformatted(runLabel(*pending_).c_str());
+                    if (ImGui::Button(tr("Discard and open", "破棄して開く"))) {
+                        load(*pending_);
+                        pending_.reset();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("Cancel", "キャンセル")) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                        pending_.reset();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndPopup();
+                }
+            }
+        }
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##run_history", runLabel(run_).c_str())) {
+            for (int i = 0; i < int(runs_.size()); ++i) {
+                const auto& r = runs_[size_t(i)];
+                const bool active = run_.same(r);
+                ImGui::PushID(i);
+                if (ImGui::Selectable(runLabel(r).c_str(), active, r.planes.empty() ? ImGuiSelectableFlags_Disabled : 0) && !active)
+                    pending_ = r;
+                if (active) ImGui::SetItemDefaultFocus();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+                    ImGui::SetTooltip("%s\n%s", r.results.u8string().c_str(), r.id.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        tip("Select the current result or a saved run from Signal Extraction. Settings-only entries have no traces.",
+            "現在の結果または Signal Extraction の履歴を選択します。設定のみの履歴には信号がありません。");
+        const auto n = std::count_if(runs_.begin(), runs_.end(), [](const auto& r) { return r.history(); });
+        ImGui::TextDisabled(tr("History: %d runs", "履歴: %d 件"), int(n));
+        ImGui::SameLine();
+        if (ImGui::SmallButton(tr("Refresh##history", "更新##history")) && !outDir_.empty())
+            refreshRuns(s2pview::postOutput(fs::u8path(outDir_)));
+        tip("Refresh the run list without changing the displayed result.", "表示中の結果はそのままに run の一覧を更新します。");
+        if (run_.history()) {
+            ImGui::SameLine();
+            const auto key = run_.id.empty() ? run_.results.filename().u8string() : "ID " + run_.id;
+            ImGui::TextDisabled("%s", key.c_str());
+            tip(run_.results.u8string(), run_.results.u8string());
+        }
+    }
     void controls() {
         // The name, cut at the version and the camera at the right as in the main window (a long name
         // pushed the camera past the column's edge, where it was cut).
@@ -441,17 +650,27 @@ private:
         ImGui::Spacing();  // a small gap between the categories
         ImGui::SeparatorText("Results");
         ImGui::SetNextItemWidth(-ImGui::CalcTextSize("...").x - 3 * ImGui::GetStyle().ItemSpacing.x - 4);
-        char b[1024];
+        char b[4096];
         std::snprintf(b, sizeof(b), "%s", outDir_.c_str());
-        if (ImGui::InputText("##out", b, sizeof(b), ImGuiInputTextFlags_EnterReturnsTrue)) outDir_ = b, load();
+        if (ImGui::InputText("##out", b, sizeof(b), ImGuiInputTextFlags_EnterReturnsTrue)) requestFolder(b);
         tip("Extraction output folder (containing plane0, plane1, ...). Read-only here; never modified. Press Enter to reload.",
             "抽出結果のフォルダ (plane0, plane1, ...)。ここは読むだけで書き換えない。Enter で読み直す");
         ImGui::SameLine();
-        if (ImGui::SmallButton("...##out") && chooseFolder(outDir_)) load();
-        if (ImGui::SmallButton("Reload")) load();
+        std::string folder;
+        if (ImGui::SmallButton("...##out") && chooseFolder(folder)) requestFolder(folder);
+        if (ImGui::SmallButton("Reload")) {
+            if (planes_.empty()) requestFolder(outDir_);
+            else pending_ = run_;
+        }
         tip("Reload extraction results (after changing labels in the extraction window)",
             "抽出結果を読み直す (抽出のウインドウでラベルを変えたあと)");
-        if (!loadErr_.empty()) ImGui::TextColored(kWarn, "%s", loadErr_.c_str());
+        if (!loadErr_.empty() || !historyNote_.empty()) {
+            ImGui::PushTextWrapPos(0);
+            if (!loadErr_.empty()) ImGui::TextColored(kWarn, "%s", loadErr_.c_str());
+            if (!historyNote_.empty()) ImGui::TextColored(kWarn, "%s", historyNote_.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (planes_.empty()) return;
         // (a session's result, also when opened from one of its recordings: how many recordings joined)
         const std::string what = session_ ? std::to_string(axis_.files.size()) + " recordings joined" : name_;
         ImGui::TextDisabled("%s, %zu planes, %d frames, %.3g frames/s", what.c_str(), planes_.size(), frames(), fs());
@@ -479,17 +698,10 @@ private:
         const char* sorts[] = {"Default", "Corr", "Rastermap", "K-means", "Coupling"};
         ImGui::SetNextItemWidth(130 * scale_);
         if (ImGui::Combo("Sort", &sort_, sorts, 5)) dirty_ = true;
-        tip("Row ordering. Default: plane, then ROI #.\n"
-            "Coupling: population coupling, the highest first: each ROI's correlation with the mean trace of all the other ROIs shown (every plane chosen, itself left out), of the Signal chosen (dF/F, Spikes, ...).\n"
-            "Corr: highest correlation with the plane's population mean trace (even with Mix planes on, correlation is against each ROI's own plane).\n"
-            "Rastermap: place similar traces nearby (built-in rastermap-style ordering: k-means up to 100 clusters on PCs, order clusters by similarity, then order within clusters; not the rastermap package).\n"
-            "K-means: same clustering ordered by cluster size descending, and proximity to cluster centroid within each cluster.",
-            "行の並べ方。Default: 平面、ROI 番号の順。\n"
-            "Coupling: population coupling の高い順。各 ROI と、ほかの全部の ROI (選んだ平面の全部、自分は除く) の平均の時系列との相関。Signal で選んだ信号 (dF/F、Spikes など) で計算する。\n"
-            "Corr: その平面の集団応答 (選んだ ROI の平均の時系列) との相関が高い順 (平面を混ぜても、相関は各 ROI の平面の集団応答と)。\n"
-            "Rastermap: 似た時系列が隣り合うように (rastermap の考え方を自前で: 主成分を k-means で最大 100 群に分け、似た群が隣になるように\n"
-            "群を並べ、群の中は前後の群への近さで。rastermap パッケージそのものではない)。\n"
-            "K-means: 同じ群分けで、大きい群から、群の中は群の中心に近い順");
+        tip("Row order. Default: plane, ROI #. Coupling / Corr: highest correlation with the population mean first. "
+            "Rastermap: similar traces together. K-means: by cluster.",
+            "行の並べ方。Default: 平面、ROI 番号の順。Coupling / Corr: 集団の平均との相関が高い順。Rastermap: "
+            "似た時系列が隣り合う順。K-means: クラスタごと。");
         ImGui::SameLine();
         ImGui::BeginDisabled(sort_ == 0 || planeSel_ >= 0 || planes_.size() < 2);
         if (ImGui::Checkbox("Mix planes", &mixPlanes_)) dirty_ = true;
@@ -511,12 +723,10 @@ private:
         const char* signals[] = {"F", "Fneu", "F - c·Fneu", "F - F0", "dF/F", "Spikes"};
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##signal", &o_.signal, signals, 6)) dirty_ = true;
-        tip("F - F0 subtracts baseline from (F - c*Fneu). dF/F divides that by the baseline of raw F itself\n"
-            "(because F - c*Fneu baseline approaches 0 for dim cells and blows up). The denominator is floored at Floor x ROI noise (from adjacent F differences).\n"
-            "Spikes uses extracted spks (OASIS).",
-            "F - F0 は F - c·Fneu (神経網の補正の後) からその baseline を引いたもの。dF/F はそれを、F そのものの baseline で割ったもの\n"
-            "(F - c·Fneu の baseline は暗い細胞で 0 に近づき、割ると飛び値になるため)。分母はその ROI の雑音の Floor 倍 (F の隣り合うフレームの差から) より小さくしない。\n"
-            "Spikes は抽出の spks (OASIS)");
+        tip("F - F0: (F - c*Fneu) less its baseline. dF/F: that divided by the baseline of raw F (floored, see "
+            "Floor). Spikes: the extracted spks (OASIS).",
+            "F - F0: F - c·Fneu からその baseline を引いたもの。dF/F: それを F そのものの baseline で割ったもの "
+            "(下限は Floor)。Spikes: 抽出の spks (OASIS)。");
         const bool usesNeu = o_.signal >= s2p::post::kCorrected && o_.signal <= s2p::post::kDff;
         ImGui::BeginDisabled(!usesNeu);
         float c = float(o_.neucoeff);
@@ -528,14 +738,10 @@ private:
         float off = float(o_.offset);
         ImGui::SetNextItemWidth(120 * scale_);
         if (ImGui::DragFloat("Offset", &off, 10.f, -65535.f, 65535.f, "%.0f", ImGuiSliderFlags_AlwaysClamp)) o_.offset = off, dirty_ = true;
-        tip("Residual dark offset (AD units) in F and Fneu; subtracted from both first.\n"
-            "0 for neo2p's extractions (already subtracted). For legacy/System recordings use ~8000 (AD zero).\n"
-            "dF/F divides (F - c*Fneu - F0) by the baseline of offset-subtracted F (unsubtracted offset underestimates dF/F).\n"
-            "Negative values shift F and Fneu upward.",
-            "光がないときに F と Fneu に残っている値 (AD のオフセット)。最初に両方から引く。\n"
-            "neo2p の抽出結果は引いてあるので 0。System の記録から作った結果などでは約 8000 (0 V の AD 値) を入れる。\n"
-            "dF/F は (F − c·Fneu − その F0) を、F そのものの baseline (オフセットを引いたもの) で割る。オフセットが残っていると dF/F が小さく出る。\n"
-            "負の値を入れると、その分だけ F と Fneu を持ち上げる");
+        tip("Dark offset (AD units) left in F and Fneu, subtracted from both first. 0 for neo2p's extractions; about "
+            "8000 for results of legacy recordings.",
+            "光がないときに F と Fneu に残っている値 (AD のオフセット)。最初に両方から引きます。neo2p の抽出結果は "
+            "0、古い記録から作った結果では約 8000。");
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!(o_.signal == s2p::post::kDff && o_.baseline != s2p::post::kNoBaseline));
         float fl = float(o_.dffFloor);
@@ -544,22 +750,20 @@ private:
         {
             int on = 0, of = 0;
             for (const Row& r : rows_) on += r.floored, of += r.n;
-            tip(fmt("Lower floor for dF/F denominator (F baseline): at least this multiple of the ROI's noise (SD from frame-to-frame F differences). Default 3; 0 disables.\n"
-                    "Prevents extreme spikes when dim ROIs have near-zero F baseline. Floored ROIs have dff_floor = 1 in rows.csv\n"
-                    "(currently %d of %d visible)", on, of),
-                fmt("dF/F の分母 (F の baseline) の下限: その ROI の雑音 (F の隣り合うフレームの差から出した SD) のこの倍数より小さくしない。既定 3、0 でなし。\n"
-                    "光のほとんどない ROI では F の baseline も 0 付近になり、そのまま割ると飛び値になる。下限に当たった ROI は rows.csv の dff_floor に 1\n"
-                    "(いま表示している %d 個のうち %d 個)", of, on));
+            tip(fmt("Floor of the dF/F denominator: this multiple of the ROI's noise (default 3; 0: off). It keeps dim ROIs "
+                "from blowing up. Floored now: %d of %d visible.", on, of),
+                fmt("dF/F の分母の下限: その ROI の雑音のこの倍数 (既定 3、0 でなし)。暗い ROI "
+                    "の飛び値を防ぎます。いま表示している %d 個のうち %d 個が下限に当たっています。", of, on));
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(o_.signal == s2p::post::kSpikes);
         ImGui::SetNextItemWidth(120 * scale_);
         if (ImGui::DragInt("Median [frames]", &o_.medianFrames, 0.05f, 0, 99, o_.medianFrames > 1 ? "%d" : "off", ImGuiSliderFlags_AlwaysClamp)) dirty_ = true;
-        tip(fmt("Despiking median filter on F, Fneu, and F - c*Fneu (before baseline and smoothing): replaces each sample with the median over this window.\n"
-                "0 or 1 = off; even values round up to odd (currently %d frames). Use 3 for 1-frame glitches, 5 for 2-frame glitches. Boundary samples use edge windows of the same length. Unused for Spikes.",
+        tip(fmt("Despiking median over this window, before the baseline (0 or 1: off; now %d frames). Use 3 for 1-frame "
+            "glitches, 5 for 2-frame ones. Not for Spikes.",
                 s2p::post::medianWindow(T_, o_.medianFrames)),
-            fmt("飛び値の補正: 信号 (F、Fneu、F - c·Fneu) の各点を、前後あわせてこの数のフレームの中央値に置き換える (baseline と平滑化の前)。\n"
-                "0 か 1 でなし。偶数は 1 つ増やして奇数にする (いまは %d フレーム)。1 フレームだけの飛びには 3、2 フレーム続くものには 5。端に近い点は、その端の同じ数のフレームで取る。Spikes には使わない",
+            fmt("飛び値の補正: baseline の前に、この数のフレームの中央値に置き換えます (0 か 1 でなし。いまは %d "
+                "フレーム)。1 フレームの飛びには 3、2 フレームなら 5。Spikes には不使用。",
                 s2p::post::medianWindow(T_, o_.medianFrames)));
         ImGui::EndDisabled();
 
@@ -592,20 +796,19 @@ private:
         ImGui::SetNextItemWidth(120 * scale_);
         if (ImGui::DragInt("Median first [frames]", &o_.smoothMedianFrames, 0.05f, 0, 99, o_.smoothMedianFrames > 1 ? "%d" : "off", ImGuiSliderFlags_AlwaysClamp))
             dirty_ = true;
-        tip(fmt("A median over this window just before the smoothing below (after the baseline): each sample replaced by the median of the frames around it.\n"
-                "0 or 1 = off; even values round up to odd (currently %d frames). Unused for Spikes. (Median [frames] above is the one before the baseline.)",
+        tip(fmt("A median over this window just before the smoothing below, after the baseline (0 or 1: off; now %d "
+            "frames). Not for Spikes.",
                 s2p::post::medianWindow(T_, o_.smoothMedianFrames)),
-            fmt("下の平滑化の直前 (baseline の後) にかける中央値: 各点を前後あわせてこの数のフレームの中央値に置き換える。\n"
-                "0 か 1 でなし。偶数は 1 つ増やして奇数にする (いまは %d フレーム)。Spikes には使わない (上の Median [frames] は baseline の前にかけるもの)",
+            fmt("下の平滑化の直前 (baseline の後) にかける中央値です (0 か 1 でなし。いまは %d フレーム)。Spikes "
+                "には使いません。",
                 s2p::post::medianWindow(T_, o_.smoothMedianFrames)));
         ImGui::EndDisabled();
         const char* methods[] = {"Moving mean", "Savitzky-Golay"};
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##smooth", &o_.smoothMethod, methods, 2)) dirty_ = true;
-        tip("Smoothing method. Savitzky-Golay fits a least-squares polynomial in the window (better preserves peak height and shape).\n"
-            "Edges evaluate the first/last window's polynomial (matches scipy savgol_filter mode='interp').",
-            "平滑化のやり方。Savitzky-Golay は窓の中を多項式で最小二乗にあてはめた値 (山の高さと形を保ちやすい)。\n"
-            "端は最初 / 最後の窓にあてはめた多項式 (scipy の savgol_filter の mode interp と同じ)");
+        tip("Savitzky-Golay fits a polynomial in the window: it keeps the height and shape of peaks better than a "
+            "moving mean.",
+            "Savitzky-Golay は窓の中を多項式であてはめます。移動平均より山の高さと形を保ちやすい方法です。");
         dirty_ |= drag("Window [s]##smooth", o_.smoothS, 0.01f, 0, 60, "%.2f");
         const int requestedWindow = int(std::clamp(std::nearbyint(o_.smoothS * fs()), 0.0,
                                                    double(std::numeric_limits<int>::max() - 2)));
@@ -700,21 +903,24 @@ private:
             tip("Reshuffle line colors", "色を引き直す");
         }
 
+        if (dirty_) recompute();  // map windows and Export must see this frame's settings
         // Population coupling as a map: every ROI shown, in the colour of its coupling
         ImGui::BeginDisabled(average_ || rows_.size() < 3);
         if (ImGui::Button("Population coupling map", ImVec2(-1, 0))) cplView_ = true;
         ImGui::EndDisabled();
-        tip("A floating window: each ROI shown, painted in the colour of its population coupling (its correlation with the mean trace of all the other ROIs shown, of the Signal chosen), over the plane's mean image",
-            "別の小さいウィンドウに、表示している ROI を population coupling (ほかの全部の ROI の平均の時系列との相関。Signal で選んだ信号で) の色で塗って、その平面の平均像に重ねる");
+        tip("A window with each ROI painted by its population coupling (its correlation with the mean trace of the "
+            "other ROIs shown) over the mean image",
+            "別のウィンドウに、表示している ROI を population coupling (ほかの ROI の平均の時系列との相関) "
+            "の色で塗って、平均像に重ねます");
         if (cplView_) couplingMapWindow();
         // Clusters of the rows' traces as a map 
         ImGui::BeginDisabled(average_ || rows_.size() < 3);
         if (ImGui::Button("Cluster map", ImVec2(-1, 0))) cluView_ = true;
         ImGui::EndDisabled();
-        tip("A floating window: the ROIs shown, grouped by their traces (the Signal chosen, each z-scored) with k-means or a Rastermap-style order,\n"
-            "painted in their cluster's colour over the plane's mean or max image",
-            "別の小さいウィンドウに、表示している ROI を時系列 (Signal で選んだ信号を ROI ごとに z-score) で k-means か Rastermap 風の並びに分け、\n"
-            "クラスタの色で平均像か最大像に重ねて描く");
+        tip("A window with the ROIs shown grouped by their traces (k-means or a Rastermap-style order), painted in "
+            "their cluster's colour over the image",
+            "別のウィンドウに、表示している ROI を時系列で k-means か Rastermap "
+            "風の並びに分け、クラスタの色で像に重ねて描きます");
         if (cluView_) clusterMapWindow();
         ImGui::Spacing();  // a small gap between the categories
         ImGui::SeparatorText("Export");
@@ -740,8 +946,8 @@ private:
         ImGui::BeginDisabled(rows_.empty() || (!exNpy_ && !exCsv_ && !exPng_));
         if (ImGui::Button("Export", ImVec2(-1, 0))) exportNow();
         ImGui::EndDisabled();
-        tip("Write checked files and settings.json under <output>\\post\\<timestamp>\\",
-            "抽出結果のフォルダの post\\<日時>\\ に、チェックしたものと settings.json を書く");
+        saveTip("Write the checked files and settings.json in a new folder under",
+                "次の場所に新しいフォルダを作り、チェックしたファイルと settings.json を書き出します。");
         if (!exportMsg_.empty()) {
             ImGui::TextWrapped("%s", exportMsg_.c_str());
             if (!exportDir_.empty() && ImGui::SmallButton("Open folder"))
@@ -1034,12 +1240,10 @@ private:
             ImGui::ProgressBar(total ? float(corr_->prog.done.load()) / float(total) : -1.f * float(ImGui::GetTime()), ImVec2(-1, 0), corr_->prog.stage().c_str());
         } else {
             if (ImGui::Button("Correlation map", ImVec2(-1, 0))) startCorrMap(r.plane, r.roi);
-            tip("Each pixel's correlation (Pearson's r) with this ROI's trace, over the whole field of view of every plane: the recording's frames are read again, motion-corrected as the result was made\n"
-                "(every frame up to 6000, else evenly spaced ones). The ROI's trace is the mean of its pixels, weighted as in the result, in those frames.\n"
-                "Red: the pixel goes with the ROI; blue: against it; white: neither. The ROI's own pixels are one red patch; other cells or processes that are active with it show elsewhere, in its plane or another.",
-                "各画素とこの ROI の時系列の相関 (ピアソンの r) を、全部の plane の視野全体について出す。記録のフレームをもう一度読む (結果を作ったときと同じ揺れ補正で。\n"
-                "6000 フレームまでは全部、それより多ければ等間隔に間引く)。ROI の時系列は、そのフレームでの ROI の画素の平均 (結果と同じ重み)。\n"
-                "赤: ROI と一緒に動く画素、青: 逆に動く画素、白: どちらでもない。ROI 自身の画素は赤いかたまりになり、一緒に活動するほかの細胞や突起は、同じ plane やほかの plane の別の場所に出る");
+            tip("Each pixel's correlation with this ROI's trace, over every plane (reads the recording again). Red: "
+                "active with the ROI; blue: against it; white: neither.",
+                "各画素とこの ROI の時系列の相関を、全部の plane について出します (記録をもう一度読みます)。赤: ROI "
+            "と一緒に動く画素、青: 逆に動く画素、白: どちらでもない。");
         }
         if (mine && cst == 3 && !corr_->err.empty()) ImGui::TextColored(kWarn, "%s", corr_->err.c_str());
         if (maps) {  // the map in a floating window of its own 
@@ -1047,7 +1251,7 @@ private:
             tip("The map in a floating window: larger, with turbo or RdBu colours, blended with the mean image, and saved from there",
                 "マップを別の小さいウィンドウに出す: 大きく見られ、色を turbo / RdBu から選び、平均像と重ねられ、そこから保存できる");
         }
-        if (corrView_ && corr_ && corr_->out == loadedDir_ && loadedDir_ == outDir_ && corr_->state.load() == 2 && !corr_->r.empty()) corrViewWindow(sx, sy);
+        if (corrView_ && corr_ && corr_->out == outDir_ && corr_->state.load() == 2 && !corr_->r.empty()) corrViewWindow(sx, sy);
         if (maps) {
             const int P = std::min(int(corr_->r.size()), int(kMaxCorr)), cw = corr_->W, chh = corr_->H;
             const size_t cpx = size_t(cw) * chh;
@@ -1099,37 +1303,146 @@ private:
             }
         }
     }
+    // All planes in a map window (the correlation map's, 2026-12-04; the population coupling map's and the cluster map's,
+    // ): n planes' pictures in the grid that makes them largest (plane_grid.h), each under its title (a
+    // note after it, greyed), left of a bar barW wide drawn by bar(height) (the colour bar or the legend). aspect: a
+    // picture's height / width on the sample; srv(k): the k-th picture's texture (none: left blank); over(k, top left,
+    // w, h) draws over it.
+    void drawPlaneTiles(int n, double aspect, float barW, const std::function<std::string(int)>& title, const std::function<std::string(int)>& note,
+                        const std::function<void*(int)>& srv, const std::function<void(int, ImVec2, float, float)>& over,
+                        const std::function<void(float)>& bar) {
+        const float gapX = 8.f * scale_, gapY = ImGui::GetStyle().ItemSpacing.y, barGap = 6.f * scale_;
+        const float textH = ImGui::GetTextLineHeight(), labelH = ImGui::GetTextLineHeightWithSpacing();
+        const ImVec2 av = ImGui::GetContentRegionAvail();
+        const planegrid::Grid g = planegrid::layout(n, std::max(32.f, av.x - barW - barGap), av.y, aspect, gapX, gapY, labelH);
+        ImGui::BeginGroup();
+        for (int k = 0; k < n; ++k) {
+            if (k % g.cols) ImGui::SameLine(0, gapX);
+            ImGui::BeginGroup();
+            const std::string t = title(k), nt = note ? note(k) : std::string();
+            const std::string full = nt.empty() ? t : t + " " + nt;
+            const ImVec2 lp = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(g.w, textH));
+            tip(full, full);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRect(lp, ImVec2(lp.x + g.w, lp.y + textH), true);
+            dl->AddText(lp, ImGui::GetColorU32(ImGuiCol_Text), t.c_str());
+            if (!nt.empty())
+                dl->AddText(ImVec2(lp.x + ImGui::CalcTextSize(t.c_str()).x + ImGui::GetStyle().ItemSpacing.x, lp.y), ImGui::GetColorU32(ImGuiCol_TextDisabled), nt.c_str());
+            dl->PopClipRect();
+            const ImVec2 i0 = ImGui::GetCursorScreenPos();
+            if (void* tex = srv(k)) ImGui::Image(ImTextureID(tex), ImVec2(g.w, g.h));
+            else ImGui::Dummy(ImVec2(g.w, g.h));
+            if (over) over(k, i0, g.w, g.h);
+            ImGui::EndGroup();
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(0, barGap);
+        const float gridH = float(g.rows) * (labelH + g.h) + float(std::max(0, g.rows - 1)) * gapY;
+        bar(std::max(60.f * scale_, std::min(av.y, gridH)));
+    }
+    // The columns drawPlaneTiles gives now (less a status line under the controls): Save's tiled PNG as shown.
+    int planeTileCols(int n, double aspect, float barW) const {
+        const ImVec2 av = ImGui::GetContentRegionAvail();
+        const float labelH = ImGui::GetTextLineHeightWithSpacing();
+        return planegrid::layout(n, std::max(32.f, av.x - barW - 6.f * scale_), std::max(1.f, av.y - labelH), aspect, 8.f * scale_,
+                                 ImGui::GetStyle().ItemSpacing.y, labelH).cols;
+    }
+    // A plane's picture's height / width on the sample (ops' um_per_px; without it, in pixels)
+    static double planeAspect(const s2p::PlaneData& d) {
+        double ux = 1, uy = 1;
+        if (d.ops.contains("um_per_px") && d.ops["um_per_px"].is_array() && d.ops["um_per_px"].size() == 2 && d.ops["um_per_px"][0].is_number() && d.ops["um_per_px"][1].is_number())
+            uy = d.ops["um_per_px"][0].get<double>(), ux = d.ops["um_per_px"][1].get<double>();
+        if (!(ux > 0) || !(uy > 0)) ux = uy = 1;
+        return d.W > 0 && d.H > 0 ? (d.H * uy) / (d.W * ux) : 1.0;
+    }
+    // The plane combo of the coupling and cluster maps' windows: All planes (-1, with 2 planes or more) or one
+    // (an index into planes_); returns the planes to draw, from the choice as the combo leaves it.
+    planegrid::Shown mapPlaneCombo(const char* id, int& choice) {
+        const int n = std::min(int(planes_.size()), int(kMaxCorr));
+        choice = planegrid::clampChoice(n, choice);
+        const auto label = [&](int k) { return fmt("plane%d  %s", planes_[size_t(k)].number, planes_[size_t(k)].d.name.c_str()); };
+        if (n > 1) {
+            ImGui::SetNextItemWidth(200 * scale_);
+            if (ImGui::BeginCombo(id, choice < 0 ? "All planes" : label(choice).c_str())) {
+                if (ImGui::Selectable("All planes", choice < 0)) choice = -1;
+                for (int k = 0; k < n; ++k)
+                    if (ImGui::Selectable(label(k).c_str(), k == choice)) choice = k;
+                ImGui::EndCombo();
+            }
+            tip("All planes: every plane's picture in a tiled grid, with one colorbar (k-means in the Cluster map: one legend)",
+                "All planes: 全部の plane の図をタイル配置で並べる。カラーバー (Cluster map の k-means では凡例) は 1 つ");
+            ImGui::SameLine();
+        }
+        return planegrid::shown(n, choice);
+    }
+    // The pictures of planes s.first .. s.last (rgba[k]: plane k's, as shown) as one PNG: one plane's alone, All planes
+    // tiled as drawPlaneTiles tiles them on the screen (2 px apart).
+    bool savePlanesPng(const fs::path& file, const std::vector<std::vector<uint32_t>>& rgba, const planegrid::Shown& s, double aspect, float barW) {
+        std::vector<planegrid::Tile> tiles;
+        for (int k = s.first; k <= s.last && k < int(rgba.size()); ++k) tiles.push_back({&rgba[size_t(k)], planes_[size_t(k)].d.W, planes_[size_t(k)].d.H});
+        int W = 0, H = 0;
+        const std::vector<uint8_t> rgb = planegrid::tiledRgb(tiles, s.all ? planeTileCols(int(tiles.size()), aspect, barW) : 1, 2, W, H);
+        return !rgb.empty() && writePng(file, rgb.data(), W, H, 3);
+    }
+    // A plane's population coupling picture (cplRgba_[k], cplTex_[k]): its mean image, grey and dimmed, with its ROIs
+    // among the rows painted in the colour of their coupling. No mean image: none.
+    void couplingPicture(int k) {
+        const s2p::PlaneData& d = planes_[size_t(k)].d;
+        const int W = d.W, H = d.H;
+        const size_t px = size_t(std::max(0, W)) * size_t(std::max(0, H));
+        std::vector<uint32_t>& rgba = cplRgba_[size_t(k)];
+        if (px == 0 || d.meanImg.size() != px) {
+            rgba.clear(), cplTex_[k].release();
+            return;
+        }
+        std::vector<float> v;
+        const size_t step = std::max<size_t>(1, px / 100000);
+        for (size_t i = 0; i < px; i += step)
+            if (std::isfinite(d.meanImg[i])) v.push_back(d.meanImg[i]);
+        std::sort(v.begin(), v.end());
+        const float lo = v.empty() ? 0.f : v[size_t(0.01 * double(v.size() - 1))], hi = v.empty() ? 1.f : v[size_t(0.999 * double(v.size() - 1))];
+        rgba.assign(px, 0);
+        for (size_t i = 0; i < px; ++i) {
+            const int g = int(255 * std::clamp((d.meanImg[i] - lo) / std::max(1e-6f, hi - lo), 0.f, 1.f) * 0.6f);  // (dimmed: the ROIs stand out)
+            rgba[i] = IM_COL32(g, g, g, 255);
+        }
+        const uint8_t* table = cplCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu;
+        for (const Row& r : rows_) {  // (in the rows' order: with Sort Coupling, the weakest last, on top where ROIs overlap)
+            if (r.plane != k || r.roi < 0 || r.roi >= int(d.stat.size()) || !std::isfinite(r.coupling)) continue;
+            const s2p::RoiStat& st = d.stat[size_t(r.roi)];
+            const float t = std::clamp(r.coupling / std::max(1e-6f, cplMax_), -1.f, 1.f);
+            const uint8_t* cm = table + 3 * size_t(std::clamp(int((t + 1) * 0.5f * 255 + 0.5f), 0, 255));
+            for (size_t q = 0; q < st.xpix.size() && q < st.ypix.size(); ++q) {
+                const int x = st.xpix[q], y = st.ypix[q];
+                if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                const uint32_t under = rgba[size_t(y) * W + x];
+                const float g = float(under & 0xFF), b = cplBlend_;
+                rgba[size_t(y) * W + x] = IM_COL32(int(cm[0] * (1 - b) + g * b), int(cm[1] * (1 - b) + g * b), int(cm[2] * (1 - b) + g * b), 255);
+            }
+        }
+        cplTex_[k].upload(rgba, W, H);
+    }
     // The population coupling map , a floating window: a plane's ROIs among the rows shown, each
-    // painted in the colour of its coupling (RdBu or turbo over -m .. m) on the plane's mean image (grey, blended);
-    // saved as a PNG (as shown, at the image's pixels) in <results>/post.
+    // painted in the colour of its coupling (RdBu or turbo over -m .. m) on the plane's mean image (grey, blended), or
+    // All planes tiled ; saved as a PNG (as shown, at the image's pixels) in <results>/post.
     void couplingMapWindow() {
         if (planes_.empty()) return;
-        cplPlane_ = std::clamp(cplPlane_, 0, int(planes_.size()) - 1);
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowSize(ImVec2(std::min(760 * scale_, vp->WorkSize.x * 0.6f), std::min(820 * scale_, vp->WorkSize.y * 0.85f)), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.28f, vp->WorkPos.y + vp->WorkSize.y * 0.06f), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Population coupling##cplview", &cplView_, ImGuiWindowFlags_NoSavedSettings)) return void(ImGui::End());
-        const s2pview::LoadedPlane& lp = planes_[size_t(cplPlane_)];
-        const s2p::PlaneData& d = lp.d;
-        const int W = d.W, H = d.H;
-        if (planes_.size() > 1) {
-            ImGui::SetNextItemWidth(200 * scale_);
-            if (ImGui::BeginCombo("##cplplane", fmt("plane%d  %s", lp.number, d.name.c_str()).c_str())) {
-                for (int k = 0; k < int(planes_.size()); ++k)
-                    if (ImGui::Selectable(fmt("plane%d  %s", planes_[size_t(k)].number, planes_[size_t(k)].d.name.c_str()).c_str(), k == cplPlane_)) cplPlane_ = k;
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-        }
+        const planegrid::Shown shown = mapPlaneCombo("##cplplane", cplPlane_);
+        const int n = shown.last + 1;  // (All planes: every plane; one plane: those up to it, the arrays' size)
         ImGui::RadioButton("RdBu##cpl", &cplCmap_, 1);
         ImGui::SameLine();
         ImGui::RadioButton("turbo##cpl", &cplCmap_, 0);
         tip("RdBu: blue below 0, white at 0, red above. turbo: blue the lowest, green at 0, red the highest", "RdBu: 0 より下が青、0 が白、上が赤。turbo: いちばん低いところが青、0 が緑、いちばん高いところが赤");
-        // the rows of this plane, and the largest |coupling| among all the rows (the colours' range unless one is typed)
+        // the rows of the planes shown, and the largest |coupling| among all the rows (the colours' range unless one is typed)
         float most = 0;
         int count = 0;
         for (const Row& r : rows_)
-            if (r.roi >= 0 && std::isfinite(r.coupling)) most = std::max(most, std::fabs(r.coupling)), count += r.plane == cplPlane_;
+            if (r.roi >= 0 && std::isfinite(r.coupling)) most = std::max(most, std::fabs(r.coupling)), count += r.plane >= shown.first && r.plane <= shown.last;
         if (!(cplMax_ > 0)) cplMax_ = std::clamp(std::ceil(most * 20) / 20, 0.05f, 1.f);
         ImGui::SameLine(0, 16 * scale_);
         ImGui::SetNextItemWidth(140 * scale_);
@@ -1139,10 +1452,10 @@ private:
         ImGui::SetNextItemWidth(150 * scale_);
         ImGui::SliderFloat("##cplblend", &cplBlend_, 0.f, 1.f, "Mean image %.2f", ImGuiSliderFlags_AlwaysClamp);
         tip("How much of the mean image shows through the ROIs: 0 the ROIs in full colour, 1 the mean image alone", "ROI の下の平均像をどれだけ見せるか: 0 で ROI を色だけで、1 で平均像だけ");
-        ImGui::SameLine();
+        gui::sameLineIfFits(55 * scale_);
         const bool save = ImGui::Button("Save##cpl");
-        tip("Save what is shown as a PNG (the image's pixels) and transparent *_colorbar.png in the results' post folder; the values are in rows.csv (Export, NPY)",
-            "いま出している図の PNG (像の画素のまま) と背景透過 *_colorbar.png を、結果の post フォルダに保存する。値は rows.csv (Export の NPY) に入る");
+        saveTip("Save the PNG (tiled for All planes) and transparent *_colorbar.png here. Values are in rows.csv (Export, NPY).",
+                "図の PNG (All planes ではタイル配置) と背景透過 *_colorbar.png を次の場所に保存します。値は rows.csv (Export の NPY) に入ります。");
         {
             const char* cbarCols[] = {"Black", "White"};
             const float cw = 68.f * scale_;
@@ -1152,73 +1465,52 @@ private:
             tip("Tick and label color in exported transparent colorbar PNG",
                 "背景透過カラーバー PNG の目盛・文字色");
         }
-        const size_t px = size_t(std::max(0, W)) * size_t(std::max(0, H));
-        if (px == 0 || d.meanImg.size() != px) {
+        // The pictures of the planes shown, made again when what they are of changes
+        const char* signals[] = {"F", "Fneu", "F - c Fneu", "F - F0", "dF/F", "Spikes"};
+        const std::string key = fmt("%p|%d|%d|%.4f|%.4f|%zu|%d|%d|%d", static_cast<const void*>(rows_.data()), cplPlane_, cplCmap_, cplMax_, cplBlend_, rows_.size(), o_.signal, which_, sort_);
+        if (cplRgba_.size() < size_t(n)) cplRgba_.resize(size_t(n));
+        bool texLost = false;
+        for (int k = shown.first; k <= shown.last; ++k) texLost |= !cplRgba_[size_t(k)].empty() && !cplTex_[k].srv;
+        if (key != cplKey_ || texLost) {
+            cplKey_ = key;
+            for (int k = shown.first; k <= shown.last; ++k) couplingPicture(k);
+        }
+        bool any = false;
+        for (int k = shown.first; k <= shown.last; ++k) any |= !cplRgba_[size_t(k)].empty();
+        if (!any) {
             ImGui::TextDisabled("No image");
             return void(ImGui::End());
         }
-        const char* signals[] = {"F", "Fneu", "F - c Fneu", "F - F0", "dF/F", "Spikes"};
-        const std::string key = fmt("%p|%d|%d|%.4f|%.4f|%zu|%d|%d|%d", static_cast<const void*>(rows_.data()), cplPlane_, cplCmap_, cplMax_, cplBlend_, rows_.size(), o_.signal, which_, sort_);
-        if (key != cplKey_ || !cplTex_.srv) {
-            cplKey_ = key;
-            std::vector<float> v;
-            const size_t step = std::max<size_t>(1, px / 100000);
-            for (size_t i = 0; i < px; i += step)
-                if (std::isfinite(d.meanImg[i])) v.push_back(d.meanImg[i]);
-            std::sort(v.begin(), v.end());
-            const float lo = v.empty() ? 0.f : v[size_t(0.01 * double(v.size() - 1))], hi = v.empty() ? 1.f : v[size_t(0.999 * double(v.size() - 1))];
-            cplRgba_.assign(px, 0);
-            for (size_t i = 0; i < px; ++i) {
-                const int g = int(255 * std::clamp((d.meanImg[i] - lo) / std::max(1e-6f, hi - lo), 0.f, 1.f) * 0.6f);  // (dimmed: the ROIs stand out)
-                cplRgba_[i] = IM_COL32(g, g, g, 255);
-            }
-            const uint8_t* table = cplCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu;
-            for (const Row& r : rows_) {  // (in the rows' order: with Sort Coupling, the weakest last, on top where ROIs overlap)
-                if (r.plane != cplPlane_ || r.roi < 0 || r.roi >= int(d.stat.size()) || !std::isfinite(r.coupling)) continue;
-                const s2p::RoiStat& st = d.stat[size_t(r.roi)];
-                const float t = std::clamp(r.coupling / std::max(1e-6f, cplMax_), -1.f, 1.f);
-                const uint8_t* cm = table + 3 * size_t(std::clamp(int((t + 1) * 0.5f * 255 + 0.5f), 0, 255));
-                for (size_t k = 0; k < st.xpix.size() && k < st.ypix.size(); ++k) {
-                    const int x = st.xpix[k], y = st.ypix[k];
-                    if (x < 0 || x >= W || y < 0 || y >= H) continue;
-                    const uint32_t under = cplRgba_[size_t(y) * W + x];
-                    const float g = float(under & 0xFF), b = cplBlend_;
-                    cplRgba_[size_t(y) * W + x] = IM_COL32(int(cm[0] * (1 - b) + g * b), int(cm[1] * (1 - b) + g * b), int(cm[2] * (1 - b) + g * b), 255);
-                }
-            }
-            cplTex_.upload(cplRgba_, W, H);
-        }
-        if (save && cplRgba_.size() == px) {
+        const float cbarW = 78.f * scale_, cbarGap = 6.f * scale_;
+        const double aspect = planeAspect(planes_[size_t(shown.first)].d);
+        const uint8_t* lut = cplCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu;
+        if (save && canSave(cplSaved_)) {
             std::error_code ec;
-            const fs::path dir = fs::u8path(outDir_) / "post";
+            const fs::path dir = run_.postDirectory();
             fs::create_directories(dir, ec);
-            const std::string base = fmt("coupling_plane%d_%s", lp.number, o_.signal == 5 ? "spikes" : o_.signal == 4 ? "dff" : "signal");
-            std::vector<uint8_t> rgb(px * 3);
-            for (size_t i = 0; i < px; ++i)
-                rgb[3 * i] = uint8_t(cplRgba_[i] & 0xFF), rgb[3 * i + 1] = uint8_t((cplRgba_[i] >> 8) & 0xFF), rgb[3 * i + 2] = uint8_t((cplRgba_[i] >> 16) & 0xFF);
-            const bool okPng = !ec && writePng(dir / fs::u8path(base + ".png"), rgb.data(), W, H, 3);
-            const bool okBar = !ec && saveColorbarPng(dir / fs::u8path(base + "_colorbar.png"), -cplMax_, cplMax_,
-                                                      cplCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu, "r", true);
+            const char* sig = o_.signal == 5 ? "spikes" : o_.signal == 4 ? "dff" : "signal";
+            const std::string base = shown.all ? fmt("coupling_all_planes_%s", sig) : fmt("coupling_plane%d_%s", planes_[size_t(shown.first)].number, sig);
+            const bool okPng = !ec && savePlanesPng(dir / fs::u8path(base + ".png"), cplRgba_, shown, aspect, cbarW);
+            const bool okBar = !ec && saveColorbarPng(dir / fs::u8path(base + "_colorbar.png"), -cplMax_, cplMax_, lut, "r", true);
             cplSaved_ = okPng && okBar ? "Saved: " + (dir / fs::u8path(base + ".png")).u8string() + ", _colorbar.png" : "Cannot write: " + dir.u8string();
             errorlog::write("neo2p-view", "post-process: population coupling map " + cplSaved_);
         }
-        ImGui::TextDisabled("%d ROIs of plane%d; coupling of %s with the mean of the other %zu ROIs shown; largest |r| %.2f%s%s", count, lp.number,
+        const std::string where = shown.all ? fmt("All planes (%d)", shown.last + 1) : fmt("plane%d", planes_[size_t(shown.first)].number);
+        ImGui::TextDisabled("%d ROIs of %s; coupling of %s with the mean of the other %zu ROIs shown; largest |r| %.2f%s%s", count, where.c_str(),
                             signals[std::clamp(o_.signal, 0, 5)], rows_.empty() ? size_t(0) : rows_.size() - 1, most, cplSaved_.empty() ? "" : "; ", cplSaved_.c_str());
-        if (cplTex_.srv) {
-            double ux = 1, uy = 1;
-            if (d.ops.contains("um_per_px") && d.ops["um_per_px"].is_array() && d.ops["um_per_px"].size() == 2 && d.ops["um_per_px"][0].is_number() && d.ops["um_per_px"][1].is_number())
-                uy = d.ops["um_per_px"][0].get<double>(), ux = d.ops["um_per_px"][1].get<double>();
-            if (!(ux > 0) || !(uy > 0)) ux = uy = 1;
-            const double sx = W * ux, sy = H * uy;
-            const ImVec2 av = ImGui::GetContentRegionAvail();
-            const float cbarW = 78.f * scale_, cbarGap = 6.f * scale_;
-            const float imgAvailX = std::max(32.f, av.x - cbarW - cbarGap);
-            float w = imgAvailX, h = float(w * sy / sx);
-            if (h > av.y && av.y > 1) h = av.y, w = float(h * sx / sy);
-            ImGui::Image(ImTextureID(cplTex_.srv), ImVec2(w, h));
-            ImGui::SameLine(0, cbarGap);
-            drawColorbar("r", -cplMax_, cplMax_, cbarW, std::max(60.f * scale_, h),
-                         cplCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu, true);
+        const auto bar = [&](float h) { drawColorbar("r", -cplMax_, cplMax_, cbarW, h, lut, true); };
+        if (!shown.all) {
+            if (cplTex_[shown.first].srv) {
+                const ImVec2 av = ImGui::GetContentRegionAvail();
+                float w = std::max(32.f, av.x - cbarW - cbarGap), h = float(w * aspect);
+                if (h > av.y && av.y > 1) h = av.y, w = float(h / aspect);
+                ImGui::Image(ImTextureID(cplTex_[shown.first].srv), ImVec2(w, h));
+                ImGui::SameLine(0, cbarGap);
+                bar(std::max(60.f * scale_, h));
+            }
+        } else {
+            drawPlaneTiles(n, aspect, cbarW, [&](int k) { return fmt("plane%d  %s", planes_[size_t(k)].number, planes_[size_t(k)].d.name.c_str()); }, nullptr,
+                           [&](int k) -> void* { return cplRgba_[size_t(k)].empty() ? nullptr : cplTex_[k].srv; }, nullptr, bar);
         }
         ImGui::End();
     }
@@ -1239,39 +1531,66 @@ private:
             rgb[0] = uint8_t(r[i % 6]), rgb[1] = uint8_t(g[i % 6]), rgb[2] = uint8_t(b[i % 6]);
         }
     }
+    // A plane's cluster picture (cluRgba_[k], cluTex_[k]): its mean or max image, grey and dimmed, with its ROIs among
+    // the rows painted in their cluster's colour. No image: none.
+    void clusterPicture(int k) {
+        const s2p::PlaneData& d = planes_[size_t(k)].d;
+        const int W = d.W, H = d.H;
+        const size_t px = size_t(std::max(0, W)) * size_t(std::max(0, H));
+        const std::vector<float>& img = cluImage_ == 1 && d.maxImg.size() == px ? d.maxImg : d.meanImg;
+        std::vector<uint32_t>& rgba = cluRgba_[size_t(k)];
+        if (px == 0 || img.size() != px) {
+            rgba.clear(), cluTex_[k].release();
+            return;
+        }
+        std::vector<float> v;
+        const size_t step = std::max<size_t>(1, px / 100000);
+        for (size_t i = 0; i < px; i += step)
+            if (std::isfinite(img[i])) v.push_back(img[i]);
+        std::sort(v.begin(), v.end());
+        const float lo = v.empty() ? 0.f : v[size_t(0.01 * double(v.size() - 1))], hi = v.empty() ? 1.f : v[size_t(0.999 * double(v.size() - 1))];
+        rgba.assign(px, 0);
+        for (size_t i = 0; i < px; ++i) {
+            const int g = int(255 * std::clamp((img[i] - lo) / std::max(1e-6f, hi - lo), 0.f, 1.f) * 0.6f);
+            rgba[i] = IM_COL32(g, g, g, 255);
+        }
+        for (size_t r = 0; r < rows_.size() && r < cluRes_.label.size(); ++r) {
+            const Row& row = rows_[r];
+            const int l = cluRes_.label[r];
+            if (row.plane != k || row.roi < 0 || row.roi >= int(d.stat.size()) || l < 0) continue;
+            uint8_t c[3];
+            clusterColour(l, cluRes_.position[r], c);
+            const s2p::RoiStat& st = d.stat[size_t(row.roi)];
+            for (size_t q = 0; q < st.xpix.size() && q < st.ypix.size(); ++q) {
+                const int x = st.xpix[q], y = st.ypix[q];
+                if (x < 0 || x >= W || y < 0 || y >= H) continue;
+                const float g = float(rgba[size_t(y) * W + x] & 0xFF), b = cluBlend_;
+                rgba[size_t(y) * W + x] = IM_COL32(int(c[0] * (1 - b) + g * b), int(c[1] * (1 - b) + g * b), int(c[2] * (1 - b) + g * b), 255);
+            }
+        }
+        cluTex_[k].upload(rgba, W, H);
+    }
     // The cluster map , a floating window: the rows shown (every plane's, together) grouped by their
     // traces (cluster.h: k-means or a Rastermap-style order), a plane's ROIs painted in their cluster's colour over its
-    // mean or max image; saved as a PNG and clusters.csv in <results>/post.
+    // mean or max image, or All planes tiled ; saved as a PNG and clusters.csv in <results>/post.
     void clusterMapWindow() {
         if (planes_.empty()) return;
-        cluPlane_ = std::clamp(cluPlane_, 0, int(planes_.size()) - 1);
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowSize(ImVec2(std::min(760 * scale_, vp->WorkSize.x * 0.6f), std::min(860 * scale_, vp->WorkSize.y * 0.85f)), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.30f, vp->WorkPos.y + vp->WorkSize.y * 0.08f), ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("Cluster map##cluview", &cluView_, ImGuiWindowFlags_NoSavedSettings)) return void(ImGui::End());
-        const s2pview::LoadedPlane& lp = planes_[size_t(cluPlane_)];
-        const s2p::PlaneData& d = lp.d;
-        const int W = d.W, H = d.H;
-        if (planes_.size() > 1) {
-            ImGui::SetNextItemWidth(200 * scale_);
-            if (ImGui::BeginCombo("##cluplane", fmt("plane%d  %s", lp.number, d.name.c_str()).c_str())) {
-                for (int k = 0; k < int(planes_.size()); ++k)
-                    if (ImGui::Selectable(fmt("plane%d  %s", planes_[size_t(k)].number, planes_[size_t(k)].d.name.c_str()).c_str(), k == cluPlane_)) cluPlane_ = k;
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-        }
+        const planegrid::Shown shown = mapPlaneCombo("##cluplane", cluPlane_);
+        const int n = shown.last + 1;  // (All planes: every plane; one plane: those up to it, the arrays' size)
         ImGui::RadioButton("k-means##clu", &cluMethod_, 0);
-        tip("k-means on the rows' principal components (at most 32; each row z-scored over at most 1000 time bins). k-means++ start, the best of 5;\n"
-            "the same rows give the same clusters. Clusters numbered by size (0 the largest)",
-            "行の主成分 (最大 32。各行を最大 1000 の時間ビンで z-score) に k-means。k-means++ で始め、5 回のうち一番よいもの。\n"
-            "同じ行なら同じクラスタになる。クラスタの番号は大きい順 (0 が最大)");
+        tip("k-means on the rows' principal components. The same rows give the same clusters. Clusters are numbered "
+            "by size (0 the largest)",
+            "行の主成分に k-means をかけます。同じ行なら同じクラスタになります。クラスタの番号は大きい順 (0 が最大)");
         ImGui::SameLine();
         ImGui::RadioButton("Rastermap-style##clu", &cluMethod_, 1);
-        tip("Many k-means clusters ordered along one line so that neighbours are alike (cosine of the centroids; a greedy chain, then 2-opt),\n"
-            "coloured by their place on the line (turbo). After the idea of Rastermap (Stringer et al.), not that algorithm itself",
-            "多めの k-means クラスタを、隣どうしが似るように 1 本の線に並べる (重心のコサイン類似度。貪欲に繋いでから 2-opt)。\n"
-            "線上の位置の色 (turbo) で塗る。Rastermap (Stringer et al.) の考え方に倣ったもので、Rastermap そのものではない");
+        tip("Many k-means clusters ordered along one line so that neighbours are alike, coloured by their place on "
+            "it. After the idea of Rastermap, not that algorithm itself",
+            "多めの k-means クラスタを、隣どうしが似るように 1 本の線に並べ、線上の位置の色で塗ります。Rastermap "
+            "の考え方に倣ったもので、Rastermap そのものではありません");
         ImGui::SameLine(0, 16 * scale_);
         int& k = cluMethod_ == 0 ? cluK_ : cluKr_;
         ImGui::SetNextItemWidth(120 * scale_);
@@ -1298,64 +1617,44 @@ private:
         ImGui::SetNextItemWidth(150 * scale_);
         ImGui::SliderFloat("##clublend", &cluBlend_, 0.f, 1.f, "Image %.2f", ImGuiSliderFlags_AlwaysClamp);
         tip("How much of the image shows through the ROIs: 0 the ROIs in full colour, 1 the image alone", "ROI の下の像をどれだけ見せるか: 0 で ROI を色だけで、1 で像だけ");
-        ImGui::SameLine();
+        gui::sameLineIfFits(55 * scale_);
         ImGui::BeginDisabled(!current);
         const bool save = ImGui::Button("Save##clu");
         ImGui::EndDisabled();
-        tip("Save what is shown as a PNG (the image's pixels) and clusters.csv (plane, ROI #, cluster, position) in the results' post folder",
-            "いま出している図の PNG (像の画素のまま) と clusters.csv (平面、ROI 番号、クラスタ、位置) を、結果の post フォルダに保存する");
+        saveTip("Save the PNG (tiled for All planes) and cluster CSV (plane, ROI, cluster, position) here.",
+                "図の PNG (All planes ではタイル配置) とクラスタの CSV (平面、ROI 番号、クラスタ、位置) を次の場所に保存します。");
         if (!cluErr_.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "%s", cluErr_.c_str());
         if (!current) {
             ImGui::TextDisabled(cluRes_.label.empty() ? "Press Compute to group the %zu rows shown (%s)" : "The rows or settings changed: press Compute (%zu rows, %s)",
                                 rows_.size(), signals[std::clamp(o_.signal, 0, 5)]);
             return void(ImGui::End());
         }
-        const size_t px = size_t(std::max(0, W)) * size_t(std::max(0, H));
-        const std::vector<float>& img = cluImage_ == 1 && d.maxImg.size() == px ? d.maxImg : d.meanImg;
-        if (px == 0 || img.size() != px) {
+        // The pictures of the planes shown, made again when what they are of changes
+        const std::string key = fmt("%s|%d|%d|%.4f", cluFor_.c_str(), cluPlane_, cluImage_, cluBlend_);
+        if (cluRgba_.size() < size_t(n)) cluRgba_.resize(size_t(n));
+        bool texLost = false;
+        for (int p = shown.first; p <= shown.last; ++p) texLost |= !cluRgba_[size_t(p)].empty() && !cluTex_[p].srv;
+        if (key != cluKey_ || texLost) {
+            cluKey_ = key;
+            for (int p = shown.first; p <= shown.last; ++p) clusterPicture(p);
+        }
+        bool any = false;
+        for (int p = shown.first; p <= shown.last; ++p) any |= !cluRgba_[size_t(p)].empty();
+        if (!any) {
             ImGui::TextDisabled("No image");
             return void(ImGui::End());
         }
-        const std::string key = fmt("%s|%d|%d|%.4f", cluFor_.c_str(), cluPlane_, cluImage_, cluBlend_);
-        if (key != cluKey_ || !cluTex_.srv) {
-            cluKey_ = key;
-            std::vector<float> v;
-            const size_t step = std::max<size_t>(1, px / 100000);
-            for (size_t i = 0; i < px; i += step)
-                if (std::isfinite(img[i])) v.push_back(img[i]);
-            std::sort(v.begin(), v.end());
-            const float lo = v.empty() ? 0.f : v[size_t(0.01 * double(v.size() - 1))], hi = v.empty() ? 1.f : v[size_t(0.999 * double(v.size() - 1))];
-            cluRgba_.assign(px, 0);
-            for (size_t i = 0; i < px; ++i) {
-                const int g = int(255 * std::clamp((img[i] - lo) / std::max(1e-6f, hi - lo), 0.f, 1.f) * 0.6f);
-                cluRgba_[i] = IM_COL32(g, g, g, 255);
-            }
-            for (size_t r = 0; r < rows_.size(); ++r) {
-                const Row& row = rows_[r];
-                const int l = cluRes_.label[r];
-                if (row.plane != cluPlane_ || row.roi < 0 || row.roi >= int(d.stat.size()) || l < 0) continue;
-                uint8_t c[3];
-                clusterColour(l, cluRes_.position[r], c);
-                const s2p::RoiStat& st = d.stat[size_t(row.roi)];
-                for (size_t q = 0; q < st.xpix.size() && q < st.ypix.size(); ++q) {
-                    const int x = st.xpix[q], y = st.ypix[q];
-                    if (x < 0 || x >= W || y < 0 || y >= H) continue;
-                    const float g = float(cluRgba_[size_t(y) * W + x] & 0xFF), b = cluBlend_;
-                    cluRgba_[size_t(y) * W + x] = IM_COL32(int(c[0] * (1 - b) + g * b), int(c[1] * (1 - b) + g * b), int(c[2] * (1 - b) + g * b), 255);
-                }
-            }
-            cluTex_.upload(cluRgba_, W, H);
-        }
-        if (save && cluRgba_.size() == px) {
+        const float legendW = 110.f * scale_, gap = 6.f * scale_;
+        const double aspect = planeAspect(planes_[size_t(shown.first)].d);
+        if (save && canSave(cluSaved_)) {
             std::error_code ec;
-            const fs::path dir = fs::u8path(outDir_) / "post";
+            const fs::path dir = run_.postDirectory();
             fs::create_directories(dir, ec);
-            const std::string base = fmt("clusters_%s%d_plane%d", cluMethod_ ? "rastermap_style" : "kmeans", cluRes_.clusters, lp.number);
-            std::vector<uint8_t> rgb(px * 3);
-            for (size_t i = 0; i < px; ++i)
-                rgb[3 * i] = uint8_t(cluRgba_[i] & 0xFF), rgb[3 * i + 1] = uint8_t((cluRgba_[i] >> 8) & 0xFF), rgb[3 * i + 2] = uint8_t((cluRgba_[i] >> 16) & 0xFF);
-            bool ok = !ec && writePng(dir / fs::u8path(base + ".png"), rgb.data(), W, H, 3);
-            std::ofstream csv(dir / fs::u8path(fmt("clusters_%s%d.csv", cluMethod_ ? "rastermap_style" : "kmeans", cluRes_.clusters)));
+            const char* method = cluMethod_ ? "rastermap_style" : "kmeans";
+            const std::string base = shown.all ? fmt("clusters_%s%d_all_planes", method, cluRes_.clusters)
+                                               : fmt("clusters_%s%d_plane%d", method, cluRes_.clusters, planes_[size_t(shown.first)].number);
+            bool ok = !ec && savePlanesPng(dir / fs::u8path(base + ".png"), cluRgba_, shown, aspect, legendW);
+            std::ofstream csv(dir / fs::u8path(fmt("clusters_%s%d.csv", method, cluRes_.clusters)));
             csv << "plane,roi,cluster,position\n";
             for (size_t r = 0; r < rows_.size(); ++r)
                 if (rows_[r].roi >= 0)
@@ -1366,39 +1665,41 @@ private:
             errorlog::write("neo2p-view", "post-process: cluster map " + cluSaved_);
         }
         int count = 0;
-        for (const Row& r : rows_) count += r.plane == cluPlane_ && r.roi >= 0;
-        ImGui::TextDisabled("%d ROIs of plane%d; %d clusters of %zu rows (%s, %d components)%s%s", count, lp.number, cluRes_.clusters, rows_.size(),
+        for (const Row& r : rows_) count += r.plane >= shown.first && r.plane <= shown.last && r.roi >= 0;
+        const std::string where = shown.all ? fmt("All planes (%d)", shown.last + 1) : fmt("plane%d", planes_[size_t(shown.first)].number);
+        ImGui::TextDisabled("%d ROIs of %s; %d clusters of %zu rows (%s, %d components)%s%s", count, where.c_str(), cluRes_.clusters, rows_.size(),
                             signals[std::clamp(o_.signal, 0, 5)], cluRes_.dims, cluSaved_.empty() ? "" : "; ", cluSaved_.c_str());
-        if (cluTex_.srv) {
-            double ux = 1, uy = 1;
-            if (d.ops.contains("um_per_px") && d.ops["um_per_px"].is_array() && d.ops["um_per_px"].size() == 2 && d.ops["um_per_px"][0].is_number() && d.ops["um_per_px"][1].is_number())
-                uy = d.ops["um_per_px"][0].get<double>(), ux = d.ops["um_per_px"][1].get<double>();
-            if (!(ux > 0) || !(uy > 0)) ux = uy = 1;
-            const double sx = W * ux, sy = H * uy;
-            const ImVec2 av = ImGui::GetContentRegionAvail();
-            const float legendW = 110.f * scale_, gap = 6.f * scale_;
-            float w = std::max(32.f, av.x - legendW - gap), h = float(w * sy / sx);
-            if (h > av.y && av.y > 1) h = av.y, w = float(h * sx / sy);
-            ImGui::Image(ImTextureID(cluTex_.srv), ImVec2(w, h));
-            ImGui::SameLine(0, gap);
-            if (cluMethod_ == 1) drawColorbar("line", 0, 1, 78.f * scale_, std::max(60.f * scale_, h), cmapdata::kTurbo);
-            else {  // a swatch and the size of each cluster (all planes)
-                ImGui::BeginChild("##clulegend", ImVec2(legendW, h));
-                std::vector<int> size(size_t(cluRes_.clusters), 0);
-                for (int l : cluRes_.label)
-                    if (l >= 0) ++size[size_t(l)];
-                for (int c = 0; c < cluRes_.clusters; ++c) {
-                    uint8_t rgb[3];
-                    clusterColour(c, 0, rgb);
-                    const ImVec2 p = ImGui::GetCursorScreenPos();
-                    const float s = ImGui::GetTextLineHeight();
-                    ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + s, p.y + s), IM_COL32(rgb[0], rgb[1], rgb[2], 255));
-                    ImGui::Dummy(ImVec2(s, s));
-                    ImGui::SameLine();
-                    ImGui::Text("%d  (%d)", c, size[size_t(c)]);
-                }
-                ImGui::EndChild();
+        const auto legend = [&](float h) {
+            if (cluMethod_ == 1) return drawColorbar("line", 0, 1, 78.f * scale_, h, cmapdata::kTurbo);
+            // a swatch and the size of each cluster (all planes)
+            ImGui::BeginChild("##clulegend", ImVec2(legendW, h));
+            std::vector<int> size(size_t(cluRes_.clusters), 0);
+            for (int l : cluRes_.label)
+                if (l >= 0) ++size[size_t(l)];
+            for (int c = 0; c < cluRes_.clusters; ++c) {
+                uint8_t rgb[3];
+                clusterColour(c, 0, rgb);
+                const ImVec2 q = ImGui::GetCursorScreenPos();
+                const float s = ImGui::GetTextLineHeight();
+                ImGui::GetWindowDrawList()->AddRectFilled(q, ImVec2(q.x + s, q.y + s), IM_COL32(rgb[0], rgb[1], rgb[2], 255));
+                ImGui::Dummy(ImVec2(s, s));
+                ImGui::SameLine();
+                ImGui::Text("%d  (%d)", c, size[size_t(c)]);
             }
+            ImGui::EndChild();
+        };
+        if (!shown.all) {
+            if (cluTex_[shown.first].srv) {
+                const ImVec2 av = ImGui::GetContentRegionAvail();
+                float w = std::max(32.f, av.x - legendW - gap), h = float(w * aspect);
+                if (h > av.y && av.y > 1) h = av.y, w = float(h / aspect);
+                ImGui::Image(ImTextureID(cluTex_[shown.first].srv), ImVec2(w, h));
+                ImGui::SameLine(0, gap);
+                legend(std::max(60.f * scale_, h));
+            }
+        } else {
+            drawPlaneTiles(n, aspect, legendW, [&](int p) { return fmt("plane%d  %s", planes_[size_t(p)].number, planes_[size_t(p)].d.name.c_str()); }, nullptr,
+                           [&](int p) -> void* { return cluRgba_[size_t(p)].empty() ? nullptr : cluTex_[p].srv; }, nullptr, legend);
         }
         ImGui::End();
     }
@@ -1409,9 +1710,7 @@ private:
         const CorrJob& c = *corr_;
         const int P = std::min(int(c.r.size()), int(kMaxCorr)), W = c.W, H = c.H;
         if (P <= 0 || W <= 0 || H <= 0) return;
-        if (P <= 1) corrViewPlane_ = 0;
-        else corrViewPlane_ = std::clamp(corrViewPlane_, -1, P - 1);
-        const bool allPlanes = P > 1 && corrViewPlane_ < 0;
+        corrViewPlane_ = planegrid::clampChoice(P, corrViewPlane_);
         if (corrViewFor_ != &c) corrViewFor_ = &c, corrViewMax_ = corrMax_, corrViewKey_.clear(), corrSaved_.clear();
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowSize(ImVec2(std::min(760 * scale_, vp->WorkSize.x * 0.6f), std::min(820 * scale_, vp->WorkSize.y * 0.85f)), ImGuiCond_FirstUseEver);
@@ -1420,10 +1719,9 @@ private:
         const auto planeName = [&](int k) {
             return k >= 0 && size_t(k) < c.names.size() ? c.names[size_t(k)] : fmt("plane%d", k);
         };
-        const std::string pname = allPlanes ? std::string("All planes") : planeName(corrViewPlane_);
         if (P > 1) {
             ImGui::SetNextItemWidth(200 * scale_);
-            if (ImGui::BeginCombo("##corrplane", pname.c_str())) {
+            if (ImGui::BeginCombo("##corrplane", corrViewPlane_ < 0 ? "All planes" : planeName(corrViewPlane_).c_str())) {
                 if (ImGui::Selectable("All planes", corrViewPlane_ < 0)) corrViewPlane_ = -1;
                 for (int k = 0; k < P; ++k)
                     if (ImGui::Selectable(planeName(k).c_str(), k == corrViewPlane_)) corrViewPlane_ = k;
@@ -1431,6 +1729,11 @@ private:
             }
             ImGui::SameLine();
         }
+        // The planes drawn, from the choice as the combo has just left it (not from before it: All planes chosen then
+        // gave plane -1, and the arrays were read before their start)
+        const planegrid::Shown shown = planegrid::shown(P, corrViewPlane_);
+        const bool allPlanes = shown.all;
+        const std::string pname = allPlanes ? std::string("All planes") : planeName(shown.first);
         ImGui::RadioButton("turbo##corr", &corrCmap_, 0);
         ImGui::SameLine();
         ImGui::RadioButton("RdBu##corr", &corrCmap_, 1);
@@ -1458,25 +1761,25 @@ private:
             const char* areas[] = {"Whole map", "Inside cells", "Inside all ROIs"};
             ImGui::SetNextItemWidth(130 * scale_);
             ImGui::Combo("##corrarea", &corrArea_, areas, 3);
-            tip("ROI mask. Whole map: every pixel in its colour. Inside cells / all ROIs: the map only on the pixels of that plane's cells (or of all its ROIs); outside them the map is fully transparent,\n"
-                "so only the mean image shows there (black when the plane has none).",
-                "ROI マスク。Whole map: 全部の画素に色を付ける。Inside cells / all ROIs: その plane の細胞 (または全部の ROI) の画素にだけマップを出す。その外ではマップを完全に透明にして、\n"
-                "平均像だけを見せる (その plane の平均像がなければ黒)");
-            ImGui::SameLine();
+            tip("Whole map: every pixel in its colour. Inside cells / all ROIs: the map only on those pixels; elsewhere "
+                "only the mean image shows.",
+                "Whole map: 全部の画素に色を付けます。Inside cells / all ROIs: "
+            "その画素にだけマップを出し、ほかは平均像だけを見せます。");
+            gui::sameLineIfFits(130 * scale_);
         }
         {  // which ROIs' outlines are drawn 
             const char* masks[] = {"No ROIs", "Seed ROI", "Seed + cells", "Seed + all ROIs"};
             ImGui::SetNextItemWidth(130 * scale_);
             ImGui::Combo("##corrmask", &corrMask_, masks, 4);
-            tip("The ROIs outlined on the map. Seed ROI: the one the map is of, in magenta with a ring round it (its own plane; in another plane only the ring, where it would be).\n"
-                "Cells / all ROIs: that plane's, thin (black on RdBu, white on turbo).",
-                "マップに輪郭を描く ROI。Seed ROI: このマップのもとの ROI を、マゼンタの輪郭とそれを囲む輪で (ROI のある plane で。ほかの plane では、その位置に輪だけ)。\n"
-                "Cells / all ROIs: その plane の ROI を細い線で (RdBu では黒、turbo では白)");
+            tip("The ROIs outlined on the map. Seed ROI: the one the map is of, in magenta with a ring. Cells / all "
+                "ROIs: that plane's, in thin lines.",
+                "マップに輪郭を描く ROI。Seed ROI: このマップのもとの ROI をマゼンタの輪郭と輪で。Cells / all ROIs: その "
+            "plane の ROI を細い線で。");
         }
-        ImGui::SameLine();
+        gui::sameLineIfFits(55 * scale_);
         const bool save = ImGui::Button("Save##corr");
-        tip("Save what is shown as a PNG (the image's pixels; tiled grid for All planes), transparent *_colorbar.png, and r as a npy (float32, rows x columns, or planes x rows x columns for All planes), in the results' post folder",
-            "いま出している図の PNG (像の画素のまま、All planes ではタイル配置)、背景透過 *_colorbar.png、r の npy (float32、行 x 列、All planes では plane x 行 x 列) を結果の post フォルダに保存する");
+        saveTip("Save the PNG (tiled for All planes), transparent *_colorbar.png and correlation NPY (float32, rows x columns or planes x rows x columns) here.",
+                "図の PNG (All planes ではタイル配置)、背景透過 *_colorbar.png、相関値の NPY (float32、行 x 列または plane x 行 x 列) を次の場所に保存します。");
         {
             const char* cbarCols[] = {"Black", "White"};
             const float cw = 68.f * scale_;
@@ -1489,8 +1792,7 @@ private:
         // The picture, made again when what it is of changes
         const std::string key = fmt("%p|%d|%d|%.4f|%.4f|%d|%d|%d", static_cast<const void*>(&c), corrViewPlane_, corrCmap_, corrViewMax_, corrBlend_, corrMask_, corrArea_, corrBg_);
         const size_t px = size_t(W) * H;
-        const int first = allPlanes ? 0 : corrViewPlane_;
-        const int last = allPlanes ? P - 1 : corrViewPlane_;
+        const int first = shown.first, last = shown.last;
         bool texReady = int(corrViewRgba_.size()) == P;
         if (texReady) {
             for (int k = first; k <= last; ++k)
@@ -1592,40 +1894,23 @@ private:
             };
             for (int k = first; k <= last; ++k) renderPlane(k);
         }
-        const float gapX = 8.f * scale_, gapY = ImGui::GetStyle().ItemSpacing.y;
-        const float textH = ImGui::GetTextLineHeight(), labelH = ImGui::GetTextLineHeightWithSpacing();
-        const auto gridLayout = [&](ImVec2 av, int& cols, float& tw, float& th) {
-            const double aspect = sy / std::max(1e-9, sx);
-            tw = 16.f;
-            th = 16.f;
-            cols = P;
-            for (int k = 1; k <= P; ++k) {
-                const int rows = (P + k - 1) / k;
-                float cw = std::max(16.f, (av.x - gapX * float(k - 1)) / float(k));
-                float ch = float(cw * aspect);
-                const float maxH = (av.y - gapY * float(rows - 1)) / float(rows) - labelH;
-                if (maxH <= 16.f) ch = 16.f, cw = float(ch / aspect);
-                else if (ch > maxH) ch = maxH, cw = float(ch / aspect);
-                if (cw * ch > tw * th * 1.0001f) tw = cw, th = ch, cols = k;
-            }
-        };
         const float cbarW = 78.f * scale_, cbarGap = 6.f * scale_;
+        const double aspect = sy / std::max(1e-9, sx);
         const uint8_t* corrLut = corrCmap_ == 0 ? cmapdata::kTurbo : cmapdata::kRdBu;
-        if (save) {
+        if (save && canSave(corrSaved_)) {
             const int roiPlane = c.plane >= 0 && c.plane < int(planes_.size()) ? planes_[size_t(c.plane)].number : c.srcPlane;
             if (!allPlanes) {
-                const auto& rgba = corrViewRgba_[size_t(corrViewPlane_)];
+                const auto& rgba = corrViewRgba_[size_t(shown.first)];
                 if (rgba.size() == px) {
                     std::error_code ec;
-                    const fs::path dir = fs::u8path(c.out) / "post";
+                    const fs::path dir = run_.postDirectory();
                     fs::create_directories(dir, ec);
-                    const std::string base = fmt("corrmap_plane%d_roi%d_of_plane%d", roiPlane, c.roi, corrViewPlane_);
-                    std::vector<uint8_t> rgb(px * 3);
-                    for (size_t i = 0; i < px; ++i)
-                        rgb[3 * i] = uint8_t(rgba[i] & 0xFF), rgb[3 * i + 1] = uint8_t((rgba[i] >> 8) & 0xFF), rgb[3 * i + 2] = uint8_t((rgba[i] >> 16) & 0xFF);
-                    const bool okPng = !ec && writePng(dir / fs::u8path(base + ".png"), rgb.data(), W, H, 3);
+                    const std::string base = fmt("corrmap_plane%d_roi%d_of_plane%d", roiPlane, c.roi, shown.first);
+                    int outW = 0, outH = 0;
+                    const std::vector<uint8_t> rgb = planegrid::tiledRgb({{&rgba, W, H}}, 1, 0, outW, outH);
+                    const bool okPng = !ec && writePng(dir / fs::u8path(base + ".png"), rgb.data(), outW, outH, 3);
                     const bool okBar = !ec && saveColorbarPng(dir / fs::u8path(base + "_colorbar.png"), -corrViewMax_, corrViewMax_, corrLut, "r", true);
-                    const bool okNpy = !ec && neo2p::writeNpy(dir / fs::u8path(base + ".npy"), "<f4", {int64_t(H), int64_t(W)}, c.r[size_t(corrViewPlane_)]);
+                    const bool okNpy = !ec && neo2p::writeNpy(dir / fs::u8path(base + ".npy"), "<f4", {int64_t(H), int64_t(W)}, c.r[size_t(shown.first)]);
                     corrSaved_ = okPng && okBar && okNpy ? "Saved: " + (dir / fs::u8path(base)).u8string() + ".png, .npy, _colorbar.png" : "Cannot write: " + dir.u8string();
                     errorlog::write("neo2p-view", "post-process: correlation map " + corrSaved_);
                 }
@@ -1636,30 +1921,15 @@ private:
                         if (corrViewRgba_[size_t(k)].size() != px || c.r[size_t(k)].size() != px) { readyAll = false; break; }
                 }
                 if (readyAll) {
-                    const ImVec2 avNow = ImGui::GetContentRegionAvail();
-                    int cols = P;
-                    float dummyW = 0, dummyH = 0;
-                    gridLayout(ImVec2(std::max(32.f, avNow.x - cbarW - cbarGap), std::max(1.f, avNow.y - labelH)), cols, dummyW, dummyH);
-                    const int rows = (P + cols - 1) / cols, pad = 2;
-                    const int outW = cols * W + (cols - 1) * pad, outH = rows * H + (rows - 1) * pad;
-                    std::vector<uint8_t> rgb(size_t(outW) * size_t(outH) * 3, 0);
-                    for (int k = 0; k < P; ++k) {
-                        const int gx = (k % cols) * (W + pad), gy = (k / cols) * (H + pad);
-                        const auto& rgba = corrViewRgba_[size_t(k)];
-                        for (int y = 0; y < H; ++y)
-                            for (int x = 0; x < W; ++x) {
-                                const uint32_t q = rgba[size_t(y) * W + x];
-                                const size_t dst = (size_t(gy + y) * outW + size_t(gx + x)) * 3;
-                                rgb[dst] = uint8_t(q & 0xFF);
-                                rgb[dst + 1] = uint8_t((q >> 8) & 0xFF);
-                                rgb[dst + 2] = uint8_t((q >> 16) & 0xFF);
-                            }
-                    }
+                    std::vector<planegrid::Tile> tiles;
+                    for (int k = 0; k < P; ++k) tiles.push_back({&corrViewRgba_[size_t(k)], W, H});
+                    int outW = 0, outH = 0;
+                    const std::vector<uint8_t> rgb = planegrid::tiledRgb(tiles, planeTileCols(P, aspect, cbarW), 2, outW, outH);
                     std::vector<float> allR(size_t(P) * px);
                     for (int k = 0; k < P; ++k)
                         std::copy_n(c.r[size_t(k)].data(), px, allR.data() + size_t(k) * px);
                     std::error_code ec;
-                    const fs::path dir = fs::u8path(c.out) / "post";
+                    const fs::path dir = run_.postDirectory();
                     fs::create_directories(dir, ec);
                     const std::string base = fmt("corrmap_plane%d_roi%d_all_planes", roiPlane, c.roi);
                     const bool okPng = !ec && writePng(dir / fs::u8path(base + ".png"), rgb.data(), outW, outH, 3);
@@ -1674,7 +1944,8 @@ private:
         else ImGui::TextDisabled("%s; %d frames%s%s", pname.c_str(), c.frames, corrSaved_.empty() ? "" : "; ", corrSaved_.c_str());
         if (!c.note.empty()) ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "%s", c.note.c_str());
         // The seed's ring: round where the ROI is, at least 9 px on the screen however small the ROI is drawn; whole in
-        // its own plane, fainter in another (where it would be)
+        // its own plane, fainter in another shown alone (where it would be); among All planes' tiles only on its own
+        // (planegrid::seedMarked)
         const auto drawSeedRing = [&](ImVec2 i0, float w, float h, bool ownPlane) {
             if (corrMask_ >= 1 && c.plane >= 0 && c.plane < int(planes_.size()) && c.roi >= 0 && c.roi < int(planes_[size_t(c.plane)].d.stat.size())) {
                 const s2p::RoiStat& st = planes_[size_t(c.plane)].d.stat[size_t(c.roi)];
@@ -1689,8 +1960,9 @@ private:
                 }
             }
         };
+        const auto bar = [&](float h) { drawColorbar("r", -corrViewMax_, corrViewMax_, cbarW, h, corrLut, true); };
         if (!allPlanes) {
-            gui::Texture& tex = corrViewTex_[corrViewPlane_];
+            gui::Texture& tex = corrViewTex_[shown.first];
             if (tex.srv) {
                 const ImVec2 av = ImGui::GetContentRegionAvail();
                 const float imgAvailX = std::max(32.f, av.x - cbarW - cbarGap);
@@ -1698,45 +1970,17 @@ private:
                 if (h > av.y && av.y > 1) h = av.y, w = float(h * sx / sy);
                 const ImVec2 i0 = ImGui::GetCursorScreenPos();
                 ImGui::Image(ImTextureID(tex.srv), ImVec2(w, h));
-                drawSeedRing(i0, w, h, corrViewPlane_ == c.srcPlane);
+                if (planegrid::seedMarked(shown.first, c.srcPlane, false)) drawSeedRing(i0, w, h, shown.first == c.srcPlane);
                 ImGui::SameLine(0, cbarGap);
-                drawColorbar("r", -corrViewMax_, corrViewMax_, cbarW, std::max(60.f * scale_, h), corrLut, true);
+                bar(std::max(60.f * scale_, h));
             }
         } else {
-            const ImVec2 av = ImGui::GetContentRegionAvail();
-            const float gridW = std::max(32.f, av.x - cbarW - cbarGap);
-            int cols = P;
-            float tw = 16.f, th = 16.f;
-            gridLayout(ImVec2(gridW, av.y), cols, tw, th);
-            ImGui::BeginGroup();
-            for (int k = 0; k < P; ++k) {
-                if (k % cols) ImGui::SameLine(0, gapX);
-                ImGui::BeginGroup();
-                const std::string title = planeName(k);
-                const bool own = k == c.srcPlane;
-                const std::string fullTitle = own ? title + " (the ROI's)" : title;
-                const ImVec2 lp = ImGui::GetCursorScreenPos();
-                ImGui::Dummy(ImVec2(tw, textH));
-                tip(fullTitle, fullTitle);
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                dl->PushClipRect(lp, ImVec2(lp.x + tw, lp.y + textH), true);
-                dl->AddText(lp, ImGui::GetColorU32(ImGuiCol_Text), title.c_str());
-                if (own) {
-                    const float nameW = ImGui::CalcTextSize(title.c_str()).x + ImGui::GetStyle().ItemSpacing.x;
-                    dl->AddText(ImVec2(lp.x + nameW, lp.y), ImGui::GetColorU32(ImGuiCol_TextDisabled), "(the ROI's)");
-                }
-                dl->PopClipRect();
-                const ImVec2 i0 = ImGui::GetCursorScreenPos();
-                if (corrViewTex_[k].srv) ImGui::Image(ImTextureID(corrViewTex_[k].srv), ImVec2(tw, th));
-                else ImGui::Dummy(ImVec2(tw, th));
-                drawSeedRing(i0, tw, th, own);
-                ImGui::EndGroup();
-            }
-            ImGui::EndGroup();
-            ImGui::SameLine(0, cbarGap);
-            const int gridRows = (P + cols - 1) / cols;
-            const float gridTotalH = float(gridRows) * (labelH + th) + float(std::max(0, gridRows - 1)) * gapY;
-            drawColorbar("r", -corrViewMax_, corrViewMax_, cbarW, std::max(60.f * scale_, std::min(av.y, gridTotalH)), corrLut, true);
+            drawPlaneTiles(P, aspect, cbarW, planeName, [&](int k) { return k == c.srcPlane ? std::string("(the ROI's)") : std::string(); },
+                           [&](int k) -> void* { return corrViewTex_[k].srv; },
+                           [&](int k, ImVec2 i0, float w, float h) {
+                               if (planegrid::seedMarked(k, c.srcPlane, true)) drawSeedRing(i0, w, h, k == c.srcPlane);
+                           },
+                           bar);
         }
         ImGui::End();
     }
@@ -1763,12 +2007,12 @@ private:
         auto job = std::make_shared<CorrJob>();
         job->plane = pi, job->roi = roi, job->out = outDir_, job->W = d.W, job->H = d.H, job->srcPlane = planes_[size_t(pi)].number;
         corr_ = job, corrTexFor_ = nullptr;
-        const fs::path results = neo2p::ioPath(fs::u8path(outDir_),48);
-        // The recording: a session's files from the result; else what this window was opened with, when that is the
-        // recording and not the results folder; else the folder the results are in
-        std::vector<fs::path> paths = s2pview::sessionFiles(results);
-        std::error_code ec;
-        if (paths.empty()) paths.push_back(fs::equivalent(path_, results, ec) ? folder_ : path_);
+        // The archive has no movies. Resolve run-indexed artifacts at the
+        // output root, always with the selected plane's own ops and files.
+        const fs::path results = neo2p::ioPath(run_.output, 48);
+        std::vector<fs::path> paths;
+        if (session_) for (const auto& f : axis_.files) paths.push_back(fs::u8path(f));
+        else paths.push_back(path_);
         const auto ops=d.ops;
         const s2p::RoiStat st=d.stat[size_t(roi)];
         job->prog.set("Opening the recording",0);
@@ -1999,8 +2243,15 @@ private:
     }
 
     // ------------------------------------------------------------------ export
+    bool canSave(std::string& message) const {
+        std::string why;
+        if (run_.canSave(why)) return true;
+        message = tr("Cannot save. Check the selected run.\n", "保存できません。選択中の run を確認してください。\n") + why;
+        return false;
+    }
     void exportNow() {
         exportMsg_.clear(), exportDir_.clear();
+        if (!canSave(exportMsg_)) return;
         const std::time_t now = std::time(nullptr);
         std::tm tm = *std::localtime(&now);
         char stamp[32];
@@ -2008,7 +2259,7 @@ private:
         std::vector<std::string> wrote;
         std::string err;
         fs::path dir;
-        if(!s2pview::createPostExportDirectory(fs::u8path(outDir_),stamp,dir,err))return void(exportMsg_=err);
+        if(!s2pview::reservePostExport(run_.postDirectory(),stamp,dir,err))return void(exportMsg_=err);
         s2p::post::Table t;
         t.T = T_, t.rows = rows_, t.values = values_, t.groups = groups_;
         bool ok = s2pview::writePostTable(dir, t, planes_, fs(), exNpy_, exCsv_, err);
@@ -2030,7 +2281,9 @@ private:
         }
         s2p::post::Table meta;
         meta.T = T_, meta.rows = rows_, meta.groups = groups_;
-        nlohmann::json s = s2pview::postSettings(options(), selection(), meta, planes_, events_, fs::u8path(outDir_), session_ ? &axis_ : nullptr);
+        nlohmann::json s = s2pview::postSettings(options(), selection(), meta, planes_, events_, run_.results, session_ ? &axis_ : nullptr);
+        if (run_.split || !run_.id.empty()) s["run_id"] = run_.id;
+        if (run_.history()) s["history_entry"] = run_.results.filename().u8string();
         s["recording"] = path_.u8string();
         s["view_range"] = {lo_, hi_};
         if (mode_ == 1) s["lines"] = {{"gain", gain_}, {"gap", gap_}, {"clip", clip_}};
@@ -2043,6 +2296,7 @@ private:
         for (const std::string& w : wrote) list += (list.empty() ? "" : ", ") + w;
         exportMsg_ = (ok ? "Saved: " : "Partially failed: ") + dir.u8string() + (list.empty()?"":" ("+list+")") + (err.empty()?"":"; "+err);
         exportDir_ = dir.wstring();
+        if (ok) savedSettings_ = s2p::post::toJson(o_, selection());
     }
     // The view drawn again for the PNG: W px wide, rows of 2 .. 24 px (at most ~6000 px tall), the colour range as
     // shown; lines in black on white, the planes apart by a red line.
@@ -2105,7 +2359,12 @@ private:
         }
     }
 
-    fs::path path_, folder_, spec_;
+    fs::path path_, recording_, spec_;
+    s2pview::PostRun run_;
+    std::vector<s2pview::PostRun> runs_;
+    std::optional<s2pview::PostRun> pending_;
+    nlohmann::json savedSettings_;
+    std::string historyNote_;
     std::string name_, outDir_, openErr_, loadErr_, exportMsg_;
     std::wstring exportDir_;
     std::vector<s2pview::LoadedPlane> planes_;
@@ -2133,25 +2392,25 @@ private:
     int selPlane_ = -1, selRoi_ = -1, selRow_ = -1, selImage_ = 0;
     std::array<int, 4> selTexFor_{-1, -1, -1, -1};
     gui::Texture selTex_;
-    // The population coupling map's window: shown; the plane (an index into planes_); 0 turbo, 1 RdBu; r's range (0: from
-    // the rows); the mean image's share; what the picture is of; the picture
+    // The population coupling map's window: shown; the plane (-1: All planes when there are 2 or more, else an index into
+    // planes_); 0 turbo, 1 RdBu; r's range (0: from the rows); the mean image's share; what the pictures are of; the pictures
     bool cplView_ = false;
     int cplPlane_ = 0, cplCmap_ = 1;
     float cplMax_ = 0.f, cplBlend_ = 0.15f;
     std::string cplKey_, cplSaved_;
-    std::vector<uint32_t> cplRgba_;
-    gui::Texture cplTex_;
-    // The cluster map's window: shown; the plane (an index into planes_); 0 k-means, 1 Rastermap-style;
-    // the clusters asked for (each method its own); 0 the mean image, 1 the max; the image's share; the result and
-    // what it is of; the picture
+    std::vector<std::vector<uint32_t>> cplRgba_;  // a plane each (an index into planes_)
+    gui::Texture cplTex_[kMaxCorr];
+    // The cluster map's window: shown; the plane (-1: All planes when there are 2 or more, else an
+    // index into planes_); 0 k-means, 1 Rastermap-style; the clusters asked for (each method its own); 0 the mean image,
+    // 1 the max; the image's share; the result and what it is of; the pictures
     bool cluView_ = false;
     int cluPlane_ = 0, cluMethod_ = 0, cluK_ = 6, cluKr_ = 30, cluImage_ = 0;
     float cluBlend_ = 0.15f;
     neo2p::cluster::Result cluRes_;
     std::string cluFor_, cluKey_, cluErr_, cluSaved_;
     uint64_t valuesGen_ = 0;  // bumped by recompute(): the traces' generation for the cluster map's key
-    std::vector<uint32_t> cluRgba_;
-    gui::Texture cluTex_;
+    std::vector<std::vector<uint32_t>> cluRgba_;  // a plane each (an index into planes_)
+    gui::Texture cluTex_[kMaxCorr];
     std::shared_ptr<CorrJob> corr_;      // the correlation map asked for last
     const CorrJob* corrTexFor_ = nullptr;  // the one corrTex_ are of
     gui::Texture corrTex_[kMaxCorr];       // a plane each
@@ -2168,7 +2427,6 @@ private:
     std::vector<std::vector<uint32_t>> corrViewRgba_;
     gui::Texture corrViewTex_[kMaxCorr];
     float corrMax_ = 0.1f;
-    std::string loadedDir_;  // the results folder last read
     std::vector<Row> rows_;
     std::vector<std::pair<int, int>> groups_;  // first row, plane index
     std::vector<float> values_, lineX_, lineY_;

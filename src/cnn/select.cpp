@@ -108,7 +108,7 @@ bool select(const Image& im, const Prediction& pred, Selection& result,
     std::vector<double> odds(n);
     for (int j = 0; j < n; ++j) {
         const double p = peaks[j].center;
-        if (!core::finiteBits(p) || p < 0. || p > 1.) return err = "neoSoma CNN: invalid score", false;
+        if (!core::finiteBits(p) || p < 0. || p > 1.) return err = "neoSoma CNN 1.0 Light: invalid score", false;
         odds[j] = logit(std::clamp(p, .0001, .9999));
     }
     auto sorted = odds;
@@ -148,7 +148,7 @@ bool select(const Image& im, const Prediction& pred, Selection& result,
     });
     if (stopped(cancel)) return err = "Canceled", false;
     for (const auto& p : current.picked)
-        if (!core::finiteBits(p.score)) return err = "neoSoma CNN: nonfinite rank", false;
+        if (!core::finiteBits(p.score)) return err = "neoSoma CNN 1.0 Light: nonfinite rank", false;
     std::stable_sort(current.picked.begin(), current.picked.end(),
                      [](const Pick& a, const Pick& b) { return a.score > b.score; });
     // The trace classifier sees the next half-budget as well. No ROI is

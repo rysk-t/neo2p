@@ -96,7 +96,13 @@ struct TiffInfo {
     // PackBits: each page's strips (offset, bytes) in order, pages[k] its first strip's offset. Empty when uncompressed.
     std::vector<std::vector<std::pair<uint64_t, uint64_t>>> strips;
     std::vector<int> rowsPerStrip;      // PackBits: each page's rows a strip (the last strip's what is left)
+    // ScanImage's fields that change frame by frame, from each page's ImageDescription (its documentation, "Acquisition
+    // Metadata"), as `pages`; empty: not ScanImage's. -1: not there. frame counts from the start of the acquisition mode,
+    // inAcquisition from the start of that acquisition; the pages of a frame's channels have the same.
+    struct PageStamp { double frame = -1, inAcquisition = -1, acquisition = -1, seconds = -1; };
+    std::vector<PageStamp> stamps;
     std::string cut;                    // a page of the same size stored otherwise, where the stack ends (said in the note)
+    std::string ended;                  // the file cut short or going on with another image (a ScanImage TIFF's note)
     bool stopped = false;               // the stack ended before a later IFD (its pages: not the single-IFD ImageJ layout)
 };
 
@@ -148,7 +154,27 @@ public:
     // <name>_pixel_size.json in cacheBase, openEntry)
     double fileStep[2] = {0, 0};
     bool scaleGiven = false;
+    // The um per degree of scan angle that a ScanImage TIFF's pixel size was worked out from (SI.objectiveResolution, as
+    // typed into its settings; doubtfulPixelSize). 0: not a ScanImage TIFF, or the acquisition software's.
+    double objectiveResolution = 0;
+    // A ScanImage TIFF whose saved channels are one input split by time after the laser pulse (temporal multiplexing):
+    // virtual channels of the same source with laserGate and windows that do not overlap. The header does not say whether
+    // they are other depths or other excitations; only the window's "Each channel as a plane" starts from this.
+    bool timeGatedChannels = false;
+    // T's steps per second as a ScanImage TIFF gives them, and which of its fields (frameRate, session.h): scanFrameRate, or
+    // scanVolumeRate in fast Z, where every frame is there as it was scanned; else from the frames' own times
+    // (frameTimestamps_sec). 0: neither can be told, or not a ScanImage TIFF. Not in frameSeconds: only the rate is taken.
+    double headerRate = 0;
+    std::string headerRateFrom;
+    // The two it is chosen from: the header's own (statedRate; 0: it does not hold for these frames) and by the frames' times
+    // (timedRate). Two recordings are compared by the same one of them (sameFrameRate, session.h).
+    double statedRate = 0, timedRate = 0;
     std::vector<const uint16_t*> pagePtr;
+    // A ScanImage TIFF whose slices are not numSlices, or whose fast-Z volumes have other frames too (flyback, several
+    // at a slice), or that starts within a volume (start=, 2026-12-23): how pagePtr took its pages, so that what was made
+    // from them before (numSlices slices, a frame at each, from the first page) is not used for it (recordingStamp,
+    // recordingIdentity). "" for any other recording.
+    std::string pageOrder;
     std::string source;  // TIFF: what was read and how (shown on hover)
     // ScanImage 4: each file's first ImageDescription, for experimental scan geometry.
     // Not used by the existing recording / processing paths.
@@ -474,7 +500,7 @@ private:
         std::unique_ptr<std::atomic<uint8_t>[]> packedState;
         bool swap = false;
         uint16_t sub = 0;  // taken off each value of a TIFF's page (ImageJ's signed 16-bit: 32768), what is below 0 as 0
-        bool signed16 = false;  // a signed page (ScanImage 4): each int16 value + 16384, clamped to 0 .. 32767
+        bool signed16 = false;  // a signed page (ScanImage 4, or ScanImage with the offset subtracted): each int16 value + 16384, clamped to 0 .. 32767
         // A TIFF's pages fixed in place (no temporary file; 2026-11-28, a 9 GB recording took 1.7 times as long through
         // the temporary file): pagePtr keeps the read-only pages; each is handed out from the file's copy-on-write view
         // (cowPage), fixed (swap, sub, signed16) the first time. readPlane's reads are fixed after the read.
@@ -599,11 +625,14 @@ inline bool isCameraFile(const std::filesystem::path& p) { return isNd2(p) || is
 
 // Where the window keeps what it computes from a recording (its motion correction, alignment to another day, ROIs,
 // planes by frame): <its folder>\_cached; a recording split by Planes by frame (n planes) has its own
-// _cached\planes_by_frame_<n> (the motion and alignment of one split are not those of another).
+// _cached\planes_by_frame_<n> (the motion and alignment of one split are not those of another). In the same way a
+// recording whose pages are taken otherwise than before 2026-12-22 (Recording::pageOrder) has _cached\slices_<n>: what
+// the earlier reading left in _cached is neither used nor overwritten.
+std::string pageOrderFolder(const Recording& r);  // "slices_<n>", empty: read as before
 std::filesystem::path cacheBase(const Recording& r);
 std::filesystem::path cacheDir(const Recording& r);
 // The file to read for `file` (e.g. <name>_motion.json): in cacheDir, else beside the recording (written there before
-// 2026-10-29; not for a split recording), else in cacheDir (where it is written).
+// 2026-10-29; not for a split recording or one with a pageOrder), else in cacheDir (where it is written).
 std::filesystem::path cachedOrBeside(const Recording& r, const std::string& file);
 // Raw motion keeps the legacy name unless that file is an older
 // scan-coordinate table; preserve that table and use a separate raw name.

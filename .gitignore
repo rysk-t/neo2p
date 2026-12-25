@@ -6,3 +6,5 @@ dist/
 python/neo2p/bin/
 python/build/
 python/dist/
+# External neoSoma CNN 1.0 Max model files (the built-in one is res/neosoma_cnn_max.bin)
+*.n2pm

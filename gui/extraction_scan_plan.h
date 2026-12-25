@@ -30,7 +30,7 @@ struct ExtractionScanPlan {
         using Json=nlohmann::json;
         try{
             members=std::make_shared<std::vector<neo2p::Member>>();
-            if(!neo2p::openSession(paths,0,*members,error)||cancel)return false;
+            if(!neo2p::openSession(paths,0,*members,error,false,true)||cancel)return false;
             if(progress)progress->members=int(members->size()),progress->stage=ScanPlanProgress::Inspecting;
             hasPreset=!preset.empty();
             if(hasPreset){

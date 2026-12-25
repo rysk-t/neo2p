@@ -270,6 +270,25 @@ inline bool removeRunEntry(const std::filesystem::path& given,std::error_code& e
     return std::filesystem::remove(given,ec);
 #endif
 }
+// Whether an earlier generated file can be renamed and removed when its
+// successor is ready. Windows refuses that while another program has it open
+// without sharing it (numpy's memory map, for one), and removes no read-only file.
+inline bool checkRunFileReplaceable(const std::filesystem::path& given,std::string& err) {
+    if(!checkRunFile(given,err))return false;
+#ifdef _WIN32
+    const auto p=ioPath(given,48);
+    const DWORD a=GetFileAttributesW(p.c_str());
+    if(a==INVALID_FILE_ATTRIBUTES)return true;  // none
+    DWORD code=0;
+    if(a&FILE_ATTRIBUTE_READONLY)code=ERROR_ACCESS_DENIED;
+    else{
+        const HANDLE h=CreateFileW(p.c_str(),DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if(h==INVALID_HANDLE_VALUE)code=GetLastError();else CloseHandle(h);
+    }
+    if(code)return err="Cannot replace "+logicalPath(p).u8string()+" (open in another program, or read-only?): "+std::error_code(int(code),std::system_category()).message(),false;
+#endif
+    return true;
+}
 // The two FINAL paths need independent expansion (a short parent can have
 // a long carried-over leaf). Do not follow/replace a linked generated entry.
 inline void renameRunEntry(const std::filesystem::path& given,const std::filesystem::path& dest,std::error_code& ec,bool replace=false) {

@@ -246,6 +246,13 @@ class ProgramTests(unittest.TestCase):
             with self.subTest(options=opts), self.assertRaisesRegex(neo2p.Neo2pError, "requires --detector"):
                 neo2p.run(self.tif, self.root / "wrong-soma-wand", fs=10, soma_wand=False, **opts)
 
+    def test_native_usage_identifies_both_cnn_detectors(self):
+        usage = subprocess.run([EXE], capture_output=True, encoding="utf-8").stderr
+        self.assertIn("neoSoma CNN 1.0 Light (--detector neosoma-cnn)", usage)
+        self.assertIn("--cnn-device auto|cpu|gpu", usage)
+        self.assertIn("neoSoma CNN 1.0 Max --detector neosoma-residual-cnn [--cnn-weights FILE.n2pm]", usage)
+        self.assertIn("--cnn-diagnostics", usage)
+
     def test_cnn_detection_replay_and_traces(self):
         out = self.root / "cnn-cpu"
         res = neo2p.run(self.tif, out, fs=10, mc="none", tau=.7, margins=(3, 4, 5, 6), keep_binned=True,
@@ -261,7 +268,7 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(p.ops["cnn_wand_changed"], 0)
         self.assertEqual(p.ops["cnn_backend"], "CPU")
         self.assertNotIn("cnn_fallback", p.ops)
-        self.assertIn("neoSoma CNN (Beta), CPU", res.log)
+        self.assertIn("neoSoma CNN 1.0 Light, CPU", res.log)
         self.assertEqual(len(p.ops["cnn_counts"]), 8)
         self.assertFalse(p.ops["cnn_peak_limit_reached"])
         self.assertGreaterEqual(p.ops["cnn_peak_count"], p.ops["found"])
@@ -318,6 +325,33 @@ class ProgramTests(unittest.TestCase):
         path.write_text(json.dumps(legacy), encoding="utf-8")
         self.assert_same_masks(p.detect(threads=2), raw)
         self.assert_same_masks(p.detect(cnn_wand=True, threads=2), p.stat)
+
+    def test_cnn_match_diameter_replay(self):
+        out = self.root / "cnn-match"
+        res = neo2p.run(self.tif, out, fs=10, mc="none", keep_binned=True, detector="neosoma-cnn", cnn_device="cpu",
+                        diameter=8, cnn_match_diameter=True, threads=2)
+        p = res.planes[0]
+        self.assertTrue(p.ops["detect"]["cnn_match_diameter"])
+        self.assertTrue(p.ops["cnn_match_diameter"])
+        m = p.ops["cnn_match"]
+        self.assertEqual((m["diameter_px"], m["factor_requested"], m["factor"], m["clamped"], m["bypass"]),
+                         (8, 1.5, 1.5, False, False))
+        self.assertEqual(m["grid"], [int(n * 1.5 + 0.5) for n in m["native"]])
+        self.assertEqual([s["factor"] for s in m["supplemental"]], [1.5 * 1.18, 1.5 * 0.87])
+        self.assertIn("input matched to the diameter x1.5", res.log)
+        hist, = res.history()
+        self.assertTrue(hist.settings["detection"]["cnnMatchDiameter"])
+        self.assert_same_masks(p.detect(threads=2), p.stat)
+        self.assertGreater(len(p.detect(cnn_match_diameter=False, threads=2)), 0)
+        # Within 5% of the factor 1 (11.43 to 12.63 px) the option leaves the native result.
+        self.assert_same_masks(p.detect(diameter=12.5, cnn_match_diameter=True, threads=2),
+                               p.detect(diameter=12.5, threads=2))
+        with self.assertRaisesRegex(neo2p.Neo2pError, "not estimated by --auto"):
+            neo2p.run(self.tif, self.root / "cnn-match-auto", fs=10, mc="none", detector="neosoma-cnn", auto=True,
+                      cnn_match_diameter=True, threads=2)
+        with self.assertRaisesRegex(neo2p.Neo2pError, "requires --detector neosoma-cnn"):
+            neo2p.run(self.tif, self.root / "cnn-match-neosoma", fs=10, mc="none", diameter=8, cnn_match_diameter=True,
+                      threads=2)
 
     def test_cnn_trace_classifier(self):
         name = "builtin:neosoma-cnn"

@@ -227,9 +227,12 @@ class Plane:
         Returns fresh ROI dicts in full-image coordinates. Uses the run's crop and detector
         settings, including neoSoma's decay in bins. The results on disk are left alone.
         Override diameter or max_iterations, or the detector's own options (soma_threshold,
-        soma_tau_bins, soma_polarity and soma_wand for neoSoma, cnn_device, cnn_wand and cnn_extra_candidates
-        for neoSoma CNN, or threshold and spatial_scale for Suite2p).
-        Both neoSoma detectors replay the saved contour and soma_multiscale settings.
+        soma_tau_bins, soma_polarity and soma_wand for neoSoma, cnn_device, cnn_wand, cnn_match_diameter and cnn_extra_candidates
+        for neoSoma CNN 1.0 Light, cnn_device, cnn_weights and cnn_match_diameter for native neoSoma CNN 1.0 Max,
+        or threshold and spatial_scale for Suite2p). Max checks the saved model hash unless
+        you explicitly supply cnn_weights, and repeats the run's model (max_model, written by 0.9.7 and later
+        for Max 1.0N and Max 1.1ribo-beta).
+        neoSoma and neoSoma CNN 1.0 Light replay the saved contour and soma_multiscale settings.
         Earlier runs use the primary scale only and use unrefined masks if they predate Magic wand.
         Raises ValueError for settings the standalone detector cannot reproduce.
         """
@@ -268,8 +271,19 @@ class Plane:
         if ops.get("detect_area") and ops.get("detect_area_fraction") != (y1 - y0) * (x1 - x0) / (h * w):
             raise ValueError("detect: --detect cannot repeat a nonrectangular detection area")
         crop = bins[:, y0:y1, x0:x1]
-        if method == "suite2p" and any(not np.isfinite(frame).all() for frame in crop):
-            raise ValueError("detect: --detect cannot repeat Suite2p's filling of non-finite bins")
+        filling = {"suite2p": "Suite2p's", "neosoma-residual-cnn": "neoSoma CNN 1.0 Max's"}.get(method)
+        if filling and any(not np.isfinite(frame).all() for frame in crop):
+            raise ValueError(f"detect: --detect cannot repeat {filling} filling of non-finite bins")
+        if method == "neosoma-residual-cnn":
+            settings["cnn_backend"] = "native"
+            if options.get("cnn_weights") is None:
+                # The executable checks the exact bytes it will use, in a single read.
+                digest = ops.get("cnn_weights_sha256")
+                if not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest):
+                    raise ValueError("detect: missing or invalid Max weights SHA-256 in ops.json")
+                settings["cnn_weights_sha256"] = digest
+                if settings["cnn_weights"] == "":  # the built-in weights
+                    del settings["cnn_weights"]
         if method == "neosoma" and settings["soma_wand"] is False:
             settings["soma_wand_grow"] = False
             # Earlier executables already use unrefined masks and do not accept the new switch.

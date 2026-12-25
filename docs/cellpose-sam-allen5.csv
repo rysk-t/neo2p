@@ -1,0 +1,76 @@
+run,record,labels,rois,matched_iou_0.50,matched_iou_0.65
+max,ABO-502205092,273,290,252,231
+max,ABO-502608215,322,326,287,278
+max,ABO-504637623,205,212,187,175
+max,ABO-510214538,306,302,265,240
+max,ABO-540684467,247,227,203,189
+suite2p,ABO-502205092,273,2016,242,187
+suite2p,ABO-502608215,322,1027,293,244
+suite2p,ABO-504637623,205,3969,184,144
+suite2p,ABO-510214538,306,1172,263,205
+suite2p,ABO-540684467,247,2568,187,126
+suite2p (cells),ABO-502205092,273,556,232,187
+suite2p (cells),ABO-502608215,322,445,277,242
+suite2p (cells),ABO-504637623,205,633,172,144
+suite2p (cells),ABO-510214538,306,459,252,204
+suite2p (cells),ABO-540684467,247,594,163,122
+cellpose.mean,ABO-502205092,273,170,135,119
+cellpose.mean,ABO-502608215,322,196,162,147
+cellpose.mean,ABO-504637623,205,107,82,77
+cellpose.mean,ABO-510214538,306,201,150,129
+cellpose.mean,ABO-540684467,247,132,110,100
+max+cellpose.mean,ABO-502205092,273,312,254,233
+max+cellpose.mean,ABO-502608215,322,350,291,282
+max+cellpose.mean,ABO-504637623,205,230,188,176
+max+cellpose.mean,ABO-510214538,306,334,268,243
+max+cellpose.mean,ABO-540684467,247,242,206,192
+suite2p+cellpose.mean,ABO-502205092,273,2037,245,189
+suite2p+cellpose.mean,ABO-502608215,322,1051,298,249
+suite2p+cellpose.mean,ABO-504637623,205,3972,184,144
+suite2p+cellpose.mean,ABO-510214538,306,1209,273,214
+suite2p+cellpose.mean,ABO-540684467,247,2575,192,130
+suite2p+cellpose.mean (cells),ABO-502205092,273,606,244,189
+suite2p+cellpose.mean (cells),ABO-502608215,322,494,294,248
+suite2p+cellpose.mean (cells),ABO-504637623,205,671,180,144
+suite2p+cellpose.mean (cells),ABO-510214538,306,518,270,214
+suite2p+cellpose.mean (cells),ABO-540684467,247,632,178,128
+cellpose.enhanced,ABO-502205092,273,166,133,120
+cellpose.enhanced,ABO-502608215,322,193,162,151
+cellpose.enhanced,ABO-504637623,205,100,76,71
+cellpose.enhanced,ABO-510214538,306,189,148,120
+cellpose.enhanced,ABO-540684467,247,118,104,97
+max+cellpose.enhanced,ABO-502205092,273,310,254,233
+max+cellpose.enhanced,ABO-502608215,322,344,289,280
+max+cellpose.enhanced,ABO-504637623,205,228,187,175
+max+cellpose.enhanced,ABO-510214538,306,333,267,241
+max+cellpose.enhanced,ABO-540684467,247,235,204,190
+suite2p+cellpose.enhanced,ABO-502205092,273,2034,246,190
+suite2p+cellpose.enhanced,ABO-502608215,322,1050,297,248
+suite2p+cellpose.enhanced,ABO-504637623,205,3978,184,144
+suite2p+cellpose.enhanced,ABO-510214538,306,1207,271,211
+suite2p+cellpose.enhanced,ABO-540684467,247,2572,190,129
+suite2p+cellpose.enhanced (cells),ABO-502205092,273,605,242,190
+suite2p+cellpose.enhanced (cells),ABO-502608215,322,487,290,247
+suite2p+cellpose.enhanced (cells),ABO-504637623,205,669,179,144
+suite2p+cellpose.enhanced (cells),ABO-510214538,306,514,268,211
+suite2p+cellpose.enhanced (cells),ABO-540684467,247,630,176,127
+cellpose.max,ABO-502205092,273,183,175,157
+cellpose.max,ABO-502608215,322,233,222,208
+cellpose.max,ABO-504637623,205,130,116,106
+cellpose.max,ABO-510214538,306,206,194,171
+cellpose.max,ABO-540684467,247,148,138,121
+max+cellpose.max,ABO-502205092,273,293,253,231
+max+cellpose.max,ABO-502608215,322,330,290,280
+max+cellpose.max,ABO-504637623,205,217,188,176
+max+cellpose.max,ABO-510214538,306,308,268,242
+max+cellpose.max,ABO-540684467,247,234,205,190
+suite2p+cellpose.max,ABO-502205092,273,2020,244,189
+suite2p+cellpose.max,ABO-502608215,322,1033,294,245
+suite2p+cellpose.max,ABO-504637623,205,3971,184,144
+suite2p+cellpose.max,ABO-510214538,306,1177,266,207
+suite2p+cellpose.max,ABO-540684467,247,2573,189,126
+suite2p+cellpose.max (cells),ABO-502205092,273,572,237,189
+suite2p+cellpose.max (cells),ABO-502608215,322,463,288,244
+suite2p+cellpose.max (cells),ABO-504637623,205,641,175,144
+suite2p+cellpose.max (cells),ABO-510214538,306,478,261,207
+suite2p+cellpose.max (cells),ABO-540684467,247,621,173,123

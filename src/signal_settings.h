@@ -17,7 +17,7 @@ inline bool detectorClassifier(const std::string& selected) {
 inline std::string compatibleClassifier(DetectMethod method, const std::string& selected, const std::string& beforeSoma) {
     if (!detectorClassifier(selected) || (selected == kSomaClassifier && method == DetectMethod::NeoSoma) ||
         (selected == kCnnClassifier && method == DetectMethod::NeoSomaCnn)) return selected;
-    if (method == DetectMethod::NeoSomaCnn || detectorClassifier(beforeSoma)) return {};
+    if (choosesCells(method) || detectorClassifier(beforeSoma)) return {};
     return beforeSoma;
 }
 
@@ -25,9 +25,9 @@ inline std::string compatibleClassifier(DetectMethod method, const std::string& 
 inline std::string switchedClassifier(DetectMethod previous, DetectMethod next, const std::string& selected,
                                       const std::string& beforeSoma) {
     if (previous != next) {
-        if (next == DetectMethod::NeoSomaCnn) return {};  // already ranked and selected by the CNN
+        if (choosesCells(next)) return {};  // already ranked and selected by the CNN, or Cellpose-SAM's masks
         if (next == DetectMethod::NeoSoma) return kSomaClassifier;
-        if (previous == DetectMethod::NeoSomaCnn && selected.empty() && !detectorClassifier(beforeSoma)) return beforeSoma;
+        if (choosesCells(previous) && selected.empty() && !detectorClassifier(beforeSoma)) return beforeSoma;
     }
     return compatibleClassifier(next, selected, beforeSoma);
 }
@@ -67,6 +67,13 @@ inline nlohmann::json portableSignalSettings(nlohmann::json j,bool known,double 
         for(const auto& root:classifierRoots)if(!root.empty()&&normalized(std::filesystem::u8path(classifier)).parent_path()==normalized(root))globalClassifier=true;
     // Omitted means keep the destination's classifier; empty explicitly means off.
     if(!globalClassifier&&dependent(classifier))j.erase("classifier");
+    if (j["detection"].contains("cnnWeights") && dependent(j["detection"].at("cnnWeights").get<std::string>())) {
+        // An empty path is the built-in model. The hash stays, so that it is not used in place of another one.
+        j["detection"]["cnnWeights"] = "";
+    }
+    // (the downloaded model, an empty path, is found again on the other PC)
+    if (j["detection"].contains("cellposeModel") && dependent(j["detection"].at("cellposeModel").get<std::string>()))
+        j["detection"]["cellposeModel"] = "";
     auto& model=j["filters"]["deepcad"]["model"];
     if(model.is_string()&&dependent(model.get<std::string>()))model="";
     return j;
@@ -94,13 +101,25 @@ inline nlohmann::json detectionSettings(const DetectOptions& o){
     FIELD(somaCrop);FIELD(connected);FIELD(npixNormMin);FIELD(npixNormMax);FIELD(lccdThreshold);
     FIELD(lccdRadius);FIELD(lccdMeanImage);FIELD(somaThreshold);
     j["somaPolarity"]=somaPolarityName(o.somaPolarity);
-    if (o.method == DetectMethod::NeoSomaCnn || o.cnnDevice != CnnDevice::Auto)
+    if (usesCnn(o.method) || o.cnnDevice != CnnDevice::Auto)
         j["cnnDevice"] = cnnDeviceName(o.cnnDevice);
+    if (usesMax(o.method)) {
+        j["cnnWeights"] = o.cnnWeights;
+        if (!o.cnnWeightsSha256.empty()) j["cnnWeightsSha256"] = o.cnnWeightsSha256;
+        // Only when another than the default: settings of Max 1.0 stay as they were before there was a choice.
+        if (o.cnnModel != CnnModel::Max10) j["maxModel"] = cnnModelId(o.cnnModel);
+    }
+    if (usesCellpose(o.method)) {
+        j["cellposeImage"] = cellposeImageName(o.cellposeImage);
+        j["cellposeModel"] = o.cellposeModel;
+    }
     if (o.method == DetectMethod::NeoSoma || o.somaWand != DetectOptions{}.somaWand) j["somaWand"] = o.somaWand;
     if (o.method == DetectMethod::NeoSoma || o.somaWandGrow) j["somaWandGrow"] = o.somaWandGrow;
     if (supportsSomaScales(o.method) || o.somaMultiScale != DetectOptions{}.somaMultiScale)
         j["somaMultiScale"] = o.somaMultiScale;
     if (o.method == DetectMethod::NeoSomaCnn || o.cnnWand != DetectOptions{}.cnnWand) j["cnnWand"] = o.cnnWand;
+    // For Max only when on: its settings with the option off stay as they were before Max had it.
+    if (o.method == DetectMethod::NeoSomaCnn || o.cnnMatchDiameter) j["cnnMatchDiameter"] = o.cnnMatchDiameter;
 #undef FIELD
     j["method"]=int(o.method);return j;
 }
@@ -115,14 +134,32 @@ inline void readDetectionSettings(const nlohmann::json& j,DetectOptions& o){
     // Preserve the explicitly requested dark-core pass in earlier presets; otherwise the current default.
     const auto polarity = j.value("somaPolarity", std::string(j.value("somaDarkCores", false) ? "both" : somaPolarityName(DetectOptions{}.somaPolarity)));
     if (!parseSomaPolarity(polarity, o.somaPolarity)) throw std::runtime_error("Invalid neoSoma polarity");
-    if (!parseCnnDevice(j.value("cnnDevice", std::string("auto")), o.cnnDevice))
+    const int method = j.value("method", int(o.method));
+    if (method < 0 || method > int(lastDetectMethod)) throw std::runtime_error("Invalid detector");
+    const bool max = usesMax(DetectMethod(method));
+    // Absent in the settings of the other detectors: the mean image and the downloaded model.
+    if (!parseCellposeImage(j.value("cellposeImage", std::string(cellposeImageName(DetectOptions{}.cellposeImage))), o.cellposeImage))
+        throw std::runtime_error("Invalid Cellpose-SAM image");
+    o.cellposeModel = usesCellpose(DetectMethod(method)) ? j.value("cellposeModel", std::string()) : std::string();
+    o.cellposeLoaded.reset();
+    o.cellposeProjections.reset();
+    if (!parseCnnDevice(j.value("cnnDevice", std::string(max ? "cpu" : "auto")), o.cnnDevice))
         throw std::runtime_error("Invalid neoSoma CNN device");
+    o.cnnWeights = max ? j.value("cnnWeights", std::string()) : std::string();
+    o.cnnWeightsSha256 = max ? j.value("cnnWeightsSha256", std::string()) : std::string();
+    o.residualModel.reset();
+    o.max11Model.reset();
+    o.cnnModel = CnnModel::Max10;
+    if (max && j.contains("maxModel") && !parseCnnModel(j.at("maxModel").get<std::string>(), o.cnnModel))
+        throw std::runtime_error("Invalid Max model");
     o.somaWand = j.value("somaWand", DetectOptions{}.somaWand);
     o.somaWandGrow = j.value("somaWandGrow", DetectOptions{}.somaWandGrow);
     o.somaMultiScale = j.value("somaMultiScale", DetectOptions{}.somaMultiScale);
     o.cnnWand = j.value("cnnWand", DetectOptions{}.cnnWand);
-    int method = j.value("method", int(o.method));
-    if (method < 0 || method > int(DetectMethod::NeoSomaCnn)) throw std::runtime_error("Invalid detector");
+    // Absent in earlier settings: off, the native image as before.
+    o.cnnMatchDiameter = j.value("cnnMatchDiameter", DetectOptions{}.cnnMatchDiameter);
+    if (o.cnnMatchDiameter && !usesCnn(DetectMethod(method)))
+        throw std::runtime_error("cnnMatchDiameter applies to neoSoma CNN 1.0 Light and Max only");
     o.method = DetectMethod(method);
 }
 inline nlohmann::json extractionSettings(const ExtractOptions& o){
@@ -154,7 +191,7 @@ inline preprocess::Filters readFilterSettings(const nlohmann::json& j){
 }
 template<class Options> nlohmann::json signalSettings(const Options& o,int maxBins,int xbin){
     return {{"version",1},{"tau",o.tau},{"nbinned",maxBins},{"binSize",o.binSize},{"xbin",xbin},
-        {"denoise",o.denoise},{"denoiseBlock",o.denoiseBlock},{"margin",o.margin},{"detectArea",o.detectArea.polygons},{"minDiameterUm",o.minDiameterUm},
+        {"denoise",o.denoise},{"denoiseBlock",o.denoiseBlock},{"margin",o.margin},{"marginMode",o.marginAuto?"auto":"manual"},{"detectArea",o.detectArea.polygons},{"minDiameterUm",o.minDiameterUm},
         {"classifier",o.classifier},{"detection",detectionSettings(o.detect)},{"extraction",extractionSettings(o.extract)},
         {"filters",filterSettings(o.preprocessing.filters)}};
 }
@@ -164,6 +201,10 @@ template<class Options> void readSignalSettings(const nlohmann::json& j,Options&
     o.denoise=j.at("denoise");o.denoiseBlock=j.at("denoiseBlock");o.minDiameterUm=j.at("minDiameterUm");
     if(j.contains("classifier"))o.classifier=j.at("classifier");
     for(int i=0;i<4;++i)o.margin[i]=j.at("margin").at(i).get<int>();
+    // (settings from before 2026-12-22 have no mode: the px in them were given)
+    const auto marginMode=j.value("marginMode",std::string("manual"));
+    if(marginMode!="auto"&&marginMode!="manual")throw std::runtime_error("Invalid margin mode");
+    o.marginAuto=marginMode=="auto";
     // (settings from before the area, and presets, have none: the area set stays)
     if(j.contains("detectArea")){
         DetectArea area;j.at("detectArea").get_to(area.polygons);

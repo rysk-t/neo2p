@@ -4,6 +4,7 @@
 
 #include "cells.h"
 #include "cnn/classifier.h"
+#include "cellpose/detector.h"
 #include "cnn/cell_fit.h"
 #include "finite_bits.h"
 
@@ -22,7 +23,7 @@ using neo2p::core::vproc::detail::fmt;
 
 bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const FrameSource& frame, const ExtractOptions& o,
                   const std::string& classifier, const fs::path& outDir, CellsOutput& out, std::string& report, std::string& err,
-                  const std::atomic<bool>* cancel, const TraceExtractor& alternate) {
+                  const std::atomic<bool>* cancel, const TraceExtractor& alternate, TraceProgress* progress) {
     out = CellsOutput{};
     for(const auto* f:{L"F.npy",L"Fneu.npy",L"spks.npy",L"stat.npy",L"stat.json",L"iscell.npy"})
         if(!checkRunFile(outDir/f,err))return false;
@@ -35,20 +36,42 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
         for (const auto& roi : stat)
             if (!core::finiteBits(roi.somaScore) || roi.somaScore < 0 || roi.somaScore > 1)
                 return err = "The neoSoma classifier needs scores from a new neoSoma detection", false;
+    const auto at = [&](TraceProgress::Step step) { if (progress) progress->step = step; };
+    const FrameSource counted = [&](int t, float* buf) {
+        const bool there = frame(t, buf);
+        ++progress->frames;
+        return there;
+    };
+    if (progress) progress->readFrames(T);
     const auto t0 = std::chrono::steady_clock::now();
     Masks m;
     createMasks(stat, Ly, Lx, o, m);
     if(alternate){if(!alternate(m,out.F,out.Fneu,err))return false;}
-    else extractTraces(m, T, size_t(Ly) * Lx, frame, o.threads, out.F, out.Fneu);
+    else extractTraces(m, T, size_t(Ly) * Lx, progress ? counted : frame, o.threads, out.F, out.Fneu);
     if (cancel && cancel->load()) return err = "Canceled", false;
     const auto t1 = std::chrono::steady_clock::now();
     const int n = int(stat.size());
+    at(TraceProgress::Deconvolution);
     out.spks = deconvolveTraces(out.F, out.Fneu, T, o, stat);
     const auto t2 = std::chrono::steady_clock::now();
+    at(TraceProgress::Classifier);
     if (cnnCells) {
         if (!cnn::classifyCells(stat, out.F, out.Fneu, T, out.iscell, err)) return false;
-        report += fmt("neoSoma CNN classifier %s, cut %.2f\n", cnn::cell_fit::id, cnn::cell_fit::threshold);
+        report += fmt("neoSoma CNN 1.0 Light classifier %s, cut %.2f\n", cnn::cell_fit::id, cnn::cell_fit::threshold);
     } else if (!classifier.empty()) out.iscell = cls.run(stat);
+    // A ROI that Cellpose-SAM found is a cell by its shape: the classifier, which judges by the activity, does not
+    // take it away. Its probability stays where it is the classifier's of a ROI of the other detector (found by
+    // both), and is unknown for a mask of Cellpose-SAM alone.
+    if (!out.iscell.empty()) {
+        int kept = 0;
+        for (size_t i = 0; i < stat.size(); ++i) {
+            if (!cellpose::foundByCellpose(stat[i])) continue;
+            kept += !(out.iscell[2 * i] > 0);
+            out.iscell[2 * i] = 1.;
+            if (stat[i].detectedBy == cellpose::detectorName) out.iscell[2 * i + 1] = std::numeric_limits<double>::quiet_NaN();
+        }
+        if (kept) report += fmt("Cellpose-SAM: %d ROIs kept as cells against the classifier\n", kept);
+    }
     const auto extra = std::count_if(stat.begin(), stat.end(), [](const RoiStat& r) { return r.somaDiameterOffset != 0; });
     if (extra) {
         // A new diameter is a suggestion for review. Give it a priority, but
@@ -59,7 +82,7 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
             std::string unused;
             if (cnn::validCandidates(stat, unused)) {
                 if (!cnn::classifyCells(stat, out.F, out.Fneu, T, out.iscell, err)) return false;
-                report += fmt("neoSoma CNN review scores %s for additional diameters only\n", cnn::cell_fit::id);
+                report += fmt("neoSoma CNN 1.0 Light review scores %s for additional diameters only\n", cnn::cell_fit::id);
             } else {
                 for (size_t i = 0; i < stat.size(); ++i) out.iscell[2 * i + 1] = stat[i].somaScore;
             }
@@ -74,6 +97,7 @@ bool cellsAndSave(std::vector<RoiStat>& stat, int Ly, int Lx, int T, const Frame
         report += fmt("Additional soma diameter candidates: %d (initially Not a cell)\n", int(extra));
     }
     out.extractSeconds = std::chrono::duration<double>(t1 - t0).count(), out.deconvSeconds = std::chrono::duration<double>(t2 - t1).count();
+    at(TraceProgress::Writing);
     std::error_code ec;
     fs::create_directories(ioPath(outDir,48), ec);
     if(ec)return err="Cannot create cell output directory: "+outDir.u8string(),false;

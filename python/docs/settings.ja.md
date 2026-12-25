@@ -26,9 +26,9 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 | 設定 | オプション | 値 | 意味 [既定] |
 |---|---|---|---|
 | `preset` | `--preset` | `"rcamp3"`、`"jgcamp7f"` | 指示薬ごとの設定。ほかのすべての設定より先に適用されます。`rcamp3`: `tau` 1.5、`xbin` 2、`diameter` 10、`spatial_scale` 1、`threshold` 0.5、`high_pass` 50、`denoise` オン、`margins` 20, 4, 16, 16。`jgcamp7f`: `tau` 0.7、`diameter` 10。[なし] |
-| `tau` | `--tau` | 秒 | 指示薬の減衰時間。deconvolution と、neoSoma CNN 以外の自動ビン幅に使います。[1] |
-| `fs` | `--fs` | Hz | フレームレート。[記録から取得。フレームレートを持たない TIFF では指定が必要] |
-| `diameter` | `--diameter` | px、2〜200 | 細胞の直径。neoSoma では細胞体の外径です。neoSoma CNN では ROI 統計にのみ使います。[12] |
+| `tau` | `--tau` | 秒 | 指示薬の減衰時間。deconvolution と、CNN 以外の自動ビン幅に使います。[1] |
+| `fs` | `--fs` | Hz | フレームレート。[記録から取得（ScanImage の TIFF を含む）。フレームレートを持たない TIFF では指定が必要] |
+| `diameter` | `--diameter` | px、2〜200 | 細胞の直径。neoSoma では細胞体の外径です。両 CNN では ROI 統計にのみ使います（`cnn_match_diameter` がオンのときを除く）。[12] |
 | `auto` | `--auto` | `True` | 平均像から細胞の大きさを推定し、`diameter`、`spatial_scale`、`min_size` を決めます。[オフ] |
 | `threads` | `--threads` | 個数 | スレッド数。[0: 論理プロセッサごとに 1] |
 
@@ -97,16 +97,23 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 | 設定 | オプション | 値 | 意味 [既定] |
 |---|---|---|---|
 | `cells` | `--no-cells` | `False` | `False` で、サマリー画像までで止めます（検出、トレース、ラベルは作りません）。[`True`] |
-| `detector` | `--detector` | `"neosoma"`、`"neosoma-cnn"`、`"suite2p"`、`"lccd"`、`"hybrid"` | 検出器。`hybrid` は、suite2p の ROI に、重ならない LCCD の ROI を足します。[neosoma] |
-| `cnn_device` | `--cnn-device` | `"auto"`、`"cpu"`、`"gpu"` | neoSoma CNN (Beta) 専用。自動では OpenCL 対応 GPU を優先し、使えない場合は CPU で実行します。GPU 指定には対応ドライバーが必要です。[auto] |
-| `cnn_wand` | `--cnn-wand`、`--no-cnn-wand` | bool | 蛍光抽出の前に円に近い CNN マスクを補正します。[True] |
+| `detector` | `--detector` | `"neosoma"`、`"neosoma-cnn"`、`"neosoma-residual-cnn"`、`"suite2p"`、`"lccd"`、`"cellpose-sam"`、`"max-cellpose-sam"`、`"suite2p-cellpose-sam"` | `"neosoma"` は既定の neoSoma、`"neosoma-cnn"` は内蔵の neoSoma CNN 1.0 Light、`"neosoma-residual-cnn"` は本体の neoSoma CNN 1.0 Max です。`"cellpose-sam"` は Cellpose-SAM 単独、`"max-cellpose-sam"` は neoSoma CNN 1.0 Max の ROI を残し、同じ細胞でない Cellpose-SAM のマスクを足します。`"suite2p-cellpose-sam"` は Suite2p の ROI に同じ規則で足します（[docs/cellpose-sam.ja.md](../../docs/cellpose-sam.ja.md)）。廃止した `"hybrid"`（suite2p の ROI に、重ならない LCCD の ROI を足す）は、以前のスクリプトのために今も動き、別の検出器に読み替えません。[neosoma] |
+| `cnn_device` | `--cnn-device` | `"auto"`、`"cpu"`、`"gpu"` | 既定は Light で自動、Max で CPU。GPU は OpenCL 必須で、Max ではエンコーダーに使います。CPU への切替は自動の場合のみです。 |
+| `cnn_weights` | `--cnn-weights` | パス | Max のみ。変換済みの `.n2pm` を指定します。[内蔵の重み] |
+| `cnn_weights_sha256` | `--cnn-weights-sha256` | 16 進数 64 桁 | 本体で使う Max の重みの SHA-256 を任意指定できます。一致しなければ停止します。 |
+| `max_model` | `--max-model` | `"max-1.0"`、`"max-1.0n"`、`"max-1.1ribo-beta"` | Max のみ（単独、または Cellpose-SAM との併用）。モデルを選びます。`max-1.0n` は同じネットワークでノイズを加えて学習した重み（内蔵の重みのみ）、`max-1.1ribo-beta` は試験的なモデルで `cnn_match_diameter` は使えません。[モデルの説明](../../docs/neosoma-max-models.ja.md)を参照。[`"max-1.0"`] |
+| `cnn_wand` | `--cnn-wand`、`--no-cnn-wand` | bool | 蛍光抽出の前に円に近い neoSoma CNN 1.0 Light のマスクを補正します。[True] |
+| `cnn_match_diameter` | `--cnn-match-diameter`、`--no-cnn-match-diameter` | bool | 両 CNN。`diameter` が検出器の基準径 12 px（製品の既定値）になるようビンを拡大・縮小して検出します。細胞が 12 px よりずっと小さい粗い撮影や、ずっと大きい撮影向けです。倍率は 12 / `diameter` で 0.5〜3 倍に制限し、1 との差が 5% 未満（約 11.43〜12.63 px）なら何も変えません。マスクは元の画素に戻し、倍率と格子を `ops["cnn_match"]` に記録します。`diameter` が既定の 12 のままなら何も変わりません。`auto` とは併用できません。[False] |
+| `cellpose_image` | `--cellpose-image` | `"mean"`、`"enhanced"`、`"max"` | Cellpose-SAM を使うとき、検出用のビンから作って読ませる画像。平均画像、Suite2p の強調平均画像、最大値投影のいずれかです（ここの `"max"` は最大値投影で、検出器の neoSoma CNN 1.0 Max ではありません）。[mean] |
+| `cellpose_model` | `--cellpose-model` | パス | Cellpose-SAM を使うとき、この PC にある公式モデルファイル `cpsam_v2`。サイズと SHA-256 を確かめてから使います。[ユーザーフォルダーにダウンロードしたファイル] |
+| `cellpose_download` | `--cellpose-download` | `"yes"`、`"no"` | Cellpose-SAM を使うとき、モデルファイル（1.23 GB）が PC にない場合にダウンロードしてよいか。`"no"` では実行を止め、ファイルの置き場所を示します。ダウンロードの前に確認は出ません。始めるときに、その旨と配布条件（NOTICE.md を参照）を `verbose` の指定にかかわらず表示します。[yes] |
 | `nbins` | `--nbins` | 個数 | 検出に使うビンの上限。[5000] |
-| `bin` | `--bin` | フレーム数 | 1 ビンのフレーム数。自動では `nbins` の上限に合わせ、neoSoma CNN は約 1 秒（最低 2 ビン必要）、ほかの検出器は `tau` × `fs` を目安にします。 |
+| `bin` | `--bin` | フレーム数 | Light は約 1 秒（最低 2 ビン）、Max は 1 秒分を整数に丸めた幅で固定（最低 32 ビン）です。Max では省略してください。ほかの検出器は `tau` × `fs` が目安で、いずれもビン数の上限は `nbins` です。 |
 | `threshold` | `--threshold` | 0.01〜100 | suite2p の `threshold_scaling`。大きいほど ROI が減ります。[1] |
 | `spatial_scale` | `--spatial-scale` | 0〜4 | suite2p の空間スケール。0 は推定。[0] |
 | `high_pass` | `--high-pass` | ビン数 | 検出用の時間方向ハイパスの窓。[100] |
 | `denoise` | `--denoise`、`--no-denoise` | `True`、`False` | 検出の前に suite2p の PCA denoise をかけます（suite2p と、hybrid の suite2p 側）。`False` は `--no-denoise` として渡され、preset のオンを消します。[オフ] |
-| `margins` | `--margins` | `(top, bottom, left, right)` px（上、下、左、右） | 検出から外す縁の幅。[0, 0, 0, 0] |
+| `margins` | `--margins` | `(top, bottom, left, right)` px（上、下、左、右）、`"auto"` | 検出から外す縁の幅。揺れ補正の最大の移動量のほうが大きい側は、そちらを使います。`"auto"`: suite2p の `compute_crop` と同じ決め方で、揺れ補正の結果から面ごとに計算します（GUI の既定）。使った px は `ops["margins"]` に残ります。neoSoma CNN 1.0 Max では、値のある 1 秒のビンが 75% に満たない縁の画素も外します（`ops["detect_missing"]`）。[0, 0, 0, 0] |
 | `detect_area` | `--detect-area` | 多角形 `[(x, y), ...]`、または多角形のリスト | この中だけで ROI を探します。角は画像に対する割合（0〜1）。複数の多角形は合わせた範囲になります。[画像全体] |
 | `max_iterations` | `--max-iterations` | 個数 | ROI の数の上限（suite2p 1.x の `max_ROIs`。反復回数ではありません）。[20000] |
 | `connected` | `--connected` | `True` | 各 ROI を、最も強い画素につながった部分だけに切ります。[オフ] |
@@ -114,10 +121,10 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 | `soma_polarity` | `--soma-polarity` | `"auto"`、`"bright"`、`"dark"`、`"both"` | neoSoma が探す細胞体。明るく活動するもの、明るい輪に囲まれた暗いもの、または両方。`auto`: 暗い輪が優勢でなければ明るいもの、優勢なら暗いものだけ（血管や影のある視野では細胞の大半を失うことがあります）。neoSoma のときだけ使えます。[both] |
 | `soma_wand` | `--soma-wand`、`--no-soma-wand` | bool | 採点と蛍光抽出の前に円に近い neoSoma マスクを補正します。[True] |
 | `soma_wand_grow` | `--soma-wand-grow` | bool | 外側の輪郭を画像から確認できた場合に neoSoma のマスクへ画素を追加します。`soma_wand` が必要です。[False] |
-| `soma_multiscale` | `--soma-multiscale`、`--no-soma-multiscale` | bool | 両方の neoSoma 検出器で基準径の ±15% も探索します。追加候補には `stat.json` に `soma_diameter_offset_pct` を記録し、抽出後の初期ラベルを 0 にします。[True] |
+| `soma_multiscale` | `--soma-multiscale`、`--no-soma-multiscale` | bool | neoSoma と neoSoma CNN 1.0 Light で基準径の ±15% も探索します。追加候補には `stat.json` に `soma_diameter_offset_pct` を記録し、抽出後の初期ラベルを 0 にします。[True] |
 | `lccd_threshold` | `--lccd-threshold` | 0 より大きい値 | LCCD の候補のしきい値。[3.5] |
 | `min_size` | `--min-size` | µm | これより小さい ROI を「細胞でない」にします。[0: なし] |
-| `optimize` | `--optimize` | `True` | 実行の前に、1 つの面で検出の設定を探します。neoSoma CNN では使えません。[オフ] |
+| `optimize` | `--optimize` | `True` | 実行の前に、1 つの面で検出の設定を探します。両 CNN では使えません。[オフ] |
 | `optimize_trials` | `--optimize-trials` | 個数 | 試行の上限。[0: すべて] |
 | `optimize_bins` | `--optimize-bins` | 0、または 2 以上 | 探索に使うビンの上限。[1000。0: すべて] |
 
@@ -131,20 +138,30 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 
 | 設定 | オプション | 値 | 意味 [既定] |
 |---|---|---|---|
-| `classifier` | `--classifier` | 分類器の `.json`、`"builtin:suite2p"`、`"builtin:neosoma"`、`"builtin:neosoma-cnn"` | 2 種類の neoSoma 分類器にはそれぞれ対応する検出器の得点が必要です。CNN 専用分類器は既定でオフです。CNN 検出時に有効にすると候補を増やし、抽出後に波形を使って判定します。`run` では `cells=True` で `rois` を指定せずに検出します。初期閾値は 0.30 です。[neoSoma では `builtin:neosoma`。残りの検出器と `rois` を渡したときは、本体の横の `neo2p_classifier.json`、`rcamp3_classifier.json`、`s2p_classifier.json`、次に `~/.neo2p` のもの、なければ `builtin:suite2p`] |
+| `classifier` | `--classifier` | 分類器の `.json`、`"builtin:suite2p"`、`"builtin:neosoma"`、`"builtin:neosoma-cnn"` | 2 種類の neoSoma 分類器にはそれぞれ対応する検出器の得点が必要です。neoSoma CNN 1.0 Light 専用の分類器（`builtin:neosoma-cnn`）は既定でオフです。有効にすると候補を増やし、抽出後に波形を使って判定します。`run` では `cells=True` で `rois` を指定せずに検出します。初期閾値は 0.30 です。[neoSoma では `builtin:neosoma`、両 CNN ではオフ。残りの検出器と `rois` を渡したときは、本体の横の `neo2p_classifier.json`、`rcamp3_classifier.json`、`s2p_classifier.json`、次に `~/.neo2p` のもの、なければ `builtin:suite2p`] |
 
 ## ほかの関数のオプション
 
-`neo2p.detect()`（`neo2p --detect`）:
+**neoSoma CNN 1.0 Max** は `detector="neosoma-residual-cnn"` で選びます。単独の `neo2p.detect()` に限り `cnn_backend` があります。`cnn_weights` がなければ既定は `"native"` で、本体が内蔵の重みを使います。`cnn_weights` を渡すと既定は従来の PyTorch 照合（`"torch"`）になるため、`.n2pm` を使うときは `"native"` を指定します。いずれも `image`、`crop`、`threads` に対応します。[1 秒平均の入力と使用例](../README.ja.md#neosoma-cnn-10-max)を参照してください。
+
+`neo2p.detect()` が本体の `neo2p --detect` に渡すオプションは次のとおりです。
 
 | オプション | 値 | 意味 [既定] |
 |---|---|---|
 | `image` | `(Ly, Lx)` | 動画が画像の一部を切り出したものであるときの、画像全体の大きさ。 |
 | `crop` | `(y0, x0)` | 切り出しが画像全体のどこから始まるか。 |
-| `detector` | `"neosoma"`、`"neosoma-cnn"`、`"suite2p"` | 検出器。[neosoma] |
-| `cnn_device` | `"auto"`、`"cpu"`、`"gpu"` | neoSoma CNN 用。実行の設定と同じ。[auto] |
-| `cnn_wand` | bool | Magic wand で円に近い CNN マスクを補正します。[True] |
+| `detector` | `"neosoma"`、`"neosoma-cnn"`、`"neosoma-residual-cnn"`、`"suite2p"`、`"cellpose-sam"`、`"max-cellpose-sam"`、`"suite2p-cellpose-sam"` | `"neosoma"` は既定の neoSoma、`"neosoma-cnn"` は内蔵の neoSoma CNN 1.0 Light です。Max は上記を参照してください。Cellpose-SAM を使う 3 つは実行の設定と同じです。[neosoma] |
+| `cnn_device` | `"auto"`、`"cpu"`、`"gpu"`、`"cuda"` | 実行の設定と同じ。PyTorch 照合では CPU（既定）と CUDA（指定時は自動切替なし）のみです。 |
+| `cnn_weights` | パス | Max で本体に渡す `.n2pm`［内蔵の重み］、または照合用の信頼できる PyTorch state dict（照合では必須）です。 |
+| `cnn_weights_sha256` | 16 進数 64 桁 | 本体で使う Max の重みの SHA-256 を任意指定できます。 |
+| `max_model` | `"max-1.0"`、`"max-1.0n"`、`"max-1.1ribo-beta"` | 実行の設定と同じ。後の2つは本体での実行のみです。[`"max-1.0"`] |
+| `cnn_diagnostics` | bool | Max で `out` を指定したとき、入力面と中間結果も保存します。[False] |
+| `cnn_wand` | bool | Magic wand で円に近い neoSoma CNN 1.0 Light のマスクを補正します。[True] |
+| `cnn_match_diameter` | bool | 実行の設定と同じ（両 CNN、`diameter` とともに指定）。PyTorch 照合は、拡大・縮小したビンが 2 GiB を超えるとエラーになります。[False] |
 | `cnn_extra_candidates` | bool | `extract(..., classifier="builtin:neosoma-cnn")` 用に候補を約 1.5 倍に広げます。[False] |
+| `cellpose_image` | `"mean"`、`"enhanced"`、`"max"` | Cellpose-SAM を使うとき、検出用のビンから作って読ませる画像。平均画像、Suite2p の強調平均画像、最大値投影のいずれかです（ここの `"max"` は最大値投影で、検出器の neoSoma CNN 1.0 Max ではありません）。[mean] |
+| `cellpose_model` | パス | Cellpose-SAM を使うとき、この PC にある公式モデルファイル `cpsam_v2`。サイズと SHA-256 を確かめてから使います。[ユーザーフォルダーにダウンロードしたファイル] |
+| `cellpose_download` | `"yes"`、`"no"` | Cellpose-SAM を使うとき、モデルファイル（1.23 GB）が PC にない場合にダウンロードしてよいか。`"no"` では実行を止め、ファイルの置き場所を示します。ダウンロードの前に確認は出ません。始めるときに、その旨と配布条件（NOTICE.md を参照）を `verbose` の指定にかかわらず表示します。[yes] |
 | `diameter` | px | 実行の設定と同じ。[12] |
 | `spatial_scale` | 0〜4 | 実行の設定と同じ。[0] |
 | `threshold` | 0.01〜100 | 実行の設定と同じ。[1] |
@@ -154,7 +171,7 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 | `soma_polarity` | 実行の設定と同じ | 実行の設定と同じ。[both] |
 | `soma_wand` | bool | 採点と蛍光抽出の前に円に近い neoSoma マスクを補正します。[True] |
 | `soma_wand_grow` | bool | 外側の輪郭を画像から確認できた場合に neoSoma のマスクへ画素を追加します。`soma_wand` が必要です。[False] |
-| `soma_multiscale` | bool | 両方の neoSoma 検出器で基準径の ±15% も探索します。追加候補には `stat.json` に `soma_diameter_offset_pct` を記録し、抽出後の初期ラベルを 0 にします。[True] |
+| `soma_multiscale` | bool | neoSoma と neoSoma CNN 1.0 Light で基準径の ±15% も探索します。追加候補には `stat.json` に `soma_diameter_offset_pct` を記録し、抽出後の初期ラベルを 0 にします。[True] |
 | `threads` | 個数 | スレッド数。[すべて] |
 
 `neo2p.extract()`（`neo2p --extract`）:
@@ -164,7 +181,7 @@ print(neo2p.run_args(s, tau=0.7))                                   # その呼�
 | `fs` | Hz | フレームレート。必須。 |
 | `tau` | 秒 | 指示薬の減衰時間。必須。 |
 | `image` | `(Ly, Lx)` | 画像の大きさ。横に `ops.json` のない raw int16 の動画で使います。 |
-| `classifier` | 実行の設定と同じ | 指定しないと `iscell` は作られません。`builtin:neosoma-cnn` には `detect` または `stat.json` から `cnn_score` を含む ROI を渡してください。 |
+| `classifier` | 実行の設定と同じ | 指定しないと `iscell` は作られません。`builtin:neosoma-cnn` には `detect` または `stat.json` から neoSoma CNN 1.0 Light の `cnn_score` を含む ROI を渡してください。 |
 | `valid` | フレームごとの 0 / 1 のベクトル | 使うフレーム。 |
 | `threads` | 個数 | スレッド数。[すべて] |
 

@@ -1,7 +1,7 @@
 @echo off
 rem neo2p: the Windows download. Builds with icx if installed, without Intel MKL and with AVX2 required
 rem (build.bat nomkl test dist), then dist\neo2p-<VERSION>-windows-x64.zip: neo2p.exe, neo2p-view.exe, README.md, README.ja.md,
-rem LICENSE, NOTICE.md. suite2p's default classifier is built into the programs (res\suite2p_classifier.json).
+rem Max guides, LICENSE, NOTICE.md. suite2p's default classifier is built into the programs (res\suite2p_classifier.json).
 rem
 rem   tools\package_windows.bat [VERSION] [mkl]     VERSION: v1.0 etc. (default: v<the commit's day>-<hash>)
 rem
@@ -37,6 +37,10 @@ if exist dist\%NAME%.zip del dist\%NAME%.zip
 mkdir dist\%NAME%
 for %%F in (%PACKAGE_BUILD%\neo2p.exe %PACKAGE_BUILD%\neo2p-view.exe README.md README.ja.md LICENSE NOTICE.md) do (
   copy /y %%F dist\%NAME%\ >nul || (echo Cannot copy %%F & exit /b 1)
+)
+mkdir "dist\%NAME%\docs" || exit /b 1
+for %%F in (docs\neosoma-max.md docs\neosoma-max.ja.md docs\neosoma-max-models.md docs\neosoma-max-models.ja.md) do (
+  copy /y "%%F" "dist\%NAME%\docs\" >nul || (echo Cannot copy %%F & exit /b 1)
 )
 rem Windows' tar.exe (bsdtar, in Windows 10 1803 and later), not PowerShell 5.1's Compress-Archive: that one writes the
 rem paths in the zip with \, which unzip on macOS and Linux warns about (2026-11-29).

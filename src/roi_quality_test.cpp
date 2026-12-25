@@ -3,6 +3,8 @@
 
 #include "s2p_run.h"
 #include "s2p_view.h"
+#include "post_run.h"
+#include "detection_history.h"
 #include "s2p_select.h"
 #include "cells.h"
 #include "finite_bits.h"
@@ -196,12 +198,23 @@ void testMaskedExtraction(const fs::path& dir) {
         o.neuropilCoefficient = coeff;
         neo2p::CellsOutput out;
         std::string report, err;
+        s2p::Progress progress;
+        progress.set("Traces", 5);
+        std::atomic<int> reading{0};
         auto frame = [&](int t, float* v) {
+            const auto now = progress.snapshot();
+            reading += now.stage == "Traces" && now.step == neo2p::TraceProgress::Frames && now.total == 5 && now.done < 5;
             std::fill_n(v, 256, t == 2 ? nan : 10.f);
             v[136] = t == 1 ? nan : 20.f;
             return true;
         };
-        require(neo2p::cellsAndSave(stat,16,16,5,frame,o,"",dir,out,report,err), err);
+        require(neo2p::cellsAndSave(stat,16,16,5,frame,o,"",dir,out,report,err,nullptr,{},&progress.traces), err);
+        require(reading == 5 && progress.traces.frames == 5, "every frame read is counted for the progress bar");
+        const auto last = progress.snapshot();
+        require(last.step == neo2p::TraceProgress::Writing && last.done == 5 && last.total == 5, "the bar stays full after the frames");
+        progress.set("next stage", 3, 1);
+        const auto next = progress.snapshot();
+        require(next.step == neo2p::TraceProgress::None && next.done == 1 && next.total == 3, "a new stage has its own count");
         for (int t = 0; t < 5; ++t)
             require(std::isnan(out.F[t]) == (t == 1) && std::isnan(out.Fneu[t]) == (t == 2) &&
                     std::isnan(out.spks[t]) == (t == 1 || (coeff && t == 2)), "spike dependency mask");
@@ -1103,7 +1116,7 @@ void testAtomicRoiEdit(const fs::path& baseDir,size_t length=0) {
             many.chosen==std::set<int>{0,1,2,5}&&many.active==2&&many.anchor==-1,"Selection: removed all at once as one by one");
         std::puts("  PASS  many ROIs to the junk and back in one pass, the selection renumbered");
     }
-    for(int operation=0;operation<4;++operation){ // remove, add, restore final, restore one of two
+    for(int operation=0;operation<5;++operation){ // remove, add, restore final, restore one of two, add two together
         const auto dir=root/("op-"+std::to_string(operation));fs::create_directory(dir);
         std::string err;
         s2p::PlaneData seed;seed.dir=dir;seed.W=seed.H=16;seed.T=8;seed.fs=10;
@@ -1117,16 +1130,18 @@ void testAtomicRoiEdit(const fs::path& baseDir,size_t length=0) {
         require(neo2p::writeOpsNpy(dir,seed.ops,err),err);
         s2p::PlaneData p;require(s2p::loadPlane(dir,p,err),err);
         s2p::roiMeasures(p,nullptr,true);
-        if(operation>=2){require(s2p::removeRois(p,operation==2?std::vector<int>{0}:std::vector<int>{0,1},err),err);}
+        if(operation==2||operation==3){require(s2p::removeRois(p,operation==2?std::vector<int>{0}:std::vector<int>{0,1},err),err);}
         p.dir=neo2p::logicalPath(p.dir); // exercise expansion at the API boundary
         const auto original=p;const auto disk=snapshot(dir);
         s2p::Source src;src.W=src.H=16;src.T=8;src.fs=10;
         src.frame=[](int t,const auto&,const auto& bufs){for(auto* v:bufs)std::fill_n(v,256,10.f+float(t));return true;};
         s2p::RoiStat manual;manual.xpix={8};manual.ypix={10};manual.lam={1};manual.npix=1;
+        s2p::RoiStat beside=manual;beside.xpix={9};
         const std::atomic<bool> cancel{false};
         auto edit=[&](const s2p::RoiEditTestHooks* hooks){
             if(operation==0)return s2p::removeRois(p,{0},err,hooks);
             if(operation==1)return s2p::addRoi(p,manual,src,0,err,cancel,nullptr,hooks);
+            if(operation==4)return s2p::addRois(p,{manual,beside},src,0,err,cancel,nullptr,hooks);
             return s2p::restoreJunk(p,{0},err,hooks);
         };
         const auto untouched=[&]{
@@ -1152,14 +1167,16 @@ void testAtomicRoiEdit(const fs::path& baseDir,size_t length=0) {
         }
         require(edit(nullptr),err);
         const auto refreshed=s2p::calculateRoiMeasures(p,true);
-        require(refreshed.baseComputed==(operation==1?1:0)&&refreshed.advancedComputed==(operation==1?1:0)&&
+        const int added=operation==1?1:operation==4?2:0;
+        require(refreshed.baseComputed==added&&refreshed.advancedComputed==added&&
                 refreshed.imageComputed==int(p.stat.size()),"Real add/remove/restore preserves cached traces and invalidates spatial context");
         s2p::PlaneData reload;require(s2p::loadPlane(dir,reload,err)&&same(reload,p),"Successful ROI edit not reloadable: "+err);
         const auto after=snapshot(dir);
         for(const auto& kv:after)require(kv.first.find(".roi-edit-")==std::string::npos,"Successful edit left staging folder");
         if(operation==0)require(reload.stat.size()==2&&reload.junk.stat.size()==1&&after.at("detected/iscell.npy")==disk.at("iscell.npy"),"remove counts / original detected backup");
         if(operation==1)require(reload.stat.size()==4&&reload.junk.stat.empty(),"manual add count");
-        if(operation>=2)require(reload.stat.size()==original.stat.size()+1&&reload.junk.stat.size()+1==original.junk.stat.size(),"restore counts");
+        if(operation==4)require(reload.stat.size()==5&&reload.F.size()==40&&reload.junk.stat.empty(),"manual add count, two together");
+        if(operation==2||operation==3)require(reload.stat.size()==original.stat.size()+1&&reload.junk.stat.size()+1==original.junk.stat.size(),"restore counts");
     }
     std::printf("  PASS  ROI edit transaction: remove/add/restore, shared-lock and partial-publication rollback, root target %zu chars\n",length);
 }
@@ -1223,6 +1240,83 @@ void testAtomicRedeconvolve(const fs::path& baseDir,size_t length=0) {
     std::printf("  PASS  Re-deconvolution: ops.json/ops.npy locks, partial-publication rollback, reload (root target %zu chars)\n",length);
 }
 
+void testPostRuns(const fs::path& baseDir) {
+    const auto root = baseDir / "post-runs";
+    std::string err;
+    const auto plane = [&](int k, const std::string& id, int cell, float signal) {
+        const auto dir = root / ("plane" + std::to_string(k));
+        fs::create_directories(dir);
+        json ops = {{"Ly", 8}, {"Lx", 8}, {"fs", 4.0}, {"nframes", 8}, {"neucoeff", cell ? 0.25 : 0.5}};
+        if (!id.empty()) ops["run_id"] = id;
+        if (cell) ops.update({{"filelist", {"a.tif", "b.tif"}}, {"frames_per_file", {4, 4}}});
+        writeJson(dir / "ops.json", ops);
+        std::vector<s2p::RoiStat> stat(2);
+        for (int i = 0; i < 2; ++i) stat[i].xpix = {i + 1}, stat[i].ypix = {1}, stat[i].lam = {1};
+        const std::vector<double> labels = {double(!cell), .5, double(cell), .5};
+        require(neo2p::writeStatJson(dir / "stat.json", stat, err) &&
+                neo2p::writeNpy(dir / "F.npy", "<f4", {2, 8}, std::vector<float>(16, signal)) &&
+                neo2p::writeNpy(dir / "Fneu.npy", "<f4", {2, 8}, std::vector<float>(16, 4)) &&
+                neo2p::writeNpy(dir / "spks.npy", "<f4", {2, 8}, std::vector<float>(16, 0)) &&
+                neo2p::writeNpy(dir / "iscell.npy", "<f8", {2, 2}, labels), "Cannot write Post-process fixture");
+        return ops;
+    };
+    plane(2, "", 0, 20);
+    auto runs = s2pview::postRuns(root, err);
+    std::vector<s2pview::LoadedPlane> loaded;
+    require(err.empty() && runs.size() == 1 && runs.front().id.empty() && runs.front().load(loaded, err) &&
+            loaded.front().number == 2 && runs.front().postDirectory() == root / "post", "Legacy result without plane0: " + err);
+    const auto trace = root / "plane2" / "F.npy";
+    fs::last_write_time(trace, fs::last_write_time(trace) - std::chrono::seconds(10));
+    require(!runs.front().canSave(err), "Replaced legacy signal was accepted for export");
+
+    const auto ops = plane(2, "earlier", 1, 100);
+    fs::path saved;
+    require(neo2p::snapshotDetection(root, {{"planes", json::array({{{"plane", 2}, {"ops", ops}}})}}, saved, err), err);
+    plane(2, "current", 0, 500);
+    runs = s2pview::postRuns(root, err);
+    require(err.empty() && runs.size() == 2 && !runs[0].history() && runs[1].results == saved &&
+            s2pview::postOutput(saved) == root && runs[1].postDirectory() == root / "post" / saved.filename(), "History and current roots");
+    std::optional<int> requested;
+    require(s2pview::postResultPath(saved / "run.json", requested) == saved && !requested &&
+            s2pview::postResultPath(saved / "plane2" / "ops.json", requested) == saved && requested == 2, "Explicit archive paths");
+    s2pview::SessionAxis axis;
+    for (int choice : {0, 1, 0}) {
+        const auto& run = runs[choice];
+        require(run.load(loaded, err) && loaded.size() == 1, err);
+        const auto& d = loaded[0].d;
+        s2p::post::Options o;
+        o.fs = d.fs, o.signal = s2p::post::kCorrected, o.scale = s2p::post::kNoScale, o.neucoeff = d.ops.at("neucoeff");
+        const auto table = s2p::post::buildTable({&d}, o, {});
+        require(table.rows.size() == 1 && table.rows[0].roi == choice && table.values == std::vector<float>(8, choice ? 99.f : 498.f),
+                "Wrong ROI, signal or neuropil coefficient after run change");
+        require(s2pview::sessionAxisForOps(d.ops, d.fs, axis) == bool(choice) && axis.files.size() == size_t(choice * 2),
+                "Joined-recording axis carried over from another run");
+        fs::path dir;
+        require(s2pview::reservePostExport(run.postDirectory(), "same-time", dir, err) &&
+                s2pview::writePostTable(dir, table, loaded, d.fs, true, true, err), err);
+        require(!neo2p::runPathExists(saved / "post") && readFileBytes(dir / "rows.csv").find("0,2,plane2," + std::to_string(choice)) != std::string::npos,
+                "Export wrote inside a snapshot or used another plane");
+    }
+    fs::remove(saved / "plane2" / "F.npy");
+    require(!runs[1].load(loaded, err) && !err.empty() && loaded[0].d.F.front() == 500, "Incomplete history replaced the active run");
+    plane(2, "replacement", 1, 100);
+    require(!runs[0].check(err), "A stale current result was accepted for export");
+    plane(4, "other", 0, 20);
+    const auto mixed = s2pview::postRuns(root, err);
+    require(mixed.size() >= 2 && mixed[0].split && mixed[1].split && mixed[0].postDirectory() != mixed[1].postDirectory() &&
+            mixed[1].load(loaded, err) && loaded.size() == 1 && loaded.front().number == 4, "Partial rerun mixed different run IDs");
+    const auto spec = root / "settings.json", replay = root / "replay";
+    writeJson(spec, {{"format", "neo2p post-process 2"}, {"results", root.u8string()}, {"run_id", "other"},
+                     {"planes", json::array({{{"plane", 4}}})}, {"signal", "f"}, {"scale", "none"}});
+    require(s2pview::postHeadless(root, spec, replay, true) == 0 &&
+            readFileBytes(replay / "rows.csv").find("0,4,plane4,0") != std::string::npos &&
+            json::parse(readFileBytes(replay / "settings.json")).at("rows") == 1, "Replayed a different set of planes");
+    plane(4, "replaced", 1, 200);
+    require(s2pview::postHeadless(root, spec, root / "stale", true) != 0 &&
+            !neo2p::runPathExists(root / "stale" / "traces.npy"), "Replayed stale run metadata");
+    std::printf("  PASS  Post-process run selection, traces, session axis, export, legacy, missing and replaced results\n");
+}
+
 void testPostExportDirectory(const fs::path& baseDir){
     const auto root=baseDir/"post-export";fs::create_directory(root);
     const std::string stamp="20261203_000000";std::string err;fs::path first,second,third;
@@ -1275,6 +1369,7 @@ int main(int argc, char** argv) {
             testAtomicRoiEdit(temp.path);
             testAtomicRedeconvolve(temp.path);
             testPostExportDirectory(temp.path);
+            testPostRuns(temp.path);
 #ifdef _WIN32
             testAtomicIscellSave(temp.path,230);
             testAtomicIscellSave(temp.path,286);

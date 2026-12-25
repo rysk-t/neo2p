@@ -29,6 +29,7 @@
 #include <random>
 #include <set>
 #include <iostream>
+#include <map>
 #ifdef _WIN32
 #include <psapi.h>
 #endif
@@ -644,6 +645,50 @@ static void quickConfigTests(const fs::path& dir){
               quick::settings(selected,14,true,.5,1.,.7,30,quick::Target::Normal,DetectMethod::Suite2p,"custom.json")
                   ["classifier"] == "custom.json");
     }
+    {
+        using quick::MatchNote;
+        using quick::Target;
+        const auto light = DetectMethod::NeoSomaCnn, max = DetectMethod::NeoSomaResidualCnn;
+        const auto px = [&](double d, bool on = false, Target target = Target::Normal, DetectMethod method = DetectMethod::NeoSomaCnn) {
+            return quick::matchHint(d, false, 0, 0, target, method, on);
+        };
+        const auto is = [](const quick::MatchHint& h, MatchNote note, double factor = 1) {
+            return h.note == note && (note == MatchNote::None || std::fabs(h.factor - factor) < 1e-12);
+        };
+        bool methods = true;
+        for (const auto method : {light, max})
+            methods = methods && is(px(8, false, Target::Normal, method), MatchNote::Try, 1.5) &&
+                      is(px(8, true, Target::Normal, method), MatchNote::Resampled, 1.5);
+        // 8.4 and 3.6 px are detected as 8 and 4 px, 8.5 and 3.4 px as 9 and 3 px.
+        check("Quick config suggests matching the diameter for 4 to 8 px somata", methods && is(px(8.4), MatchNote::Try, 1.5) &&
+              is(px(3.6), MatchNote::Try, 3) && is(px(5), MatchNote::Try, 2.4) && is(px(8.5), MatchNote::None) && is(px(3.4), MatchNote::None) &&
+              is(px(12), MatchNote::None) && is(px(24), MatchNote::None));
+        check("Quick config says what a matched diameter does", is(px(12, true), MatchNote::Unchanged) && is(px(11.6, true), MatchNote::Unchanged) &&
+              is(px(16, true), MatchNote::Resampled, .75) && is(px(3, true), MatchNote::Limited, 3) && px(3, true).requested == 4 &&
+              is(px(30, true), MatchNote::Limited, .5));
+        // Micrometres: 10 um at 1.25 um/px is 8 px. 1.25 (x) and 2 um/px (y) give 5 x 8 px, too far from square to suggest.
+        check("Quick config note uses the pixels given to the detector",
+              is(quick::matchHint(10, true, 1.25, 1.25, Target::Normal, max, false), MatchNote::Try, 1.5) &&
+              is(quick::matchHint(10, true, .8, .8, Target::Normal, max, false), MatchNote::None) &&
+              is(quick::matchHint(10, true, 1.25, 1.6, Target::Normal, light, false), MatchNote::Try, 12 / std::sqrt(48.)) &&
+              is(quick::matchHint(10, true, 1.25, 2, Target::Normal, light, false), MatchNote::None) &&
+              is(quick::matchHint(10, true, 1.25, 2, Target::Normal, light, true), MatchNote::Resampled, 12 / std::sqrt(40.)));
+        bool none = true;
+        for (const bool on : {false, true}) {
+            for (const auto target : {Target::Dendrite, Target::Axon, Target::OneP}) none = none && is(px(8, on, target), MatchNote::None);
+            for (const auto method : {DetectMethod::Suite2p, DetectMethod::Lccd, DetectMethod::Hybrid, DetectMethod::NeoSoma})
+                none = none && is(px(8, on, Target::Normal, method), MatchNote::None);
+            for (const double bad : {0., -8., std::nan(""), HUGE_VAL}) none = none && is(px(bad, on), MatchNote::None);
+            none = none && is(quick::matchHint(8, true, 0, 1, Target::Normal, light, on), MatchNote::None) &&
+                   is(quick::matchHint(8, true, 1, std::nan(""), Target::Normal, light, on), MatchNote::None);
+        }
+        check("Quick config has no such note for other targets, detectors or invalid sizes", none);
+        // The option itself stays off, also at a diameter for which the note appears.
+        const auto lightAt8 = quick::settings(base,8,false,0,0,.7,30,Target::Normal,light);
+        const auto maxAt8 = quick::settings(base,8,false,0,0,.7,30,Target::Normal,max);
+        check("The suggestion leaves matching off", lightAt8["detection"]["cnnMatchDiameter"] == false &&
+              !maxAt8["detection"].contains("cnnMatchDiameter") && lightAt8["detection"]["diameter"] == json::array({8., 8.}));
+    }
     const auto somaDendrite=quick::settings(base,12,true,.5,1.,.7,30,quick::Target::Dendrite,DetectMethod::NeoSoma);
     check("Quick config detector: neoSoma with its classifier, none for non-soma targets",
           soma["detection"]["method"]==int(DetectMethod::NeoSoma)&&soma["classifier"]==kSomaClassifier&&
@@ -694,6 +739,30 @@ static void quickConfigTests(const fs::path& dir){
     const auto applied=saved?presetGeometry(loaded,true,.25,.5):json();
     check("Quick config preset saves micrometres and reapplies to another recording",saved&&loaded["geometry"]["units"]=="um"&&!loaded.contains("fs")&&
         applied["detection"]["diameter"]==json::array({24,48}),err);
+    const quick::Actions ready("", false);
+    int uses = 0, saves = 0;
+    std::string name;
+    auto use = [&] { ++uses; };
+    auto save = [&] { ++saves; saved = saveSignalPreset(dest, name, portable, false, err); };
+    ready.submit(true, false, use, save);
+    check("Quick config applies without a preset name", uses == 1 && saves == 0);
+    ready.submit(false, true, use, save);
+    check("Quick config rejects empty names only on save", !saved && uses == 1 && saves == 1);
+    name = "Quick config";
+    ready.submit(false, true, use, save);
+    ready.submit(true, false, use, save);
+    check("Quick config can apply after a failed save", !saved && uses == 2 && saves == 2);
+    name = "Save only";
+    ready.submit(false, true, use, save);
+    check("Quick config saves without applying", saved && uses == 2 && saves == 3 && fs::exists(dest / "Save only.json"));
+    name = "Apply only";
+    ready.submit(true, false, use, save);
+    check("Quick config ignores a filled name on apply", uses == 3 && saves == 3 && !fs::exists(dest / "Apply only.json"));
+    for (const auto guard : {quick::Actions("Missing frame rate", false), quick::Actions("", true)}) {
+        guard.submit(true, false, use, save);
+        guard.submit(false, true, use, save);
+        check("Quick config blocks both actions for invalid input or a running job", !guard.enabled && uses == 3 && saves == 3);
+    }
 }
 static void historyReviewRegressionTests(const fs::path& dir){
     const auto root=dir/"review-history",plane=root/"plane0";fs::create_directories(plane);
@@ -1194,6 +1263,716 @@ static void correlationIdentityTests(const fs::path& dir){
     ops["recording"]=(first/"different-name.tif").u8string();
     check("Matching parent name alone cannot identify an ordinary recording",!prepare(a),err);
 }
+// The margins taken from the motion correction: suite2p 1.1.0's compute_crop. The expected px are what
+// that function itself gave for these shifts on 400 x 400 px (its 10 % = the 40 px searched here), corrXY 1.
+static void motionMarginTests(const fs::path& dir){
+    fs::create_directories(dir);
+    const auto table=[](int n,auto shift,int W,int H){
+        PlaneMotion m;m.width=W;m.height=H;m.frames.resize(size_t(n));
+        for(int t=0;t<n;++t){auto& f=m.frames[size_t(t)];f.ok=true;shift(t,f);}
+        m.prepareInterpolation(n,1,false);return m;
+    };
+    using Shift=PlaneMotion::Shift;
+    struct Case{const char* name;int n;std::function<void(int,Shift&)> shift;int y,x;bool every=false;int outliers=0,limit=0,unmeasured=0;};
+    const auto swing=[](int t,Shift& f){f.rigid[0]=t%2?-2.f:2.f;};
+    const auto jump=[](int n){return [n](int t,Shift& f){const float v=t%2?-.25f:.25f;f.rigid[0]=t==n/2?-30.f:v;f.rigid[1]=t==n/2?20.f:v/2;};};
+    const float two[][2]={{1.5f,0},{-2.5f,.5f}},three[][2]={{1.5f,0},{-2.5f,.5f},{.5f,-3}};
+    const Case cases[]={
+        {"no movement",400,[](int,Shift&){},0,0},
+        {"to one side only",400,[](int t,Shift& f){f.rigid[0]=t/50%2?-3.f:0.f;},0,3},
+        {"fractions of a px, rounded up",400,[](int t,Shift& f){f.rigid[0]=t%4?-.5f:1.25f;f.rigid[1]=t%5?1.f:-2.01f;},3,2},
+        {"one frame far off",400,jump(400),1,1,false,1},
+        {"one frame far off among 60, not told apart by the rule",60,jump(60),20,30},
+        {"40 frames at the range's end",400,[=](int t,Shift& f){swing(t,f);if(t>=100&&t<140)f.rigid[0]=38.5f;},0,2,false,0,40},
+        {"half of the frames at the range's end: every frame",400,[=](int t,Shift& f){swing(t,f);if(t<200)f.rigid[0]=39;},0,39,true,0,200},
+        {"one fewer",400,[=](int t,Shift& f){swing(t,f);if(t<199)f.rigid[0]=39;},0,2,false,0,199},
+        {"10 frames with no clear peak",400,[=](int t,Shift& f){swing(t,f);if(t>=200&&t<210)f=Shift{};},0,2,false,0,0,10},
+        {"a slow drift",400,[](int t,Shift& f){f.rigid[0]=float(std::nearbyint(12.*t/400*4)/4);},0,12},
+        {"two frames",2,[&](int t,Shift& f){f.rigid[0]=two[t][0];f.rigid[1]=two[t][1];},1,3},
+        {"three frames",3,[&](int t,Shift& f){f.rigid[0]=three[t][0];f.rigid[1]=three[t][1];},3,3},
+    };
+    std::string wrong;
+    for(const auto& c:cases){
+        const auto m=motionMargins(table(c.n,c.shift,400,400),MotionOptions{},400,400);
+        if(!m.corrected||m.frames!=c.n||m.y!=c.y||m.x!=c.x||m.every!=c.every||m.outliers!=c.outliers||m.atLimit!=c.limit||m.unmeasured!=c.unmeasured)
+            wrong+=std::string(c.name)+": y "+std::to_string(m.y)+" x "+std::to_string(m.x)+" outlying "+std::to_string(m.outliers)+" limit "+std::to_string(m.atLimit)+"; ";
+    }
+    check("margins from the motion correction: as suite2p's compute_crop",wrong.empty(),wrong);
+    {
+        // The blocks' shifts are not in them; suite2p's own method is limited to 10 % of each side; nothing measured: none
+        auto blocks=table(400,swing,400,400);
+        for(auto& f:blocks.frames)f.dx.assign(4,7.f),f.dy.assign(4,-7.f);
+        const auto a=motionMargins(blocks,MotionOptions{},400,400);
+        MotionOptions ten;ten.suite2p=true;
+        const auto wide=table(400,[=](int t,Shift& f){swing(t,f);if(t<10)f.rigid[0]=30;if(t>=10&&t<20)f.rigid[1]=30;},800,200);
+        const auto b=motionMargins(wide,ten,800,200);  // 76 px along x, 19 along y
+        PlaneMotion none;none.width=none.height=400;none.frames.resize(400);
+        const auto c=motionMargins(none,MotionOptions{},400,400);
+        check("margins from the motion correction: rigid shifts only, suite2p's own range, and none without a measured frame",
+              a.x==2&&a.y==0&&b.x==30&&b.y==0&&b.atLimit==10&&!c.corrected&&c.x==0&&c.y==0);
+        PlaneSpec p;p.name="Path 0";p.motion=a;p.motion.x=5;p.motion.y=3;p.xcut=9;p.ycut=40;
+        const int given[4]={1,50,20,2};
+        const auto automatic=detectMargins(p,true,given,100,100,2),hand=detectMargins(p,false,given,100,100,2);
+        check("margins: auto by the motion alone (x binned, rounded up); by hand with the largest shift, a quarter at most",
+              automatic==std::array<int,4>{3,3,3,3}&&hand==std::array<int,4>{25,50,20,9});
+    }
+    // Runs with a known motion table: x 2.25 then -1 px, y -3.5 px, one frame 20 px off
+    const auto file=dir/"margins.tif";std::string err,report;std::atomic<bool> no{false};std::vector<Member> ms;
+    if(!motionFixture(file,err)||!openSession({file},1,ms,err))return check("margins: fixture",false,err);
+    const auto saved=[&](const char* name,float y){
+        MotionTable t;t.T=160;t.Z=1;
+        t.planes.push_back(table(160,[=](int k,Shift& f){f.rigid[0]=(k<80?2.25f:-1.f)+(k==40?20.f:0.f);f.rigid[1]=y;},96,96));
+        const auto f=dir/name;std::string why;check("margins: table saved",t.save(f,why,true,motionRecordingFingerprint(*ms.front().r)),why);return f;
+    };
+    const auto first=saved("first_motion.json",-3.5f),second=saved("second_motion.json",6.f);
+    const auto opsOf=[](const fs::path& out){std::ifstream in(out/"plane0/ops.json");return json::parse(in,nullptr,false);};
+    const auto px=[](const json& j){return j.value("margins",json::object()).value("px",std::vector<int>());};
+    const auto out=dir/"margins-run";
+    const auto run=[&](bool automatic,int motion,const fs::path& mc,std::array<int,4> hand={0,0,0,0},int xbin=1){
+        RunOptions o;o.fs=30;o.binSize=4;o.threads=2;o.motion=motion;o.mcFile=mc;o.marginAuto=automatic;o.xbin=xbin;
+        std::copy(hand.begin(),hand.end(),o.margin);
+        std::vector<PlaneOutput> result;report.clear();err.clear();
+        return runPipeline(ms,o,out,result,report,err,no)?opsOf(out):json();
+    };
+    auto j=run(true,RunOptions::kFile,first);
+    check("margins auto: from the table, frames kept, how they came kept in ops",px(j)==std::vector<int>{4,4,3,3}&&j.value("crop",json())==json{4,92,3,93}&&
+        j["margins"].value("mode","")=="auto"&&j["margins"].value("motion_corrected",false)&&j["margins"].value("frames_outlying",0)==1&&j.value("nframes",0)==160&&
+        report.find("margins 4 / 4 / 3 / 3 px")!=std::string::npos&&report.find("1 outlying")!=std::string::npos,err+j.value("margins",json()).dump());
+    j=run(true,RunOptions::kFile,second);
+    check("margins auto: another table in the same output, its own",px(j)==std::vector<int>{6,6,3,3},err+j.value("margins",json()).dump());
+    j=run(true,RunOptions::kFile,first,{0,0,0,0},2);
+    check("margins auto: x binned by 2",px(j)==std::vector<int>{4,4,2,2}&&j.value("crop",json())==json{4,92,2,46},err+j.value("margins",json()).dump());
+    j=run(true,RunOptions::kMeasure,{});
+    const auto measured=px(j);  // (the fixture moves over 4 px, from a frame of it)
+    j=run(true,RunOptions::kFile,{});
+    check("margins auto: measured in the run, and the same from the table it left",measured.size()==4&&measured[0]>=2&&measured[0]<=5&&measured[2]>=2&&measured[2]<=5&&px(j)==measured,err+j.value("margins",json()).dump());
+    j=run(true,RunOptions::kNone,{});
+    check("margins auto: no motion correction, 0 and said so",px(j)==std::vector<int>{0,0,0,0}&&j["margins"].contains("motion_corrected")&&!j["margins"].value("motion_corrected",true)&&
+        j.value("crop",json())==json{0,96,0,96}&&report.find("no motion correction applied")!=std::string::npos,err+j.value("margins",json()).dump());
+    j=run(false,RunOptions::kFile,first,{5,6,7,24});
+    check("margins by hand: as before, with the largest shift of any frame",px(j)==std::vector<int>{5,6,23,24}&&j["margins"].value("mode","")=="manual"&&
+        j["margins"].value("given_px",std::vector<int>())==std::vector<int>{5,6,7,24}&&j.value("crop",json())==json{5,90,23,72},err+j.value("margins",json()).dump());
+    {
+        std::string note;const auto runs=detectionHistory(out,note);
+        int automatic=0,manual=0,modes=0;
+        for(const auto& h:runs){
+            const auto s=h.entry.value("settings",json::object());const auto mode=s.value("marginMode",std::string());
+            automatic+=mode=="auto"&&h.entry.value("margins_px",json())=="auto";manual+=mode=="manual"&&h.entry.value("margins_px",json())==json{5,6,7,24};++modes;
+        }
+        check("margins: the history keeps auto or the px given",modes==7&&automatic==6&&manual==1,note+std::to_string(modes));
+    }
+    // The window's own path: the recording corrected first, then the run
+    ::s2p::Source src;s2pview::Motion mc;mc.mode=s2pview::Motion::kFile;mc.file=first;
+    report.clear();
+    const bool prepared=s2pview::prepare(file,mc,src,report,err,no,nullptr);
+    ::s2p::RunOptions go;go.fs=30;go.binSize=4;go.threads=2;go.marginAuto=true;
+    std::vector<::s2p::PlaneResult> planes;
+    const bool ran=prepared&&::s2p::run(src,go,dir/"margins-window",planes,report,err,no);
+    j=opsOf(dir/"margins-window");
+    check("margins auto: the window's extraction gives the same",ran&&px(j)==std::vector<int>{4,4,3,3}&&j.value("crop",json())==json{4,92,3,93},err+j.value("margins",json()).dump());
+    if(prepared){
+        // 88 px are left of 96: too few for Max, said before the recording is read
+        auto max=go;max.detect.method=DetectMethod::NeoSomaResidualCnn;max.binSize=0;max.fs=2;
+        err.clear();const bool refused=!::s2p::run(src,max,dir/"margins-max",planes,report,err,no);
+        check("margins auto: too little left for the detector, said with the margins",refused&&err.find("margins 4 / 4 / 3 / 3 px")!=std::string::npos&&
+            err.find("needs 96 x 96")!=std::string::npos&&err.find("from the motion correction")!=std::string::npos,err);
+    }
+    // Settings: the mode kept; those from before it, given by hand
+    ::s2p::RunOptions o,back;int xb=1;o.marginAuto=true;
+    auto s=signalSettings(o,o.nbinned,1);readSignalSettings(s,back,xb);const bool kept=back.marginAuto;
+    s.erase("marginMode");s["margin"]={20,4,16,16};readSignalSettings(s,back,xb);
+    const bool earlier=!back.marginAuto&&back.margin[0]==20&&back.margin[3]==16;
+    bool invalid=false;s["marginMode"]="other";try{readSignalSettings(s,back,xb);}catch(const std::exception&){invalid=true;}
+    check("margins in saved settings: the mode kept, settings from before it by hand, an unknown mode refused",kept&&earlier&&invalid);
+    RunOptions preset;preset.marginAuto=true;rcamp3Preset(preset);
+    check("margins of the command line's presets: as before",!preset.marginAuto&&preset.margin[0]==20&&preset.margin[1]==4&&preset.margin[2]==16&&preset.margin[3]==16);
+}
+// Weights for neoSoma CNN 1.0 Max made here, in the format of tools/convert_max_weights.py: the mean plane alone reaches
+// the centre head and every mask logit is 0, so a bright 2 x 2 px spot gives one ROI of 30 x 30 px around it.
+static bool maxTestWeights(const fs::path& file){
+    std::string b("N2PMAX\0\0",8);
+    const auto put=[&](const void* p,size_t n){b.append(static_cast<const char*>(p),n);};
+    const auto number=[&](uint32_t v){put(&v,4);};
+    number(1);number(150);b.append(32,'\1');
+    const auto head=[&](const std::string& key,uint32_t kind,const std::vector<uint32_t>& dims){
+        std::string k=key;k.resize(64,'\0');b+=k;number(kind);number(uint32_t(dims.size()));
+        for(size_t i=0;i<4;++i)number(i<dims.size()?dims[i]:0);
+    };
+    const auto floats=[&](const std::string& key,const std::vector<uint32_t>& dims,const std::vector<float>& v){head(key,1,dims);put(v.data(),v.size()*4);};
+    std::vector<int64_t> off;
+    for(int64_t y=-7;y<=7;++y)for(int64_t x=-7;x<=7;++x)off.push_back(y),off.push_back(x);
+    head("off",2,{15,15,2});put(off.data(),off.size()*8);
+    std::vector<float> pos(8*225);
+    for(int i=0;i<225;++i){
+        const float x=float(off[size_t(2*i+1)])/3.5f,y=float(off[size_t(2*i)])/3.5f,r=std::sqrt(x*x+y*y);
+        const float v[]={x,y,r,x*x,y*y,x*y,std::exp(-r*r),1};
+        for(int j=0;j<8;++j)pos[size_t(j*225+i)]=v[j];
+    }
+    floats("pos",{1,8,15,15},pos);
+    // ones: the entries that are 1 in the first output's first input; bias: the first output's
+    const auto layer=[&](const std::string& key,uint32_t in,uint32_t out,uint32_t k,bool norm,std::vector<int> ones={},float bias=0){
+        std::vector<float> w(size_t(in)*out*k*k),zero(out),one(out,1.f);
+        for(int i:ones)w[size_t(i)]=1;
+        floats(key+(norm?".0.weight":".weight"),{out,in,k,k},w);
+        zero[0]=bias;
+        if(!norm)return floats(key+".bias",{out},zero);
+        floats(key+".1.weight",{out},one);floats(key+".1.bias",{out},zero);
+        floats(key+".1.running_mean",{out},zero);floats(key+".1.running_var",{out},one);
+        const int64_t batches=0;head(key+".1.num_batches_tracked",2,{});put(&batches,8);
+    };
+    layer("encoder.stem",32,64,4,true,{5,6,9,10});
+    for(int i=0;i<16;++i)layer("encoder.blocks."+std::to_string(i/2)+".body."+std::to_string(i%2),64,64,3,true);
+    layer("maps.0",64,48,3,true,{4});layer("maps.1",48,5,1,false,{0},-2);layer("compress",64,24,1,true);
+    layer("mask.0",32,32,3,true);
+    for(int i=0;i<4;++i)layer("mask."+std::to_string(1+i/2)+".body."+std::to_string(i%2),32,32,3,true);
+    layer("mask.3",32,4,1,false);
+    // SHA-256 of what is before it (FIPS 180-4)
+    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    static const uint32_t k[64]={
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    std::string text=b;const uint64_t bits=uint64_t(b.size())*8;
+    text+='\x80';while(text.size()%64!=56)text+='\0';
+    for(int i=7;i>=0;--i)text+=char(bits>>(8*i));
+    const auto rot=[](uint32_t v,int n){return v>>n|v<<(32-n);};
+    for(size_t at=0;at<text.size();at+=64){
+        uint32_t w[64];
+        for(int i=0;i<16;++i){w[i]=0;for(int j=0;j<4;++j)w[i]=w[i]<<8|uint8_t(text[at+size_t(4*i+j)]);}
+        for(int i=16;i<64;++i)w[i]=w[i-16]+w[i-7]+(rot(w[i-15],7)^rot(w[i-15],18)^w[i-15]>>3)+(rot(w[i-2],17)^rot(w[i-2],19)^w[i-2]>>10);
+        uint32_t s[8];std::copy_n(h,8,s);
+        for(int i=0;i<64;++i){
+            const uint32_t t1=s[7]+(rot(s[4],6)^rot(s[4],11)^rot(s[4],25))+((s[4]&s[5])^(~s[4]&s[6]))+k[i]+w[i];
+            const uint32_t t2=(rot(s[0],2)^rot(s[0],13)^rot(s[0],22))+((s[0]&s[1])^(s[0]&s[2])^(s[1]&s[2]));
+            for(int j=7;j>0;--j)s[j]=s[j-1];
+            s[4]+=t1;s[0]=t1+t2;
+        }
+        for(int i=0;i<8;++i)h[i]+=s[i];
+    }
+    for(uint32_t v:h)for(int i=3;i>=0;--i)b+=char(v>>(8*i));
+    std::ofstream out(file,std::ios::binary);out.write(b.data(),std::streamsize(b.size()));return bool(out);
+}
+// What maxMissingTests needs of the counting, the region and the filling, one by one
+static void missingBinTests(){
+    const float nan=std::numeric_limits<float>::quiet_NaN(),inf=std::numeric_limits<float>::infinity();
+    std::string err;
+    {
+        MissingBins m;const float full[]={1,2,3,4},first[]={nan,2,3,4},last[]={1,2,inf,-inf},none[]={nan,nan,nan,nan};
+        m.add(full,4);m.add(full,4);const bool lazy=m.pixels.empty();m.add(first,4);m.add(none,4);m.add(last,4);m.add(last,4);
+        check("Missing bins: counted at each pixel, those empty at every pixel apart",lazy&&m.bins==6&&m.empty==1&&m.pixels==std::vector<int>{1,0,2,2});
+    }
+    {
+        // 7 bins of 5 pixels: between two bins, over three, at both ends, one value alone, none
+        const float g=nan;
+        std::vector<float> v={0,g,g,g,g, 2,g,g,g,g, g,1,g,g,g, 6,g,8,g,g, 8,g,9,g,g, 10,5,g,7,g, 12,6,g,g,g};
+        const std::vector<float> want={0,1,8,7,g, 2,1,8,7,g, 4,1,8,7,g, 6,7/3.f,8,7,g, 8,11/3.f,9,7,g, 10,5,9,7,g, 12,6,9,7,g};
+        interpolateMissingBins(v,7,1,5);bool ok=v.size()==want.size();
+        for(size_t i=0;ok&&i<v.size();++i)ok=core::finiteBits(want[i])?closeEnough(v[i],want[i]):!core::finiteBits(v[i]);
+        // Wider than a tile, every pixel its own gap: a drift comes back as it was
+        const int nb=40,W=70,H=61;std::vector<float> a(size_t(nb)*W*H);
+        for(int t=0;t<nb;++t)for(int i=0;i<W*H;++i)a[size_t(t)*W*H+i]=float(100+i%17+t*(i%5));
+        auto b=a;for(int t=0;t<nb;++t)for(int i=0;i<W*H;++i)if(t>0&&t<nb-1&&(t+i)%7<3)b[size_t(t)*W*H+i]=nan;
+        interpolateMissingBins(b,nb,H,W);double worst=0;for(size_t i=0;i<a.size();++i)worst=std::max(worst,double(std::abs(a[i]-b[i])));
+        check("Missing bins: filled along time, a pixel with no value left as it is",ok&&worst<1e-4,std::to_string(worst));
+    }
+    DetectOptions o;o.method=DetectMethod::NeoSomaResidualCnn;MaxRegionUse use;
+    const auto whole=[](int H,int W){DetectRegion r;r.y1=H;r.x1=W;return r;};
+    {
+        // 75 % of 40 bins is 30: a pixel with 30 stays, one with 29 goes. The empty bins count too.
+        const int W=120,H=110;
+        const auto edge=[&](int missing,int empty){
+            MissingBins m;m.bins=40;m.empty=empty;m.pixels.assign(size_t(W)*H,0);
+            for(int y=0;y<H;++y)m.pixels[size_t(y)*W+W-1]=missing;
+            auto r=whole(H,W);return maxDetectRegion(m,H,W,o,r,use,err)?r.x1:-1;
+        };
+        const int a=edge(10,0);const bool filled=use.missing&&use.interpolated==size_t(H)&&use.leftOut==std::array<int,4>{};
+        const int b=edge(11,0);const bool cut=use.leftOut==std::array<int,4>{0,0,0,1}&&use.interpolated==0;
+        const int c=edge(8,2);const bool gaps=use.empty==2&&use.interpolated==size_t(W)*H;
+        const int d=edge(9,2),e=edge(0,8);const bool enough=e==W;const int f=edge(0,9);const bool few=err.find("31 of 40")!=std::string::npos;
+        auto r=whole(H,W);MissingBins finite;finite.bins=40;const bool same=maxDetectRegion(finite,H,W,o,r,use,err)&&!use.missing&&r.y1==H&&r.x1==W&&r.fraction==1;
+        // A gap outside the region is not its own
+        MissingBins outside;outside.bins=40;outside.pixels.assign(size_t(W)*H,0);outside.pixels[0]=40;
+        r=whole(H,W);r.y0=1;const bool apart=maxDetectRegion(outside,H,W,o,r,use,err)&&!use.missing&&r.y0==1;
+        check("Missing bins: 75 % of them needed, nothing done without one",a==W&&filled&&b==W-1&&cut&&c==W&&gaps&&d==W-1&&enough&&f==-1&&few&&same&&apart,err);
+    }
+    {
+        // Against every rectangle: gaps here and there near the edges
+        const int W=112,H=106;std::mt19937 rng(5);bool ok=true;std::string why;int found=0;
+        for(int n=0;n<60&&ok;++n){
+            MissingBins m;m.bins=40;m.pixels.assign(size_t(W)*H,0);
+            const int reach=2+n%9;  // px from the edge
+            for(int k=0;k<4+3*(n%7);++k){
+                int y=int(rng()%H),x=int(rng()%W);
+                (rng()%2?y=(rng()%2?H-1-y%reach:y%reach):x=(rng()%2?W-1-x%reach:x%reach));
+                m.pixels[size_t(y)*W+x]=8+int(rng()%8);  // (10 at most stay)
+            }
+            std::vector<int> sum(size_t(H+1)*(W+1));
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x)sum[size_t(y+1)*(W+1)+x+1]=(m.pixels[size_t(y)*W+x]>10)+sum[size_t(y)*(W+1)+x+1]+sum[size_t(y+1)*(W+1)+x]-sum[size_t(y)*(W+1)+x];
+            const auto bad=[&](int y0,int y1,int x0,int x1){return sum[size_t(y1)*(W+1)+x1]-sum[size_t(y0)*(W+1)+x1]-sum[size_t(y1)*(W+1)+x0]+sum[size_t(y0)*(W+1)+x0];};
+            int best=0;
+            for(int y0=0;y0+96<=H;++y0)for(int y1=y0+96;y1<=H;++y1)for(int x0=0;x0+96<=W;++x0)for(int x1=x0+96;x1<=W;++x1)
+                if((y1-y0)*(x1-x0)>best&&!bad(y0,y1,x0,x1))best=(y1-y0)*(x1-x0);
+            auto r=whole(H,W);const bool got=maxDetectRegion(m,H,W,o,r,use,err);
+            const int area=got?(r.y1-r.y0)*(r.x1-r.x0):0;found+=got;
+            ok=area==best&&(!got||(!bad(r.y0,r.y1,r.x0,r.x1)&&use.leftOut==std::array<int,4>{r.y0,H-r.y1,r.x0,W-r.x1}&&std::abs(r.fraction-double(area)/(W*H))<1e-12));
+            if(!ok)why=std::to_string(n)+": "+std::to_string(area)+" of "+std::to_string(best)+" "+err;
+        }
+        check("Missing bins: the largest region of 96 x 96 px or more, against every rectangle",ok&&found>5&&found<55,why+std::to_string(found)+" of 60");
+    }
+    {
+        // The area's mask goes with the region
+        const int W=130,H=120;MissingBins m;m.bins=40;m.pixels.assign(size_t(W)*H,0);
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x)if(y<3||x>=W-10)m.pixels[size_t(y)*W+x]=40;
+        const auto masked=[&](std::function<bool(int,int)> in,DetectRegion& r){
+            auto v=std::make_shared<std::vector<uint8_t>>(size_t(W)*H);for(int y=0;y<H;++y)for(int x=0;x<W;++x)(*v)[size_t(y)*W+x]=in(y,x);
+            r=whole(H,W);r.mask=v;return maxDetectRegion(m,H,W,o,r,use,err);
+        };
+        DetectRegion a,b,c;
+        const bool part=masked([](int y,int x){return y>=x;},a)&&a.y0==3&&a.x1==W-10&&a.mask&&a.mask->size()==size_t(117*120)&&(*a.mask)[3]==1&&(*a.mask)[4]==0&&(*a.mask)[120+4]==1;
+        size_t count=0;if(part)for(uint8_t v:*a.mask)count+=v;
+        const bool all=masked([](int y,int x){return y>=3&&x<W-10;},b)&&!b.mask&&std::abs(b.fraction-117.*120/(W*H))<1e-12;
+        const bool nothing=!masked([](int y,int){return y<3;},c)&&err.find("no pixel")!=std::string::npos;
+        check("Missing bins: the area cut with the region",part&&std::abs(a.fraction-double(count)/(W*H))<1e-12&&all&&nothing,err);
+        // The diameter matched to 14 px (x 0.857) needs 112 px
+        o.cnnMatchDiameter=true;o.diameter[0]=o.diameter[1]=14;auto r=whole(H,W);const bool wide=maxDetectRegion(m,H,W,o,r,use,err);
+        r=whole(H,W);r.y1=111;const bool low=!maxDetectRegion(MissingBins{},H,W,o,r,use,err)&&err.find("needs 112 x 112 px")!=std::string::npos;
+        check("Missing bins: longer sides with the diameter matched",wide&&low,err);
+    }
+}
+// neoSoma CNN 1.0 Max on frames that the blocks of a nonrigid correction, or the day alignment, moved further than the
+// margins: at the image's edge a pixel can then have no value in a one-second bin, or in none of them.
+static void maxMissingTests(const fs::path& dir){
+    fs::create_directories(dir);
+    constexpr int W=136,H=112,T=80;  // 2 frames/s: 40 bins
+    std::string err,report;const std::atomic<bool> no{false};
+    const auto weights=dir/"max-test.n2pm";
+    if(!maxTestWeights(weights))return check("Max, missing bins: weights",false);
+    // Two spots on a static texture, as day 1 or `moved` px to the right on another day
+    const auto fixture=[&](const char* name,int texture,int moved,std::vector<Member>& ms){
+        core::PlainTiffWriter w;core::PlainTiffWriter::Layout l;l.width=W;l.height=H;l.frames=T;
+        const auto file=dir/name;
+        if(!w.open(file,l,err))return false;
+        std::mt19937 rng(31);std::vector<int> scene(size_t(H)*(W+64));
+        for(int& v:scene)v=300+(texture?int(rng()%unsigned(2*texture+1))-texture:0);
+        for(int y:{0,1})for(int x:{0,1})scene[size_t(34+y)*(W+64)+32+52+x]=scene[size_t(76+y)*(W+64)+32+80+x]=900;
+        std::vector<uint16_t> a(size_t(W)*H);
+        for(int t=0;t<T;++t){
+            for(int y=0;y<H;++y)for(int x=0;x<W;++x)a[size_t(y)*W+x]=uint16_t(scene[size_t(y)*(W+64)+32+x-moved]+(t%2?3:-3)+t/20);
+            if(!w.writePage(w.pageIndex(0,0,t),a.data(),err))return false;
+        }
+        return w.close(1,err)&&openSession({file},1,ms,err);
+    };
+    std::vector<Member> ms,day1,day2;
+    if(!fixture("spots.tif",0,0,ms)||!fixture("day1.tif",25,0,day1)||!fixture("day2.tif",25,9,day2))return check("Max, missing bins: fixture",false,err);
+    // The blocks' shifts of frame t at block (x, y); the rigid ones reach 2 px along x (Auto's margins: 0 / 0 / 2 / 2)
+    const auto grid=core::motion::blockGrid(W,H,32);
+    const int bx=int(grid.cx.size()),by=int(grid.cy.size());
+    const auto table=[&](const char* name,std::function<void(int,int,int,float&,float&)> shift){
+        MotionTable m;m.T=T;m.Z=1;m.opt.nonrigid=true;m.opt.block=32;
+        PlaneMotion p;p.width=W;p.height=H;p.bx=bx;p.by=by;p.block=p.blockH=grid.block;p.cx=grid.cx;p.cy=grid.cy;p.frames.resize(T);
+        for(int t=0;t<T;++t){
+            auto& f=p.frames[size_t(t)];f.ok=true;f.rigid[0]=t==4?2.f:0.f;f.dx.assign(size_t(bx)*by,0.f);f.dy=f.dx;
+            for(int y=0;y<by;++y)for(int x=0;x<bx;++x)shift(t,x,y,f.dx[size_t(y)*bx+x],f.dy[size_t(y)*bx+x]);
+        }
+        p.prepareInterpolation(T,1,false);m.planes.push_back(p);
+        const auto file=dir/name;std::string why;
+        check("Max, missing bins: motion table",m.save(file,why,true,motionRecordingFingerprint(*ms.front().r)),why);return file;
+    };
+    const auto still=table("still.json",[](int,int,int,float&,float&){});
+    const auto onceTop=table("once-top.json",[&](int t,int,int y,float&,float& dy){if(y==0&&t/2==10)dy=-6;});
+    const auto onceCorner=table("once-corner.json",[&](int t,int x,int y,float& dx,float& dy){if(x==bx-1&&y==by-1&&t/2==39)dx=dy=1;});
+    const auto both=table("both.json",[&](int t,int x,int y,float& dx,float& dy){if(y==0&&t/2==10)dy=-6;if(x==bx-1&&t%8<4)dx=5;});
+    const auto right=table("right.json",[&](int t,int x,int,float& dx,float&){if(x==bx-1&&t%8<4)dx=5;});
+    const auto left=table("left.json",[&](int t,int x,int,float& dx,float&){if(x==0&&t%8<4)dx=-5;});
+    const auto wide=table("wide.json",[&](int,int,int,float& dx,float&){dx=30;});
+    const auto most=table("most.json",[&](int,int,int,float& dx,float&){dx=50;});
+    const auto dayFile=[&](const char* name,double x,double y){
+        AlignTable t;PlaneAlign p;p.r.W=W;p.r.H=H;p.r.types=1;p.r.affine[2]=x;p.r.affine[5]=y;p.map=core::dayalign::makeMap(p.r);t.planes.push_back(p);
+        const auto file=dir/name;std::string why;check("Max, missing bins: alignment table",t.save(file,why),why);return file;
+    };
+    const auto day=dayFile("day.json",7,-4);  // rows 0-3 and the last 7 columns come from outside that day's image
+    const auto between=dayFile("between.json",7.5,-4.5);  // one more row and column only partly inside it
+    const auto apart=dayFile("apart.json",W+10,0);
+
+    struct Settings{
+        fs::path motion;bool automatic=true;std::array<int,4> margin{};bool match=false;double diameter=12;
+        fs::path align,reference;DetectArea area;DetectMethod method=DetectMethod::NeoSomaResidualCnn;
+        int gapFrom=T,gapTo=T;  // the frames taken away
+        bool keep=false,binary=false,room=true;  // --keep-binned, --data-bin; the temporary folder has room for the bins
+        // The window's registered frames: called at each read, with their number so far and the planes read
+        std::function<void(int,const std::vector<int>&)> onRead;const std::atomic<bool>* cancel=nullptr;
+    };
+    BinningTestHooks noRoom;noRoom.tempBytes=0;
+    const auto detection=[&](const Settings& s){
+        DetectOptions d;d.method=s.method;d.diameter[0]=d.diameter[1]=s.diameter;d.cnnMatchDiameter=s.match;
+        if(s.method==DetectMethod::NeoSomaResidualCnn)d.cnnWeights=weights.u8string(),d.cnnDevice=CnnDevice::Cpu;
+        return d;
+    };
+    const auto options=[&](const Settings& s){
+        RunOptions o;o.fs=2;o.threads=0;o.motion=s.motion.empty()?RunOptions::kNone:RunOptions::kFile;o.mcFile=s.motion;
+        o.marginAuto=s.automatic;std::copy(s.margin.begin(),s.margin.end(),o.margin);o.detect=detection(s);o.detectArea=s.area;
+        o.preprocessing.alignFile=s.align;o.preprocessing.alignReference=s.reference;
+        o.keepBinned=s.keep;o.dataBin=s.binary;if(!s.room)o.binningTestHooks=&noRoom;
+        return o;
+    };
+    const auto run=[&](bool window,const Settings& s,const fs::path& out,std::vector<Member>* session=nullptr){
+        const auto& stop=s.cancel?*s.cancel:no;
+        auto members=session?*session:ms;err.clear();report.clear();
+        const bool aligned=!s.align.empty()||!s.reference.empty();
+        if(!window){
+            const auto o=options(s);
+            auto& pages=members.front().r->pagePtr;const auto all=pages;
+            for(int t=s.gapFrom;t<s.gapTo;++t)pages[size_t(t)]=nullptr;
+            std::vector<PlaneOutput> result;const bool ok=runPipeline(members,o,out,result,report,err,no);
+            pages=all;return ok;
+        }
+        ::s2p::RunOptions o;o.fs=2;o.threads=0;o.marginAuto=s.automatic;std::copy(s.margin.begin(),s.margin.end(),o.margin);
+        o.detect=detection(s);o.detectArea=s.area;o.keepBinned=s.keep;o.writeBin=s.binary;
+        if(!s.room)o.binningTestHooks=&noRoom;
+        ::s2p::Source src;std::vector<::s2p::PlaneResult> planes;
+        if(aligned){  // the window hands an aligned run to the raw route
+            src.rawMembers=std::make_shared<const std::vector<Member>>(members);src.fs=2;src.T=T;
+            o.preprocessing.alignFile=s.align;o.preprocessing.alignReference=s.reference;
+            if(!s.motion.empty())o.rawMotion=::s2p::RunOptions::RawMotion::File,o.preprocessing.motionFile=s.motion;
+            else o.rawMotion=::s2p::RunOptions::RawMotion::None;
+            return ::s2p::run(src,o,out,planes,report,err,no);
+        }
+        s2pview::Motion mc;mc.mode=s.motion.empty()?s2pview::Motion::kNone:s2pview::Motion::kFile;mc.file=s.motion;
+        if(!s2pview::prepare(members.front().file,mc,src,report,err,no,nullptr))return false;
+        if(s.gapFrom<s.gapTo){
+            auto frame=src.frame;auto more=src.frameEx;const int a=s.gapFrom,b=s.gapTo;
+            if(frame)src.frame=[=](int t,const std::vector<int>& k,const std::vector<float*>& v){return (t<a||t>=b)&&frame(t,k,v);};
+            if(more)src.frameEx=[=](int t,const std::vector<int>& k,const std::vector<float*>& v,const std::vector<std::vector<uint64_t>*>& m,bool e){return (t<a||t>=b)&&more(t,k,v,m,e);};
+        }
+        std::atomic<int> reads{0};
+        if(s.onRead){
+            auto frame=src.frame;auto more=src.frameEx;
+            if(frame)src.frame=[&,frame](int t,const std::vector<int>& k,const std::vector<float*>& v){s.onRead(++reads,k);return frame(t,k,v);};
+            if(more)src.frameEx=[&,more](int t,const std::vector<int>& k,const std::vector<float*>& v,const std::vector<std::vector<uint64_t>*>& m,bool e){s.onRead(++reads,k);return more(t,k,v,m,e);};
+        }
+        return ::s2p::run(src,o,out,planes,report,err,stop);
+    };
+    const auto read=[](const fs::path& p){std::ifstream in(ioPath(p),std::ios::binary);const auto j=json::parse(in,nullptr,false);return j.is_discarded()?json::object():j;};
+    // The ROIs' boxes in the image, in order: y0, y1, x0, x1 (inclusive)
+    const auto boxes=[&](const fs::path& out){
+        std::vector<std::array<int,4>> r;const auto stat=read(out/"plane0/stat.json");
+        for(const auto& s:stat){
+            const auto y=s.at("ypix").get<std::vector<int>>(),x=s.at("xpix").get<std::vector<int>>();
+            r.push_back({*std::min_element(y.begin(),y.end()),*std::max_element(y.begin(),y.end()),*std::min_element(x.begin(),x.end()),*std::max_element(x.begin(),x.end())});
+        }
+        std::sort(r.begin(),r.end());return r;
+    };
+    // Exactly the two spots at their place in the image, within `off` px, and nothing at the edges
+    const auto spots=[&](const fs::path& out,int off,int half,int dy,int dx){
+        const auto b=boxes(out);if(b.size()!=2)return false;
+        const int at[2][2]={{34+dy,52+dx},{76+dy,80+dx}};bool ok=true;
+        for(int i=0;i<2;++i)for(int k=0;k<4;++k){
+            const int want=at[i][k/2]+(k%2?half:1-half);
+            ok=ok&&std::abs(b[size_t(i)][size_t(k)]-want)<=off;
+        }
+        return ok;
+    };
+    const auto files=[&](const fs::path& root){
+        std::map<std::string,std::string> r;std::error_code ec;
+        for(const auto& e:fs::recursive_directory_iterator(root,ec))if(e.is_regular_file())r[e.path().lexically_relative(root).generic_u8string()]=bytes(e.path());
+        return r;
+    };
+    const auto say=[&](const json& ops,const fs::path& out){
+        std::string s=err+" region "+ops.value("detect_region",json()).dump()+" missing "+ops.value("detect_missing",json()).dump()+" ROIs";
+        for(const auto& b:boxes(out))s+=" ["+std::to_string(b[0])+" "+std::to_string(b[1])+" "+std::to_string(b[2])+" "+std::to_string(b[3])+"]";
+        return s;
+    };
+    const auto region=[](const json& ops){return ops.value("detect_region",std::vector<int>());};
+    using Box=std::vector<int>;
+    {
+        // Two channels; in the second run one of them has too few frames: neither one's earlier result is touched
+        core::PlainTiffWriter w;core::PlainTiffWriter::Layout l;l.width=W;l.height=H;l.frames=T;l.channels=2;
+        const auto file=dir/"two.tif",out=dir/"two";std::vector<uint16_t> a(size_t(W)*H,300);std::vector<Member> two;
+        for(int y:{34,35})for(int x:{52,53})a[size_t(y)*W+x]=900;
+        bool ok=w.open(file,l,err);
+        for(int t=0;t<T;++t)for(int c=0;c<2;++c)ok=ok&&w.writePage(w.pageIndex(c,0,t),a.data(),err);
+        ok=ok&&w.close(1,err)&&openSession({file},1,two,err);
+        RunOptions o;o.fs=2;o.threads=0;o.motion=RunOptions::kNone;o.detect.method=DetectMethod::NeoSomaResidualCnn;
+        o.detect.cnnWeights=weights.u8string();o.detect.cnnDevice=CnnDevice::Cpu;o.keepBinned=true;std::vector<PlaneOutput> result;
+        ok=ok&&runPipeline(two,o,out,result,report,err,no)&&result.size()==2&&result[0].rois==1&&result[1].rois==1;
+        const auto before0=files(out/"plane0"),before1=files(out/"plane1");
+        ok=ok&&before0.count("binned.npy")&&before1.count("binned.npy");
+        if(ok)for(int t=0;t<24;++t)two.front().r->pagePtr[size_t(t)*2+1]=nullptr;
+        for(bool keep:{true,false})for(const BinningTestHooks* room:{static_cast<const BinningTestHooks*>(nullptr),static_cast<const BinningTestHooks*>(&noRoom)}){
+            o.keepBinned=keep;o.binningTestHooks=room;err.clear();
+            const bool refused=ok&&!runPipeline(two,o,out,result,report,err,no)&&err.find("28 of 40")!=std::string::npos;
+            check((std::string("Max, one plane of two refused: both earlier results and their bins kept")+(keep?", --keep-binned":"")+(room?", no room in TEMP":"")).c_str(),
+                refused&&before0.size()>10&&before0==files(out/"plane0")&&before1==files(out/"plane1"),err);
+        }
+    }
+    {
+        // binned.npy and the ops.json beside it are of one run (plane.detect() reads both), however a run ends
+        const auto base=dir/"bins",temp=base/"temp";fs::create_directories(temp);
+#ifdef _WIN32
+        TestTempEnv env(temp);
+#endif
+        std::vector<std::string> bad;
+        const auto expect=[&](bool ok,const std::string& what){if(!ok)bad.push_back(what+" ("+err+")");};
+        const auto done=[&](const char* what){
+            std::string s;for(const auto& b:bad)s+="\n        "+b;
+            check(what,bad.empty(),s);bad.clear();
+        };
+        const auto differ=[&](const std::map<std::string,std::string>& a,const std::map<std::string,std::string>& b){
+            std::string s;for(const auto& f:a)if(!b.count(f.first))s+=" -"+f.first;else if(b.at(f.first)!=f.second)s+=" *"+f.first;
+            for(const auto& f:b)if(!a.count(f.first))s+=" +"+f.first;return s;
+        };
+        const auto bins=[&](const fs::path& out){return bytes(out/"plane0/binned.npy")+bytes(out/"plane0/ops.json");};
+        const auto own=[&](const fs::path& out){  // a file left of a run's own
+            for(const auto& f:files(out))if(f.first.find(".neo2p")!=std::string::npos||f.first.find(".new")!=std::string::npos)return true;
+            return false;
+        };
+        const auto copy=[&](const fs::path& from,const fs::path& to){fs::create_directories(to);fs::copy(from,to,fs::copy_options::recursive);};
+        Settings earlier{still},next{{},false},stops{most};next.align=day;
+        for(bool keep:{false,true}){
+            auto s=earlier;s.keep=keep;expect(run(false,s,base/(keep?"kept":"plain")),"an earlier run");
+            s=next;s.keep=keep;expect(run(false,s,base/(keep?"next-kept":"next-plain")),"the next run alone");
+        }
+        {auto s=earlier;s.keep=s.binary=true;expect(run(false,s,base/"binary"),"an earlier run with data.bin");}
+        const auto want=files(base/"next-kept/plane0"),plain=files(base/"next-plain/plane0");
+        expect(files(base/"kept/plane0").count("binned.npy")&&want.count("binned.npy")&&!plain.count("binned.npy")&&!own(base)&&
+            files(base/"kept/plane0").at("binned.npy")!=want.at("binned.npy")&&files(base/"binary/plane0").count("data.bin"),"the runs to compare with");
+        done("Kept bins: only with --keep-binned");
+        const auto name=[](bool window,bool room,const char* before,bool keep,bool binary=false){
+            return std::string(window?"window, ":"")+(room?"":"no room in TEMP, ")+"over "+before+(keep?", --keep-binned":"")+(binary?", --data-bin":"");
+        };
+        for(bool window:{false,true})for(bool room:{true,false})for(const char* before:{"plain","kept","binary"})for(bool keep:{false,true})for(bool binary:{false,true}){
+            const auto what=name(window,room,before,keep,binary);const auto out=base/"refused";
+            fs::remove_all(out);copy(base/before,out);const auto was=files(out/"plane0");
+            auto s=stops;s.keep=keep;s.room=room;s.binary=binary;
+            const bool ran=run(window,s,out);const auto changed=differ(was,files(out/"plane0"));
+            expect(!ran&&err.find("needs 96 x 96 px")!=std::string::npos&&changed.empty()&&!fs::exists(out/"plane0.before-run"),what+":"+changed);
+        }
+        done("Kept bins: a run refused after the pass leaves the earlier ones, and none of its own");
+        for(bool window:{false,true})for(bool room:{true,false})for(const char* before:{"plain","kept"})for(bool keep:{false,true}){
+            if(window&&(!room||std::string(before)=="plain"))continue;
+            const auto what=name(window,room,before,keep);const auto out=base/"over";
+            fs::remove_all(out);copy(base/before,out);
+            auto s=next;s.keep=keep;s.room=room;
+            const bool ran=run(window,s,out);const auto now=files(out/"plane0");const auto& expected=keep?want:plain;
+            std::string changed;for(const auto& f:expected)if(!now.count(f.first))changed+=" -"+f.first;
+            for(const auto& f:now)if(!expected.count(f.first))changed+=" +"+f.first;
+            for(const char* f:{"binned.npy","F.npy","stat.json"})if(expected.count(f)&&now.count(f)&&now.at(f)!=expected.at(f))changed+=std::string(" *")+f;
+            expect(ran&&changed.empty()&&region(read(out/"plane0/ops.json"))==std::vector<int>{4,H,0,W-7},what+":"+changed);
+        }
+        done("Kept bins: a run that ends has its own with --keep-binned, none without");
+        for(const std::string stage:{"Reading (binning)","Detection and traces"})for(bool room:{true,false})for(bool keep:{false,true}){
+            const auto what="canceled at "+stage+", "+name(false,room,"kept",keep);const auto out=base/"canceled";
+            fs::remove_all(out);copy(base/"kept",out);const auto was=bins(out);
+            auto s=next;s.keep=keep;s.room=room;auto o=options(s);
+            std::atomic<bool> cancel{false};std::vector<PlaneOutput> result;err.clear();
+            o.stage=[&](const std::string& now,int,int){if(now.rfind(stage,0)==0)cancel=true;};
+            expect(!runPipeline(ms,o,out,result,report,err,cancel)&&cancel,what+": not canceled");
+            expect(bins(out)==was&&!own(out),what+":"+differ(files(base/"kept/plane0"),files(out/"plane0")));
+        }
+        done("Kept bins: a canceled run leaves the earlier ones with their ops");
+        {
+            // Without detection (--no-cells) the bins are kept all the same
+            for(bool room:{true,false}){
+                const auto out=base/"no-cells";fs::remove_all(out);copy(base/"kept",out);
+                auto s=next;s.keep=true;s.room=room;auto o=options(s);o.cells=false;std::vector<PlaneOutput> result;
+                expect(runPipeline(ms,o,out,result,report,err,no)&&bytes(out/"plane0/binned.npy")==want.at("binned.npy")&&!own(out),"--no-cells --keep-binned");
+            }
+            done("Kept bins: --no-cells");
+        }
+#ifdef _WIN32
+        for(const char* locked:{"binned.npy","ops.json"})for(bool room:{true,false})for(bool keep:{false,true}){
+            // The bins open in another program as numpy maps them: said before the pass. ops.json: only when it is written.
+            const bool early=std::string(locked)=="binned.npy";
+            const auto what=std::string(locked)+" open elsewhere, "+name(false,room,"kept",keep);const auto out=base/"locked";
+            fs::remove_all(out);copy(base/"kept",out);const auto was=files(out/"plane0");const auto pair=bins(out);
+            const HANDLE h=CreateFileW((out/"plane0"/locked).c_str(),GENERIC_READ,early?FILE_SHARE_READ|FILE_SHARE_WRITE:FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            auto s=next;s.keep=keep;s.room=room;const bool ran=run(false,s,out);CloseHandle(h);
+            expect(h!=INVALID_HANDLE_VALUE&&!ran&&err.find(locked)!=std::string::npos&&bins(out)==pair&&!own(out)&&(!early||files(out/"plane0")==was),
+                what+":"+differ(was,files(out/"plane0")));
+        }
+        for(bool room:{true,false})for(bool keep:{false,true}){
+            // Opened only while the run detects: the swap itself fails
+            const auto what="binned.npy opened during the run, "+name(false,room,"kept",keep);const auto out=base/"locked";
+            fs::remove_all(out);copy(base/"kept",out);const auto pair=bins(out);HANDLE h=INVALID_HANDLE_VALUE;
+            auto s=next;s.keep=keep;s.room=room;auto o=options(s);std::vector<PlaneOutput> result;err.clear();
+            o.stage=[&](const std::string& now,int,int){if(now.rfind("Detection",0)==0)h=CreateFileW((out/"plane0/binned.npy").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);};
+            const bool ran=runPipeline(ms,o,out,result,report,err,no);CloseHandle(h);
+            expect(h!=INVALID_HANDLE_VALUE&&!ran&&err.find("Cannot replace")!=std::string::npos&&err.find("binned.npy")!=std::string::npos&&bins(out)==pair&&!own(out),what);
+        }
+        done("Kept bins: a file that cannot be replaced leaves the earlier ones with their ops");
+#endif
+        // The window's run sets an earlier plane folder aside. Where it cannot (one is there already, or a file in the folder
+        // is open elsewhere) it writes in the folder as it is: the bins are kept with their ops there too.
+        struct Way{const char* name;Settings ends,stops;const char* why;};
+        Settings outOfView{{},false};outOfView.align=apart;
+        const Way ways[]={{"registered frames",{both},stops,"needs 96 x 96 px"},{"raw frames",next,outOfView,"0 of 40"}};  // (raw: runPipeline)
+        const auto occupy=[&](const fs::path& out){fs::create_directories(out/"plane0.before-run");for(const char* f:{"ops.json","binned.npy"})std::ofstream(out/"plane0.before-run"/f)<<"set aside before: "<<f;};
+        // (runPipeline begins the report anew, without the line about the folder)
+        const auto inPlace=[&]{return report.find("plane0 as it is")!=std::string::npos||report.find("writes in it as it is")!=std::string::npos;};
+        const auto fixed=[&](const fs::path& out){std::error_code e;fs::rename(out/"plane0",out/"plane0.before-run",e);return bool(e);};
+#ifdef _WIN32
+        const auto open=[&](const fs::path& f,DWORD share){return CreateFileW(f.c_str(),GENERIC_READ,share,nullptr,OPEN_EXISTING,0,nullptr);};
+        const DWORD others=FILE_SHARE_READ|FILE_SHARE_WRITE;
+#endif
+        for(const auto& way:ways){
+            std::map<std::string,std::string> fresh[2];
+            for(bool keep:{false,true}){
+                auto s=way.ends;s.keep=keep;const auto out=base/(std::string("fresh-")+way.name+(keep?"-kept":""));
+                expect(run(true,s,out)&&!inPlace(),std::string(way.name)+", a new folder");fresh[keep]=files(out/"plane0");
+                expect(read(out/"plane0/ops.json").value("rois",0)==2,std::string(way.name)+": the ROIs");
+            }
+            expect(fresh[1].count("binned.npy")&&!fresh[0].count("binned.npy")&&fresh[1].at("binned.npy")!=files(base/"kept/plane0").at("binned.npy"),"the runs to compare with");
+            if(&way==ways){  // the folder set aside as usual, the bins made in the new one
+                auto s=way.ends;s.room=false;const auto out=base/"set-aside";copy(base/"kept",out);
+                const bool ran=run(true,s,out);const auto now=files(out/"plane0");
+                expect(ran&&!inPlace()&&now.size()==fresh[0].size()&&now.at("F.npy")==fresh[0].at("F.npy")&&now.at("stat.json")==fresh[0].at("stat.json")&&
+                    !fs::exists(out/"plane0.before-run"),"a folder that can be set aside, no room in TEMP");
+            }
+            for(const std::string cause:{"a folder set aside before","a file open elsewhere"})for(bool room:{true,false})for(const char* before:{"plain","kept"})for(bool keep:{false,true}){
+                if(keep&&!room)continue;  // (the bins kept never go to the temporary folder)
+                if(cause=="a file open elsewhere"&&std::string(before)=="plain")continue;
+#ifndef _WIN32
+                if(cause=="a file open elsewhere")continue;
+#endif
+                for(const std::string end:{"refused","canceled at the first frame","canceled at the traces","done"}){
+                    const bool raw=!way.ends.align.empty(),canceled=end.rfind("canceled",0)==0;
+                    if(raw&&canceled)continue;  // (runPipeline's: above)
+                    const bool aside=cause=="a folder set aside before",kept=std::string(before)=="kept";
+                    if((end=="done"||end=="canceled at the traces")&&((!aside&&(keep||!room))||(!room&&!kept)||(raw&&(!aside||!room||!kept))))continue;  // (the detection takes the time)
+                    const auto what=std::string(way.name)+", "+cause+", "+end+", "+name(true,room,before,keep);const auto out=base/"in-place";
+                    fs::remove_all(out);copy(base/before,out);std::ofstream(out/"plane0/notes.txt")<<"the user's";
+                    if(aside)occupy(out);
+                    const auto was=files(out/"plane0"),set=files(out/"plane0.before-run");const auto pair=bins(out);
+                    std::atomic<bool> cancel{false};
+                    auto s=end=="refused"?way.stops:way.ends;s.keep=keep;s.room=room;
+                    if(canceled)s.cancel=&cancel,s.onRead=[&](int n,const std::vector<int>&){if(n>(end=="canceled at the traces"?T:0))cancel=true;};
+#ifdef _WIN32
+                    const HANDLE h=aside?nullptr:open(out/"plane0/notes.txt",others);
+#endif
+                    const bool stays=fixed(out),ran=run(true,s,out),said=raw||inPlace();
+#ifdef _WIN32
+                    if(!aside)CloseHandle(h);
+#endif
+                    const auto now=files(out/"plane0");
+                    bool ok=stays&&said&&!own(out)&&files(out/"plane0.before-run")==set&&now.count("notes.txt")&&now.at("notes.txt")==was.at("notes.txt");
+                    if(end=="done"){
+                        ok=ok&&ran&&now.count("binned.npy")==size_t(keep)&&(!keep||now.at("binned.npy")==fresh[1].at("binned.npy"))&&now.size()==fresh[keep].size()+1;
+                        for(const char* f:{"F.npy","Fneu.npy","spks.npy","stat.json","stat.npy","iscell.npy","meanImg.npy","maxImg.npy","Vcorr.npy","max_proj.npy"})ok=ok&&now.at(f)==fresh[keep].at(f);
+                        ok=ok&&region(read(out/"plane0/ops.json"))==region(json::parse(fresh[keep].at("ops.json")));
+                    }else ok=ok&&!ran&&bins(out)==pair&&now.count("binned.npy")==was.count("binned.npy")&&
+                        (end=="refused"?err.find(way.why)!=std::string::npos&&now==was:cancel&&err.find("Canceled")!=std::string::npos)&&
+                        (end!="canceled at the first frame"||now==was)&&(end!="canceled at the traces"||now.at("meanImg.npy")!=was.at("meanImg.npy"));
+                    expect(ok,what+":"+differ(was,now));
+                }
+            }
+#ifdef _WIN32
+            for(const std::string locked:{"binned.npy","ops.json"})for(bool room:{true,false})for(bool keep:{false,true}){
+                if((keep&&!room)||(&way!=ways&&locked=="ops.json"&&!keep))continue;
+                const auto what=std::string(way.name)+", "+locked+" open elsewhere, "+name(true,room,"kept",keep);const auto out=base/"in-place";
+                fs::remove_all(out);copy(base/"kept",out);const auto was=files(out/"plane0");const auto pair=bins(out);
+                const HANDLE h=open(out/"plane0"/locked,locked=="ops.json"?FILE_SHARE_READ:others);
+                auto s=way.ends;s.keep=keep;s.room=room;const bool stays=fixed(out),ran=run(true,s,out);CloseHandle(h);
+                expect(stays&&!ran&&err.find(locked)!=std::string::npos&&bins(out)==pair&&!own(out)&&(locked!="binned.npy"||files(out/"plane0")==was),what+":"+differ(was,files(out/"plane0")));
+            }
+#endif
+            done((std::string("Kept bins: the window's run in a folder it cannot set aside, ")+way.name).c_str());
+        }
+#ifdef _WIN32
+        for(bool keep:{false,true}){
+            const auto what="binned.npy opened at the traces, "+name(true,true,"kept",keep);const auto out=base/"in-place";
+            fs::remove_all(out);copy(base/"kept",out);occupy(out);const auto pair=bins(out);HANDLE h=nullptr;
+            std::mutex once;auto s=ways[0].ends;s.keep=keep;
+            s.onRead=[&](int n,const std::vector<int>&){std::lock_guard<std::mutex> l(once);if(n>T&&!h)h=open(out/"plane0/binned.npy",FILE_SHARE_READ);};
+            const bool ran=run(true,s,out);const bool opened=h&&h!=INVALID_HANDLE_VALUE;if(opened)CloseHandle(h);
+            expect(opened&&!ran&&err.find("Cannot replace")!=std::string::npos&&bins(out)==pair&&!own(out),what);
+        }
+        done("Kept bins: the window's run whose swap fails");
+#endif
+        {
+            // Two planes in folders that cannot be set aside, stopped in the second one's traces: each has a pair of one run
+            const auto record=[&](const char* name,int level,std::vector<Member>& m){
+                core::PlainTiffWriter w;core::PlainTiffWriter::Layout l;l.width=W;l.height=H;l.frames=T;l.channels=2;
+                std::vector<uint16_t> a(size_t(W)*H,uint16_t(level));for(int y:{34,35})for(int x:{52,53})a[size_t(y)*W+x]=900;
+                bool ok=w.open(dir/name,l,err);for(int t=0;t<T;++t)for(int c=0;c<2;++c)ok=ok&&w.writePage(w.pageIndex(c,0,t),a.data(),err);
+                return ok&&w.close(1,err)&&openSession({dir/name},1,m,err);
+            };
+            std::vector<Member> one,other;const auto out=base/"two";
+            Settings s{{},false};s.keep=true;
+            expect(record("two-a.tif",300,one)&&record("two-b.tif",310,other)&&run(true,s,out,&one),"two planes");
+            for(int k:{0,1})fs::create_directories(out/("plane"+std::to_string(k)+".before-run"));
+            const auto pair=[&](int k){const auto p=out/("plane"+std::to_string(k));return bytes(p/"binned.npy")+bytes(p/"ops.json");};
+            const auto level=[&](int k){std::vector<int64_t> n;std::vector<float> v;return readNpyAs(out/("plane"+std::to_string(k))/"binned.npy","<f4",n,v)?v.front():0.f;};
+            const auto id=[&](int k){return read(out/("plane"+std::to_string(k))/"ops.json").value("run_id",std::string());};
+            const auto second=pair(1),earlier=id(0);std::atomic<bool> cancel{false};s.cancel=&cancel;
+            s.onRead=[&](int n,const std::vector<int>& k){if(n>T&&k==std::vector<int>{1})cancel=true;};
+            const bool ran=run(true,s,out,&other);
+            expect(!ran&&cancel&&inPlace()&&level(0)==310&&!id(0).empty()&&id(0)!=earlier&&
+                pair(1)==second&&level(1)==300&&!own(out),"canceled in the second plane");
+            done("Kept bins: the window's run in two folders, each pair of one run");
+        }
+        check("Kept bins: nothing left in the temporary folder",fs::is_empty(temp));
+    }
+    for(bool window:{false,true}){
+        const std::string by=window?" (window)":" (command line)";
+        const auto name=[&](const std::string& s){return "Max, "+s+by;};
+        const auto base=dir/(window?"window":"cli");
+        const auto test=[&](const std::string& what,const Settings& s,const Box& expected,int off,json left,int filled=0,int half=15,int dy=0,int dx=0){
+            static int n=0;const auto out=base/std::to_string(n++);
+            const bool ran=run(window,s,out);const auto ops=read(out/"plane0/ops.json");
+            const auto missing=ops.value("detect_missing",json::object());
+            const auto leftOut=missing.value("left_out_px",json{0,0,0,0});
+            bool ok=ran&&region(ops)==expected&&ops.value("crop",Box())==expected&&ops.value("yrange",Box())==Box{expected[0],expected[1]}&&
+                ops.value("xrange",Box())==Box{expected[2],expected[3]}&&ops.value("Lyc",0)==expected[1]-expected[0]&&ops.value("Lxc",0)==expected[3]-expected[2];
+            std::vector<int64_t> shape;std::vector<float> v;
+            for(const char* f:{"Vcorr.npy","max_proj.npy"})ok=ok&&readNpyAs(out/"plane0"/f,"<f4",shape,v)&&shape==std::vector<int64_t>{expected[1]-expected[0],expected[3]-expected[2]};
+            ok=ok&&readNpyAs(out/"plane0/F.npy","<f4",shape,v)&&shape==std::vector<int64_t>{2,T};
+            ok=ok&&spots(out,off,half,dy,dx)&&(left.is_null()?missing.empty():leftOut==left&&missing.value("pixels_interpolated",-1)==filled)&&
+                (report.find("one-second bins without a value")==std::string::npos)==left.is_null();
+            check(name(what).c_str(),ok,ok?std::string():say(ops,out));
+            return out;
+        };
+        const auto whole=test("no movement: the whole image, nothing said",{still},{0,H,2,W-2},0,nullptr);
+        test("blocks beyond Auto, 6 px in one second and 5 px half of the time: filled in, and left out",{both},{0,H,2,W-5},0,json{0,0,0,3},6*(W-7));
+        test("the left blocks beyond Auto, the diameter matched to 8 px (x1.5)",{left,true,{},true,8},{0,H,5,W-2},4,json{0,0,3,0},0,10);
+        {Settings s{{},false};s.align=day;test("another day 7 / 4 px away, margins 0",s,{4,H,0,W-7},1,json{4,0,0,7},0,15,4,-7);}
+        {Settings s{{},false};s.align=between;test("another day 7.5 / 4.5 px away: no edge partly from outside",s,{5,H,0,W-8},2,json{5,0,0,8},0,15,4,-7);}
+        {Settings s{onceTop,true,{},true,8};s.align=day;test("another day and the blocks beyond Auto, the diameter matched",s,{4,H,2,W-7},4,json{4,0,0,5},6*(W-9),10,4,-7);}
+        {Settings s{onceCorner,false,{3,0,20,2}};s.gapFrom=20;s.gapTo=24;test("two seconds without a frame, margins by hand",s,{3,H-1,20,W-2},1,json{0,0,0,0},(H-4)*(W-22));}
+        {
+            // A triangle around one of the spots, its tip on the missing columns
+            Settings s{right};s.area.polygons={{{.05,.03},{1,.03},{.05,.93}}};
+            const auto out=base/"area";const bool ran=run(window,s,out);const auto ops=read(out/"plane0/ops.json");const auto b=boxes(out);
+            check(name("an area reaching the missing columns").c_str(),ran&&region(ops).size()==4&&region(ops)[3]==W-5&&b.size()==1&&std::abs(b[0][0]-20)<=1&&std::abs(b[0][2]-38)<=1&&
+                ops.value("detect_area_fraction",1.)<.45,say(ops,out));
+        }
+        // Too little left: said before anything of the earlier result is replaced
+        const auto refused=[&](const std::string& what,const Settings& s,const std::vector<std::string>& texts){
+            const auto before=files(whole/"plane0");const bool ran=run(window,s,whole);const auto after=files(whole/"plane0");
+            bool ok=!ran&&before.size()>10&&before==after;for(const auto& t:texts)ok=ok&&err.find(t)!=std::string::npos;
+            std::string changed;for(const auto& f:before)if(!after.count(f.first)||after.at(f.first)!=f.second)changed+=" "+f.first;
+            check(name(what).c_str(),ok,err+" changed:"+changed);
+        };
+        refused("50 px beyond Auto: too narrow, the earlier result kept",{most},{"84 x 112 px","needs 96 x 96 px","motion correction","day alignment"});
+        refused("30 px beyond Auto with the diameter matched: too narrow",{wide,true,{},true,14},{"104 x 112 px","needs 112 x 112 px"});
+        {Settings s{{},false};s.gapFrom=0;s.gapTo=24;refused("12 of 40 seconds without a frame",s,{"28 of 40 one-second bins","no frame"});}
+        {Settings s{{},false};s.align=apart;refused("another day moved out of view",s,{"0 of 40 one-second bins","day alignment moved the whole image out of view"});}
+        {
+            // The other day measured in the run, against an earlier run's mean image
+            Settings first{{},false};first.method=DetectMethod::NeoSoma;const auto reference=base/"day1",out=base/"day2";
+            const bool made=run(window,first,reference,&day1);
+            Settings s{{},false};s.reference=reference;const bool ran=made&&run(window,s,out,&day2);
+            const auto ops=read(out/"plane0/ops.json");const auto r=region(ops);
+            check(name("another day measured in the run: 9 px to the right of the first").c_str(),ran&&r.size()==4&&r[0]<=1&&r[1]>=H-1&&r[2]==0&&r[3]>=W-11&&r[3]<=W-9&&spots(out,1,15,0,0),say(ops,out));
+        }
+        // The others as before: their own ways with a missing bin, the margins alone
+        for(auto method:{DetectMethod::Suite2p,DetectMethod::NeoSoma,DetectMethod::NeoSomaCnn}){
+            Settings s{right};s.method=method;const auto out=base/("other"+std::to_string(int(method)));
+            const bool ran=run(window,s,out);const auto ops=read(out/"plane0/ops.json");
+            check(name("another detector: the margins' region, as before").c_str(),ran&&region(ops)==Box{0,H,2,W-2}&&!ops.contains("detect_missing"),say(ops,out));
+        }
+    }
+}
 int main(int argc,char** argv){
     if(argc==4&&std::string(argv[1])=="--correlation-bench")return correlationBench(fs::u8path(argv[2]),fs::u8path(argv[3]));
     if(argc==5&&std::string(argv[1])=="--preview-bench")
@@ -1262,6 +2041,9 @@ int main(int argc,char** argv){
     historyReviewRegressionTests(dir);
     correlationReplayTests(dir);
     correlationIdentityTests(dir);
+    motionMarginTests(dir/"margins");
+    missingBinTests();
+    maxMissingTests(dir/"max-missing");
 #ifdef _WIN32
     {
         auto deep=dir/"deep-temp-bins";
@@ -2238,6 +3020,44 @@ int main(int argc,char** argv){
                 parseDetectPolygon("0,0,1,0,0.5,1",parsed)&&parsed.size()==3&&parsed[2][0]==.5&&parsed[2][1]==1&&
                 !parseDetectPolygon("0,0,1,0",parsed)&&!parseDetectPolygon("0,0,1,0,2,1",parsed)&&!parseDetectPolygon("0,0,1,0,0.5",parsed)&&
                 !parseDetectPolygon("0,0,1,0,0.5,x",parsed)&&!parseDetectPolygon("",parsed),e);
+            {
+                // The region each detector needs, checked before a recording is read 
+                using M=neo2p::DetectMethod;const DetectArea whole;std::string why;
+                const auto left=[&](int h,int w,std::array<int,4> m,M method){why.clear();return neo2p::checkDetectRegion(h,w,m.data(),whole,method,why);};
+                bool good=left(256,256,{20,20,20,20},M::NeoSomaCnn)&&left(256,256,{80,80,80,80},M::NeoSomaResidualCnn)&&left(16,16,{0,0,0,0},M::NeoSoma)&&
+                    left(256,256,{120,120,120,120},M::NeoSomaCnn);
+                for(const auto method:{M::Suite2p,M::Lccd,M::Hybrid,M::NeoSoma,M::NeoSomaCnn,M::NeoSomaResidualCnn})
+                    good=good&&!left(256,256,{253,51,202,202},method)&&why.find("too small")!=std::string::npos&&
+                        why.find("253 / 51 / 202 / 202")!=std::string::npos&&why.find("404 of 256 px in x and 304 of 256 px in y")!=std::string::npos&&
+                        why.find(method==M::NeoSomaResidualCnn?"Max needs 96 x 96":"needs 16 x 16")!=std::string::npos;
+                good=good&&!left(256,256,{81,80,80,80},M::NeoSomaResidualCnn)&&!left(256,256,{121,120,120,120},M::NeoSomaCnn)&&
+                    !left(256,256,{0,0,INT_MAX,INT_MAX},M::NeoSoma);
+                check("detection region needed by each detector: enough, one pixel short, and none left",good,why);
+                DetectArea corner;corner.polygons={{{.25,.25},{.5,.25},{.5,.5},{.25,.5}}};  // 64 x 64 of 256 x 256 px
+                check("detection region needed: an area too small for Max only",neo2p::checkDetectRegion(256,256,none,corner,M::NeoSomaCnn,why)&&
+                    !neo2p::checkDetectRegion(256,256,none,corner,M::NeoSomaResidualCnn,why)&&why.find("64 x 64")!=std::string::npos,why);
+            }
+            {
+                // The pixel sizes the presets are not converted by: ScanImage's from objectiveResolution = 15 with the preset's
+                // cell over 8 % of the image. The seven Diesel2p recordings (their files' sizes), then those that must stay converted.
+                struct Size{int w,h;double x,y,objective;bool known,given,doubtful;const char* name;};
+                const Size sizes[]={
+                    {1024,1024,.16479,.16479,15,true,false,true,"Fig3a_Ch01"},{256,256,.10986,.10986,15,true,false,true,"Fig3a_Ch02"},
+                    {256,256,.10986,.10986,15,true,false,true,"Fig3b_Ch01"},{1024,1024,.08239,.08239,15,true,false,true,"Fig3b_Ch02"},
+                    {1024,2064,.16479,.16642,15,true,false,true,"Fig3c_Ch01"},{256,528,.10937,.10937,15,true,false,true,"Fig3c_Ch02"},
+                    {1024,1024,.16479,.16479,15,true,false,true,"Fig3d_Ch01"},
+                    {654,726,.99269,.99005,157.5,true,false,false,"a calibrated ScanImage recording"},
+                    {512,512,.695,1.39,157.5,true,false,false,"the preset's own pixels"},
+                    {256,256,.10986,.10986,157.5,true,false,false,"a small field, another objectiveResolution"},
+                    {256,256,.10986,.10986,0,true,false,false,"a small field, not ScanImage (ND2)"},
+                    {512,512,.695,1.39,15,true,false,false,"objectiveResolution 15, an ordinary field"},
+                    {512,512,.5,.5,15,true,false,false,"objectiveResolution 15, a field of 256 um"},
+                    {256,256,.10986,.10986,15,true,true,false,"the pixel size given by hand"},
+                    {256,256,1,1,15,false,false,false,"no pixel size"},{256,256,0,0,15,true,false,false,"a size of 0"}};
+                std::string wrong;
+                for(const auto& s:sizes)if(neo2p::doubtfulPixelSize(s.w,s.h,s.x,s.y,s.known,s.given,s.objective)!=s.doubtful)wrong+=std::string(s.name)+"; ";
+                check("doubtful pixel size: ScanImage's 15 with a cell over 8 % of the image, and nothing else",wrong.empty(),wrong);
+            }
             // sparsery with the triangle's mask (the active square is across its edge): ROIs found, no pixel outside
             DetectOptions inArea=o;inArea.thresholdScaling=.01;inArea.rawNoiseFloorQuantile=-1;inArea.retainNoiseMaps=false;inArea.area=tri.mask;
             std::vector<float> crop(size_t(nb)*31*31);

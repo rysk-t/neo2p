@@ -38,6 +38,9 @@ std::unique_ptr<Backend> cpu();
 bool predict(const Image& image, const DetectOptions& options, Backend& backend, Prediction& result,
              ThreadPool& pool, Cancel cancel, std::string& err, int tileSize = 288);
 
+// Host bytes predict() holds for an h x w image, besides the image. Bounded by the tile, except the centre map.
+std::uint64_t predictBytes(int h, int w, int tileSize = 288);
+
 // Inverse-warp a square kernel instead of rotating the image and each latent
 // tensor. Forward image transform is left/right reflection, then CCW turns.
 inline int viewIndex(int index, int size, int g) {

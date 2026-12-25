@@ -10,7 +10,7 @@
 
 | 名前 | 説明 |
 |---|---|
-| [`neo2p.run`](api.md#neo2prun) | 記録に処理一式（揺れ補正、サマリー画像、検出、トレース、deconvolution、分類）を実行し、結果を返します（`neo2p --run`）。 |
+| [`neo2p.run`](api.md#neo2prun) | 記録に処理一式（揺れ補正、サマリー画像、検出、トレース、deconvolution、分類）を実行し、結果を返します（`neo2p --run`）。検出器の既定は neoSoma です。内蔵の neoSoma CNN 1.0 Light は `detector="neosoma-cnn"` 、neoSoma CNN 1.0 Max は `detector="neosoma-residual-cnn"` で選びます。重みは内蔵で、`cnn_weights`（`.n2pm`）で置き換えられます。 |
 | [`neo2p.default_settings`](api.md#neo2pdefault_settings) | 実行の設定を、区分ごとの dict で返します。値はすべて `None`（指定なし）です。 |
 | [`neo2p.run_args`](api.md#neo2prun_args) | 設定から、`--run` に渡すオプションの並びを作ります（確認用）。 |
 | [`neo2p.settings_from_suite2p`](api.md#neo2psettings_from_suite2p) | suite2p の設定（0.14 の `ops`、1.x の `settings`）を neo2p の設定に写します。写せなかったものを理由つきで返します。 |
@@ -35,7 +35,7 @@
 | `Plane.f_corr` | F − neucoeff × Fneu（dF/F ではありません）。 |
 | `Plane.movie` | 実行が残した動画（`mov.npy` または `data.bin`）をディスクから直接開きます。 |
 | `Plane.frames` | 揺れ補正済みフレームを、記録から読み直します（`neo2p --frames --from`）。 |
-| `Plane.detect` | 実行時に残したビンから ROI を再検出します。輪郭補正は neoSoma で `soma_wand`、neoSoma CNN で `cnn_wand` を指定します。新規検出は既定でオン、再検出は保存時の設定に従い、旧版で設定がないときはオフです。neoSoma CNN では `cnn_device` でデバイスを、`cnn_extra_candidates` で専用分類器用に候補を増やすかを変更できます。 |
+| `Plane.detect` | 実行時に残したビンから ROI を再検出します。輪郭補正は neoSoma で `soma_wand`、neoSoma CNN 1.0 Light で `cnn_wand` を指定します。新規検出は既定でオン、再検出は保存時の設定に従い、旧版で設定がないときはオフです。neoSoma CNN 1.0 Light では `cnn_device` でデバイスを、`cnn_match_diameter` で CNN の入力を直径に合わせるかを、`cnn_extra_candidates` で専用分類器用に候補を増やすかを変更できます。Max でも `cnn_device` と `cnn_match_diameter` を変更でき、保存した重みの SHA-256 を照合します。別のファイルを使うときは `cnn_weights` で指定します。 |
 | `Plane.extract` | ROI のトレースを、実行と同じ読み方で記録から取り出します（`neo2p --extract --from`）。 |
 | `Plane.correlation_map` | ROI 1 つの Correlation map を作ります（`neo2p --corr-map`）。 |
 | `Plane.read_all` | すべてのファイルを今すぐ読み込みます（フォルダを消す前など）。 |
@@ -62,8 +62,8 @@
 
 | 名前 | 説明 |
 |---|---|
-| [`neo2p.detect`](api.md#neo2pdetect) | ビン動画から細胞を検出します（`neo2p --detect`）。`detector="neosoma-cnn"` で Beta 版の CNN を使えます。 |
-| [`neo2p.extract`](api.md#neo2pextract) | 与えた ROI のトレース、deconvolution、ラベルを、位置合わせ済みの動画から作ります（`neo2p --extract`）。 |
+| [`neo2p.detect`](api.md#neo2pdetect) | ビン動画から細胞を検出します。既定の検出器は neoSoma です。内蔵の neoSoma CNN 1.0 Light は `detector="neosoma-cnn"`、neoSoma CNN 1.0 Max は `detector="neosoma-residual-cnn"` で選択します。Max は `cnn_weights` がなければ本体（内蔵の重み、CPU または OpenCL）で検出します。`cnn_weights` を渡すときは、`cnn_backend="native"` で本体（`.n2pm`）、省略時は従来の PyTorch 照合（信頼できる state dict、CPU または CUDA）を使います。いずれも既定は CPU です。 |
+| [`neo2p.extract`](api.md#neo2pextract) | 与えた ROI のトレース、deconvolution、ラベルを、位置合わせ済みの動画から作ります（`neo2p --extract`）。`classifier="builtin:neosoma-cnn"` には neoSoma CNN 1.0 Light の `cnn_score` が必要です。 |
 | [`neo2p.deconvolve`](api.md#neo2pdeconvolve) | トレースから `spks` を作ります（`neo2p --deconvolve`）。 |
 
 ## Post-process

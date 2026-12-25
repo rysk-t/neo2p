@@ -1,6 +1,6 @@
 """A wheel of the Python package with the neo2p program inside, made from a download's zip.
 
-    python tools/build_wheel.py dist/neo2p-v0.9.6-windows-x64.zip [--out DIR]
+    python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip [--out DIR]
 
 The zip is the one tools/package_windows.bat or tools/package_macos.sh makes. Its command-line program (neo2p.exe,
 or neo2p), LICENSE and NOTICE.md go into the package's bin folder, where find_exe() looks, byte for byte: a macOS

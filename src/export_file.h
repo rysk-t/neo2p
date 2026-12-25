@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -62,8 +63,14 @@ public:
         }
         if (owned) return true;
 #else
-        const auto temp = fs::temp_directory_path(ec);
-        if (ec) return err = ec.message(), false;
+        auto temp = fs::temp_directory_path(ec);
+        if (ec) temp = "/tmp";
+#ifdef __APPLE__
+        // TMPDIR names no folder: the user's own temporary folder, which TMPDIR names unless changed, so that the lock
+        // is still the one other runs take.
+        char own[PATH_MAX];
+        if (const size_t n = ec ? confstr(_CS_DARWIN_USER_TEMP_DIR, own, sizeof own) : 0; n > 0 && n <= sizeof own) temp = own;
+#endif
         // Keep the inode so all waiters (including future openers) use one lock.
         fd = open((temp / name).c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {

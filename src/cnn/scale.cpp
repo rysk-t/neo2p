@@ -39,9 +39,17 @@ bool resample(const Image& src, const DetectOptions& o, double factor, Image& ds
     if (stopped(cancel)) return err = "Canceled", false;
     const double height = std::nearbyint(src.h * factor), width = std::nearbyint(src.w * factor);
     if (height < 1 || width < 1 || height * width > std::numeric_limits<int>::max() - 64)
-        return err = "neoSoma CNN: invalid supplemental image dimensions", false;
-    dst.h = int(height);
-    dst.w = int(width);
+        return err = "neoSoma CNN 1.0 Light: invalid supplemental image dimensions", false;
+    return resample(src, o, int(height), int(width), dst, scaled, pool, cancel, err);
+}
+
+bool resample(const Image& src, const DetectOptions& o, int height, int width, Image& dst,
+              DetectOptions& scaled, ThreadPool& pool, Cancel cancel, std::string& err) {
+    if (stopped(cancel)) return err = "Canceled", false;
+    if (height < 1 || width < 1 || double(height) * width > std::numeric_limits<int>::max() - 64)
+        return err = "neoSoma CNN 1.0 Light: invalid supplemental image dimensions", false;
+    dst.h = height;
+    dst.w = width;
     const size_t n = size_t(dst.h) * dst.w;
     dst.input.resize(n * inputs);
     dst.mean.resize(n);
@@ -102,6 +110,35 @@ Proposal toNative(const Proposal& p, const Image& grid, const Image& native) {
         }
     }
     return out;
+}
+
+std::shared_ptr<const std::vector<std::uint8_t>> resampleArea(const DetectOptions& o, int h, int w, int gh, int gw) {
+    if (!o.area) return nullptr;
+    auto area = std::make_shared<std::vector<std::uint8_t>>(size_t(gh) * gw);
+    std::vector<Axis> columns;
+    columns.reserve(gw);
+    for (int x = 0; x < gw; ++x) columns.emplace_back(x, gw, w);
+    for (int y = 0; y < gh; ++y) {
+        const Axis v(y, gh, h);
+        for (int x = 0; x < gw; ++x) (*area)[size_t(y) * gw + x] = (*o.area)[size_t(v.nearest) * w + columns[x].nearest];
+    }
+    return area;
+}
+
+void resampleMap(const std::vector<float>& src, int sh, int sw, int h, int w, std::vector<float>& dst) {
+    dst.resize(size_t(h) * w);
+    std::vector<Axis> columns;
+    columns.reserve(w);
+    for (int x = 0; x < w; ++x) columns.emplace_back(x, w, sw);
+    for (int y = 0; y < h; ++y) {
+        const Axis v(y, h, sh);
+        for (int x = 0; x < w; ++x) {
+            const auto& u = columns[x];
+            const auto at = [&](int yy, int xx) { return double(src[size_t(yy) * sw + xx]); };
+            dst[size_t(y) * w + x] = float(interpolate(at(v.lo, u.lo), at(v.lo, u.hi), at(v.hi, u.lo), at(v.hi, u.hi),
+                                                       v.fraction, u.fraction));
+        }
+    }
 }
 
 }  // namespace neo2p::cnn

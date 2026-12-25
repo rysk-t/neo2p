@@ -338,10 +338,10 @@ void ViewerApp::imagePanel() {
         ImGui::TextDisabled("%s%s", where.c_str(),
                             mosaic_ ? (entries_[size_t(entry_)].name + "_r..c..").c_str() : r.fileName().c_str());
         if (rec_)
-            tip("Right-click on an image to add / remove an ROI (that image only; traces on the right). Ctrl + right-click to apply at the same position on all shown images.\n"
-                "Left-click to select an ROI and drag to move it. Press Delete to remove the selected ROI",
-                "像の上で右クリックで ROI を追加 / 削除 (その像だけ。右に時系列)。Ctrl + 右クリックで、表示しているすべての像の同じ場所に。\n"
-                "左クリックで ROI を選び、ドラッグで動かす。選んだ ROI は Delete で消す");
+            tip("Right-click: add / remove an ROI on that image (Ctrl + right-click: on all shown images). Left-click "
+                "selects, drag moves, Delete removes",
+                "右クリック: その像に ROI を追加 / 削除 (Ctrl + 右クリック: "
+            "表示している全部の像に)。左クリックで選び、ドラッグで動かし、Delete で消します");
     }
     gui::zoomCombo("##zoom", zoom_, scale_);  // Fit - 400 % ; prepH != texRows_ uploads when resolution changes
     ImGui::EndChild();

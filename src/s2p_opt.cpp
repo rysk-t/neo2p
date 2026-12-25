@@ -729,7 +729,7 @@ bool optimizeDetectBinned(const std::vector<float>& input, int nb, int h, int w,
                           const std::atomic<bool>& cancel, Progress* progress) {
     out = {};
     if (cancel) return err = "Canceled", false;
-    if (base.detect.method == neo2p::DetectMethod::NeoSomaCnn) return err = neo2p::cnnOptimizeError, false;
+    if (neo2p::usesCnn(base.detect.method)) return err = neo2p::cnnOptimizeError(base.detect.method), false;
     if (h < 16 || w < 16 || nb < 2 || input.size() != size_t(nb) * h * w)
         return err = "Auto-optimize: invalid binned movie", false;
     if (base.maxBins > 0 && base.vmultBins == 0) {
@@ -797,16 +797,16 @@ bool optimizeDetect(const Source& src, int planeIndex, const RunOptions& base, O
                     const std::atomic<bool>& cancel, Progress* progress) {
     out = {};
     if (cancel) return err = "Canceled", false;
-    if (base.detect.method == neo2p::DetectMethod::NeoSomaCnn) return err = neo2p::cnnOptimizeError, false;
+    if (neo2p::usesCnn(base.detect.method)) return err = neo2p::cnnOptimizeError(base.detect.method), false;
     if ((!src.frame && !src.frameEx) || src.W < 16 || src.H < 16 || planeIndex < 0 || planeIndex >= int(src.planes.size()))
         return err = "Auto-optimize: invalid source plane", false;
     const double fps = base.fs > 0 ? base.fs : src.fs;
     if (!(fps > 0) || src.T < 2) return err = "Auto-optimize: a time series with a frame rate is required", false;
     const PlaneSpec& spec = src.planes[size_t(planeIndex)];
-    const int ycut = std::min(spec.ycut, src.H / 4), xcut = std::min(spec.xcut, src.W / 4);
+    const auto margins = neo2p::detectMargins(spec, base.marginAuto, base.margin, src.W, src.H, src.xbin);
     // (with an area: searched in its bounding box, without its mask; the run that follows detects inside the area)
     neo2p::DetectRegion region;
-    if (!neo2p::detectRegion(src.H, src.W, ycut, xcut, base.margin, base.detectArea, region, err)) return err = "Auto-optimize: " + err, false;
+    if (!neo2p::detectRegion(src.H, src.W, 0, 0, margins.data(), base.detectArea, region, err)) return err = "Auto-optimize: " + err, false;
     const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
     const int h = y1 - y0, w = x1 - x0;
     const int bin = neo2p::suite2pBinSize(src.T, base.nbinned, base.tau, fps, base.binSize);

@@ -23,7 +23,7 @@ bool validCandidates(const std::vector<RoiStat>& stat, std::string& err) {
     for (const auto& roi : stat) {
         if (roi.manual) continue;
         if (!core::finiteBits(roi.cnnScore) || roi.cnnScore < 0. || roi.cnnScore > 1.)
-            return err = "The neoSoma CNN classifier requires cnn_score from neoSoma CNN detection (stat.json)", false;
+            return err = "The neoSoma CNN 1.0 Light classifier requires cnn_score from neoSoma CNN 1.0 Light detection (stat.json)", false;
     }
     return true;
 }
@@ -32,7 +32,7 @@ bool classifyCells(const std::vector<RoiStat>& stat, const std::vector<float>& f
                    int frames, std::vector<double>& iscell, std::string& err) {
     if (!validCandidates(stat, err)) return false;
     if (frames <= 0 || f.size() != stat.size() * size_t(frames) || neuropil.size() != f.size())
-        return err = "neoSoma CNN classifier: invalid trace dimensions", false;
+        return err = "neoSoma CNN 1.0 Light classifier: invalid trace dimensions", false;
 
     // Estimate nuisance scales within this plane. A missing statistic contributes
     // neither to its scale nor to the fitted logit. Retain absolute CNN strength.

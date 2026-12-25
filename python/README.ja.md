@@ -4,7 +4,7 @@
 
 `neo2p` パッケージは、neo2p のコマンドライン版を Python（Jupyter、解析スクリプト）から実行し、suite2p 形式の結果を読み込みます。形は suite2p の API に合わせています（`default_settings()`、処理一式を 1 回で呼ぶ関数、段階ごとの関数）。
 
-必要なものは `neo2p` 本体（配布版または自分でビルドしたもの）と `numpy`、Python 3.9 以降です。処理そのものはコマンドラインと同じ本体が行うので、同じオプションなら同じファイルができます。
+Python 3.9 以降と `numpy` が必要です。コマンドライン版を呼ぶ関数には `neo2p` 本体（配布版または自分でビルドしたもの）も必要です。コマンドラインと同じオプションを渡すと同じファイルができます。
 
 このページのほかに、次の文書があります。
 
@@ -18,13 +18,13 @@
 pip install ./python            # このリポジトリのフォルダから。PyPI にはまだありません
 ```
 
-本体は、引数 `exe=`、環境変数 `NEO2P_EXE`（本体またはそのフォルダ）、パッケージ内の `bin` フォルダ（下記の、本体を同梱した wheel）、`PATH` の順に探します。`neo2p.exe_version()` で、どの版が見つかったかを確認できます。macOS では、ダウンロードしたまま一度も開いていない本体は実行を止められます。`xattr -dr com.apple.quarantine フォルダ` で一度許可してください。
+本体は、引数 `exe=`、環境変数 `NEO2P_EXE`（本体またはそのフォルダ）、パッケージ内の `bin` フォルダ（下記の、本体を同梱した wheel）、`PATH` の順に探します。`neo2p.exe_version()` で、どの版が見つかったかを確認できます。macOS の本体は v0.9.7 から公証を受けています。それより前の版は、ダウンロードしたまま一度も開いていないと実行を止められます。`xattr -dr com.apple.quarantine フォルダ` で一度許可してください。
 
 ### 本体を同梱した wheel
 
 ```
-python tools/build_wheel.py dist/neo2p-v0.9.6-windows-x64.zip      # -> dist/neo2p-0.9.6-py3-none-win_amd64.whl
-pip install dist/neo2p-0.9.6-py3-none-win_amd64.whl
+python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7-py3-none-win_amd64.whl
+pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
 ```
 
 - `tools/build_wheel.py` は、配布用の zip（Windows または macOS）から wheel を作ります。その zip の `neo2p` 本体、`LICENSE`、`NOTICE.md` が入ります。この wheel を `pip install` すれば、ほかの設定は要りません。`neo2p-view` は入りません。
@@ -101,7 +101,7 @@ settings, skipped = neo2p.settings_from_suite2p(settings, db)   # suite2p 1.x
 
 neo2p で同じ意味を持つもの（`tau`、`fs`、`diameter`、rigid / nonrigid とブロックの大きさ、`threshold_scaling`、`spatial_scale`、high-pass、`denoise`、`nbins`、ROI 数の上限、neo2p の `.json` 形式の分類器）を写し、検出器を `suite2p` にします。`skipped` には、設定されているのに引き継がないものと理由が入ります（`maxregshift`、`.npy` の分類器、0.7 以外の neuropil 係数、`nplanes` など）。実行前に確認してください。neo2p の `max_iterations` は ROI 数の上限（suite2p 1.x の `max_ROIs`）で、suite2p の反復回数ではありません。`run_s2p` はありません。suite2p の `db` は、neo2p が使わない形でファイルを指定するためです。
 
-## neoSoma CNN (Beta)
+## neoSoma CNN 1.0 Light
 
 ```python
 result = neo2p.run("rec.tif", "cnn-out", fs=30, detector="neosoma-cnn", cnn_device="auto", keep_binned=True)
@@ -110,17 +110,48 @@ print(plane.ops["cnn_backend"], plane.ops["cnn_model"])
 rois_cpu = plane.detect(cnn_device="cpu")
 ```
 
-Beta 対応版の実行ファイルに推論用モデルが入っています。既定の `"auto"` は OpenCL 対応 GPU を優先し、利用できないときは CPU で推論し直します。`"cpu"` は CPU 固定、`"gpu"` は GPU 必須です。CPU に切り替えた理由は `plane.ops.get("cnn_fallback")` で確認できます。
+既定の neoSoma（`"neosoma"`）は CNN を使いません。`"neosoma-cnn"` を選ぶと実行ファイルに内蔵の neoSoma CNN 1.0 Light を使います。既定の `"auto"` は OpenCL 対応 GPU を優先し、利用できないときは CPU で推論し直します。`"cpu"` は CPU 固定、`"gpu"` は GPU 必須です。CPU に切り替えた理由は `plane.ops.get("cnn_fallback")` で確認できます。
 
-CNN は既定で約 1 秒ごとにフレームをまとめ、検出に最低 2 ビンを使います。面ごとに細胞体の候補を順位付けして選別します。基準径で採用した ROI は、既定では Cell、確率は未設定です。`min_size` や別途指定した対応分類器で判定を変更できます。`cnn_score` は順位付けに使った相対スコアです。検出のしきい値は固定で、`optimize=True` は使えません。
+このモデルは既定で約 1 秒ごとにフレームをまとめ、検出に最低 2 ビンを使います。面ごとに細胞体の候補を順位付けして選別します。基準径で採用した ROI は、既定では Cell、確率は未設定です。`min_size` や別途指定した対応分類器で判定を変更できます。`cnn_score` は順位付けに使った相対スコアです。検出のしきい値は固定で、`optimize=True` は使えません。
 
-両方の neoSoma 検出器で、既定では基準径の ±15% も探索します。通常版の基準は `diameter`、CNN の基準は学習時のスケールです。CNN の追加候補の輪郭は元の画素に戻します。基準径だけで検出するには `soma_multiscale=False` を指定します。`plane.detect()` は保存した設定を使い、旧版の結果は基準径のみで再現します。
+neoSoma と neoSoma CNN 1.0 Light は既定で基準径の ±15% も探索します。基準は neoSoma では `diameter`、neoSoma CNN 1.0 Light では学習時のスケールです。追加候補の輪郭は元の画素に戻します。基準径だけで検出するには `soma_multiscale=False` を指定します。`plane.detect()` は保存した設定を使い、旧版の結果は基準径のみで再現します。
 
 追加候補の行番号は `[i for i, r in enumerate(plane.stat) if r.get("soma_diameter_offset_pct")]` で取得できます。値（-15 または 15）は検出条件を示します。追加候補の抽出後の初期ラベルはスコアが高くても 0 です。再抽出の際はこの情報を含む `stat.json` を使ってください。`stat.npy` には含まれません。基準径の ROI のマスクとニューロピル領域は維持します。
 
-neoSoma と neoSoma CNN は既定で、抽出前に円に近いマスクを Magic wand（smoothness 0.25）で補正します。元のマスクを使うには、neoSoma は `soma_wand=False`、neoSoma CNN は `cnn_wand=False` を指定します。`plane.detect()` は保存時の設定を使い、補正導入前の結果では補正をオフにします。
+neoSoma と neoSoma CNN 1.0 Light は既定で、抽出前に円に近いマスクを Magic wand（smoothness 0.25）で補正します。元のマスクを使うには、neoSoma は `soma_wand=False`、neoSoma CNN 1.0 Light は `cnn_wand=False` を指定します。`plane.detect()` は保存時の設定を使い、補正導入前の結果では補正をオフにします。
 
-neoSoma CNN の専用分類器は既定でオフです。基準径の候補を増やして抽出後に判定するには `classifier="builtin:neosoma-cnn"` を指定します。分類器は `cnn_score`、形状、蛍光波形を使い、相対スコアを `plane.iscell[:, 1]` に保存します。0.30 未満の候補もラベル 0 で残ります。段階別に実行する場合は `neo2p.detect(..., detector="neosoma-cnn", cnn_extra_candidates=True)` で得た ROI または `stat.json` を `neo2p.extract(..., classifier="builtin:neosoma-cnn")` に渡します。
+neoSoma CNN 1.0 Light の専用分類器は既定でオフです。基準径の候補を増やして抽出後に判定するには `classifier="builtin:neosoma-cnn"` を指定します。分類器は `cnn_score`、形状、蛍光波形を使い、相対スコアを `plane.iscell[:, 1]` に保存します。0.30 未満の候補もラベル 0 で残ります。段階別に実行する場合は `neo2p.detect(..., detector="neosoma-cnn", cnn_extra_candidates=True)` で得た ROI または `stat.json` を `neo2p.extract(..., classifier="builtin:neosoma-cnn")` に渡します。
+
+## neoSoma CNN 1.0 Max
+
+**本体での実行**では、32 面・64 チャンネル・残差 8 段の固定ネットワークに、本体に内蔵した重みを使います。外部の `.n2pm` で置き換えることもできます。`max_model="max-1.0n"` または `"max-1.1ribo-beta"`（試験的）で、内蔵の別のモデルを選べます（本体での実行のみ）。測ったことと測っていないことは [Max 1.0N と Max 1.1ribo-beta](../docs/neosoma-max-models.ja.md) を参照してください。[変換方法と GUI・CLI の使い方](../docs/neosoma-max.ja.md)を参照してください。Python から本体を呼ぶときも PyTorch や SciPy は不要です。
+
+```python
+import neo2p
+
+result = neo2p.run("rec.tif", "max-out", fs=30, detector="neosoma-residual-cnn",
+                   keep_binned=True)
+again = result.planes[0].detect()
+stat = neo2p.detect("seconds.npy", "max-detect", detector="neosoma-residual-cnn",
+                    cnn_diagnostics=True)
+for roi in stat:
+    print(roi["residual_center"], roi["residual_score"])
+```
+
+`run()` は動画から 1 秒ビンを作り、本体で検出します。`plane.detect()` は保存したビンを使い、実行時に使った重みの SHA-256 を照合します。別の重みを使うときは、変換済みのファイルを `cnn_weights="models/external.n2pm"` のように渡します。単独の `detect()` では `cnn_backend="native"` も指定してください。`plane.detect()` では、ファイルを移動したときなどに保存済みのパスを置き換えます。既定は CPU です。`cnn_device="gpu"` はエンコーダーに OpenCL 対応 GPU を要求し、`"auto"` は失敗時に理由を記録して CPU でやり直します。
+
+**従来の PyTorch 照合**は、単独の `detect()` の Max で `cnn_weights` を渡して `cnn_backend` を省略した場合の既定です。内蔵の重みは本体の中にあるため、`cnn_backend="torch"` でも `cnn_weights` が必要です。`pip install "./python[residual-cnn]"` で追加依存を導入し、信頼できる state dict のみを指定します。既定は CPU、`cnn_device="cuda"` は CUDA 版 PyTorch と bfloat16 対応 GPU が必須で、CPU へは切り替えません。
+
+細胞が 12 px よりずっと小さい粗い撮影や、ずっと大きい撮影では、直径と `cnn_match_diameter=True` を指定します（例：`neo2p.run(..., diameter=8, cnn_match_diameter=True)`）。既定はオフで、`run()`、`plane.detect()`、`detect()` の両方のバックエンドで使えます。倍率は `ops.json` または `detect.json` の `cnn_match` に記録します。PyTorch 照合は拡大・縮小したビンの全体をメモリに置き、2 GiB を超えるとエラーになります。長い記録では本体を使ってください。詳しくは[細胞の直径に合わせる](../docs/neosoma-max.ja.md#細胞の直径に合わせる粗い撮影)を参照してください。
+
+```python
+stat = neo2p.detect("seconds.npy", "reference-out", detector="neosoma-residual-cnn",
+                    cnn_weights="models/external.pt", threads=2)
+```
+
+入力は 1 秒平均を時間・行・列の順に並べた有限値の float32 配列か `.npy` で、32 × 96 × 96 以上が必要です。対数を取るため、各画素の時間平均は −1 より大きくしてください。標準の格子は 2 画素間隔、8 方向です。各 ROI には全体画像を基準にした中心（行、列）と中心確率、`neo2p.extract()` に渡せる `ypix`、`xpix`、`lam` が入ります。`lam` は ROI 内の領域確率を合計が 1 になるよう正規化した値です。中心と確率を残すには検出時の `stat.json` を保管してください。波形分類器 `builtin:neosoma-cnn` には neoSoma CNN 1.0 Light の出力 `cnn_score` が必要です。
+
+`detect.json` にモデル、重みの SHA-256、切り出し範囲、格子、しきい値、実行方式などを保存します。`out` と `cnn_diagnostics=True` を指定すると本体は入力面と中間結果を個別の `.npy` に、PyTorch は `features.npy`、`stages.npz`、`standard.npz` に保存します。演算環境によって得点や境界画素が変わる場合があります。
 
 ## 段階ごとの関数
 
@@ -131,7 +162,7 @@ plane = neo2p.extract(stat, movie, fs=30, tau=1.0,                    # neo2p --
 plane.F, plane.spks, plane.iscell
 ```
 
-- `detect` は配列か float32 の `.npy`（`run(..., keep_binned=True)` で残る `plane<k>/binned.npy`）を受け取り、`plane.stat` と同じ形の ROI を返します。オプションは `detector`（`neosoma`、`neosoma-cnn`、`suite2p`）、`cnn_device`、`cnn_wand`、`cnn_extra_candidates`、`diameter`、`spatial_scale`、`threshold`、`max_iterations`、`soma_threshold`、`soma_tau_bins`、`soma_polarity`、`soma_wand`、`threads`、および大きな画像から切り出した動画のための `image=(Ly, Lx)`、`crop=(y0, x0)` です。
+- `detect` は配列か float32 の `.npy`（`run(..., keep_binned=True)` で残る `plane<k>/binned.npy`）を受け取り、`plane.stat` と同じ形の ROI を返します。本体のオプションは `detector`（`neosoma`、`neosoma-cnn`、`neosoma-residual-cnn`、`suite2p`、`cellpose-sam`、`max-cellpose-sam`、`suite2p-cellpose-sam`。Cellpose-SAM では `run` と同じ `cellpose_image`、`cellpose_model`、`cellpose_download`）、`cnn_device`、`cnn_wand`、`cnn_match_diameter`、`cnn_extra_candidates`、`diameter`、`spatial_scale`、`threshold`、`max_iterations`、`soma_threshold`、`soma_tau_bins`、`soma_polarity`、`soma_wand`、`threads`、および大きな画像から切り出した動画のための `image=(Ly, Lx)`、`crop=(y0, x0)` です。
 - `extract` は ROI（`detect` の結果、`Plane`、`ypix`・`xpix`・`lam` を持つ自作の dict、`stat.json`）と位置合わせ済みの動画を受け取ります。動画は配列、`.npy`（int16 か float32）、または `plane<k>/data.bin` のような生の int16 ファイルです（`plane.movie()` で開けます）。配列はいったん一時ファイルに書き出すので、大きな動画はファイルで渡してください。`classifier` を指定した場合や別の直径から追加した候補がある場合は `iscell` を保存します。実行済みの結果の `data.bin` や `mov.npy` から取り出すと、画像の端に近い ROI の `Fneu` は実行時のものと変わります（下の `plane.extract` を参照）。
 - `extract` に渡す配列は、int16 なら int16 のまま、それ以外の型は float32 で書き出します。
 - どちらも `out=フォルダ` を渡すとファイルを残します。渡さなければ、`extract` はその場で読み込みます（`plane.path` は `None`）。
@@ -154,7 +185,7 @@ traces = plane.extract(changed)                         # 新しい ROI の波�
 
 `neo2p.detect("out/plane0/binned.npy")` は渡された動画全体を既定の設定で検出します。`plane.detect()` は同じ実行で保存した `binned.npy` と `ops.json` を使い、揺れ補正やマージンによる切り出し範囲、検出器、neoSoma のビン単位の減衰時間などを引き継ぎます。ROI の座標は画像全体を基準に返します。`plane.stat` と保存済みのファイルは変更しません。
 
-3 つの検出器で `diameter`、`max_iterations`、`threads` を指定できます。両方の neoSoma 検出器で `soma_multiscale` が使えます。neoSoma では `soma_threshold`、`soma_tau_bins`、`soma_polarity`、`soma_wand`、neoSoma CNN では `cnn_device`、`cnn_wand`、`cnn_extra_candidates`、Suite2p では `threshold`、`spatial_scale` も変更できます。PCA によるノイズ除去や長方形以外の検出領域など、単独の `--detect` で再現できない条件では `ValueError` が出ます。
+Max は上記の設定を使い、`diameter` と `cnn_match_diameter` も指定できます。ほかの 3 つの検出器で `diameter`、`max_iterations`、`threads` を指定できます。neoSoma と neoSoma CNN 1.0 Light で `soma_multiscale` が使えます。neoSoma では `soma_threshold`、`soma_tau_bins`、`soma_polarity`、`soma_wand`、neoSoma CNN 1.0 Light では `cnn_device`、`cnn_wand`、`cnn_match_diameter`、`cnn_extra_candidates`、Suite2p では `threshold`、`spatial_scale` も変更できます。PCA によるノイズ除去や長方形以外の検出領域など、単独の `--detect` で再現できない条件では `ValueError` が出ます。
 
 ## 記録を読む
 
@@ -291,5 +322,7 @@ earlier.planes[0].F
 ```
 python -m unittest discover -s python/tests            # NEO2P_EXE を設定すると、本体を使うテストも走ります
 ```
+
+neoSoma CNN 1.0 Max のテストは入力と重みをその場で生成します。本体のテストには `NEO2P_EXE` を指定します。対応 GPU で本体のエンコーダーを試すには `NEO2P_TEST_OPENCL=1` を設定します。`NEO2P_ENABLE_OPENCL=OFF` のビルドで GPU 指定時のエラーと自動選択時の CPU への切り替えを試すには `NEO2P_TEST_NO_OPENCL=1` を指定します。`residual-cnn` の追加依存を導入すると PyTorch との照合テストも有効になります。対応する GPU で小さな CUDA テストも実行する場合は、テスト環境で `NEO2P_TEST_CUDA=1` を設定してください。
 
 テストの 1 つは、`python/neo2p/settings.py` が知っているオプションと `src/commands.cpp` が解釈するオプションを比べます。本体にオプションを足して、こちらに足し忘れると失敗します。別のテストは、`python/docs/` のページとパッケージを突き合わせ（設定と公開名がすべて載っているか、例に出てくる名前が実在するか）、`python/examples/tutorial.py` を実行します。`docs/api.md` は `python tools/python_api_reference.py` で作ります。

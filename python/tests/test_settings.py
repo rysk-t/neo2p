@@ -44,6 +44,17 @@ class RunArgsTests(unittest.TestCase):
         self.assertEqual(neo2p.run_args(detector="neosoma-cnn", cnn_wand=False), detector + ["--no-cnn-wand"])
         self.assertEqual(neo2p.run_args(detector="neosoma-cnn", cnn_wand=True), detector + ["--cnn-wand"])
 
+    def test_cnn_match_diameter_switch(self):
+        given = ["--diameter", "8", "--detector", "neosoma-cnn"]
+        self.assertEqual(neo2p.run_args(detector="neosoma-cnn", diameter=8), given)  # off: as before
+        self.assertEqual(neo2p.run_args(detector="neosoma-cnn", diameter=8, cnn_match_diameter=True),
+                         given + ["--cnn-match-diameter"])
+        self.assertEqual(neo2p.run_args({"detection": {"cnn_match_diameter": False}}), ["--no-cnn-match-diameter"])
+        self.assertEqual(S.cell_args(S._DETECT, dict(detector="neosoma-residual-cnn", cnn_match_diameter=True)),
+                         ["--detector", "neosoma-residual-cnn", "--cnn-match-diameter"])
+        self.assertEqual(S.cell_args(S._DETECT, dict(detector="neosoma-cnn", cnn_match_diameter=True, diameter=8)),
+                         ["--detector", "neosoma-cnn", "--cnn-match-diameter", "--diameter", "8"])
+
     def test_names_win_over_settings(self):
         self.assertEqual(neo2p.run_args({"tau": 1.0, "registration": {"mc": "rigid"}}, tau=2, mc=None),
                          ["--tau", "2", "--mc", "rigid"])
@@ -51,6 +62,7 @@ class RunArgsTests(unittest.TestCase):
     def test_values(self):
         self.assertEqual(neo2p.run_args(planes=[0, 2], margins=(1, 2, 3, 4), xy_gaussian=[1.5, 2]),
                          ["--planes", "0,2", "--xy-gaussian", "1.5,2", "--margins", "1,2,3,4"])
+        self.assertEqual(neo2p.run_args(margins="auto"), ["--margins", "auto"])  # from the motion correction
         self.assertEqual(neo2p.run_args(planes=3, fs=np.float32(30), threads=np.int64(4), classifier=Path("c.json")),
                          ["--fs", "30.0", "--threads", "4", "--planes", "3", "--classifier", "c.json"])
         self.assertEqual(neo2p.run_args(detect_area=[[(0, 0), (1, 0), (1, 1)], [0.5, 0.5, 1, 0.5, 1, 1]]),
@@ -94,6 +106,36 @@ class RunArgsTests(unittest.TestCase):
                          ["--image", "8,9", "--detector", "suite2p"])
         with self.assertRaisesRegex(KeyError, "high_pass"):
             S.cell_args(S._DETECT, dict(high_pass=50))
+
+
+class DownloadNoticeTests(unittest.TestCase):
+    """The download of Cellpose-SAM's model and its terms are printed whatever verbose is; nothing else is."""
+
+    NOTICE = ("Cellpose-SAM: downloading the model cpsam_v2 (1233.6 MB) from https://huggingface.co/x to C:\\models\n",
+              "Cellpose-SAM: the model is published as BSD-3-Clause; the code of Segment Anything, which Cellpose-SAM "
+              "is built on, is Apache-2.0; the authors of Cellpose state that all Cellpose models are trained on data "
+              "licensed under CC-BY-NC. See NOTICE.md before a commercial use.\n")
+
+    def test_shown_when_quiet(self):
+        from neo2p import _exe
+        for line in self.NOTICE:
+            self.assertTrue(_exe._shown(line, False), line)
+        for line in ("Cellpose-SAM: reading the model C:\\models\\cpsam_v2\n", "  120 / 1233 MB\n", "plane 0: 15 ROIs\n", "\n"):
+            self.assertFalse(_exe._shown(line, False), line)
+            self.assertTrue(_exe._shown(line, True), line)
+
+    @unittest.skipUnless((COMMANDS.parent / "cellpose" / "store.cpp").is_file(), "outside the repository: no src/cellpose")
+    def test_the_program_writes_these_lines(self):
+        from neo2p import _exe
+        store = (COMMANDS.parent / "cellpose" / "store.cpp").read_text("utf-8")
+        name = re.search(r'char name\[\] = "([^"]+)"', (COMMANDS.parent / "cellpose" / "model.h").read_text("utf-8"))[1]
+        written = [name + m for m in re.findall(r'std::string\(name\) \+ "(: [^"]+)"', store)]
+        for start in _exe._ALWAYS:
+            self.assertTrue(any(w.startswith(start) for w in written), start)
+        terms = store[store.index("std::string downloadTerms()"):store.index("bool obtain(")]
+        said = "".join(re.findall(r'"([^"]*)"', terms))
+        for part in ("BSD-3-Clause", "Segment Anything", "Apache-2.0", "CC-BY-NC", "NOTICE.md"):
+            self.assertIn(part, said)
 
 
 @unittest.skipUnless(COMMANDS.is_file(), "outside the repository: no src/commands.cpp")

@@ -36,7 +36,7 @@ This page is written by `tools/python_api_reference.py` from the code: change th
 
 | Name | What it is |
 |---|---|
-| [`neo2p.detect`](#neo2pdetect) | Cell detection alone on a binned movie (`neo2p --detect`). |
+| [`neo2p.detect`](#neo2pdetect) | Cell detection alone on a binned movie. |
 | [`neo2p.extract`](#neo2pextract) | Traces, deconvolution and optional labels for given ROIs on a registered movie (`neo2p --extract`). |
 | [`neo2p.deconvolve`](#neo2pdeconvolve) | Spikes from traces (`neo2p --deconvolve`), as run() and extract() make spks from theirs: F - neucoeff * Fneu, less its maximin baseline, then OASIS. |
 
@@ -80,13 +80,38 @@ settings: default_settings()'s dict, whole or in part; settings can also be give
     res = neo2p.run("rec.tif", "out", preset="jgcamp7f", tau=0.7, detector="suite2p")
     res.planes[0].F
 
-For neoSoma CNN (Beta), pass detector="neosoma-cnn" and cnn_device="auto", "cpu" or "gpu".
-Both neoSoma detectors refine near-circular masks before extraction by default. To keep the original masks,
-set soma_wand=False for neoSoma or cnn_wand=False for neoSoma CNN.
-Both search nearby soma diameters by default. Set soma_multiscale=False to keep just the primary
-detection. Rows with soma_diameter_offset_pct (-15 or 15) start with label 0 even at high probability.
-classifier="builtin:neosoma-cnn" widens the primary shortlist and classifies it after extraction.
-Auto tries OpenCL and falls back to CPU. Each plane records the device used in ops["cnn_backend"].
+The default detector is neoSoma ("neosoma"). For the bundled neoSoma CNN 1.0 Light, pass
+detector="neosoma-cnn" and cnn_device="auto", "cpu" or "gpu". Both refine near-circular masks
+before extraction by default. To keep the original masks, set soma_wand=False for neoSoma or
+cnn_wand=False for neoSoma CNN 1.0 Light.
+Both CNN detectors use the original pixels whatever the diameter, which then sets ROI
+statistics only. The reference diameter is 12 px, the product default (a setting, not a measured size of
+the training cells). For cells much smaller or larger than that, cnn_match_diameter=True resamples the
+bins so that diameter (px) becomes 12 px (factor 12 / diameter, limited to 0.5-3, none within 5% of 1);
+masks return to the original pixels and ops["cnn_match"] records the factor. Off by default, and at
+the default diameter of 12 it changes nothing. Not with auto=True.
+neoSoma and neoSoma CNN 1.0 Light search nearby soma diameters by default. Set soma_multiscale=False to
+keep just the primary detection. Rows with soma_diameter_offset_pct (-15 or 15) start with label 0 even
+at high probability.
+For neoSoma CNN 1.0 Light, classifier="builtin:neosoma-cnn" widens the primary shortlist and
+classifies it after extraction. Auto tries OpenCL and falls back to CPU. Each plane records
+the device used in ops["cnn_backend"].
+For neoSoma CNN 1.0 Max, set detector="neosoma-residual-cnn". It uses the built-in weights unless
+cnn_weights is a converted .n2pm file. Set cnn_weights_sha256 to check the digest. CPU is the default.
+max_model="max-1.0n" or "max-1.1ribo-beta" (experimental) chooses another model of this detector than
+the default "max-1.0" (see detect()); ops["max_model"] records it.
+cnn_device="gpu" requires an OpenCL GPU for the encoder. "auto" permits a reported CPU
+fallback. Max needs at least 32 one-second bins and a detection crop of at least
+96 by 96 pixels.
+Cellpose-SAM: detector="cellpose-sam" (alone), "max-cellpose-sam" (neoSoma CNN 1.0 Max's ROIs, then the
+masks of Cellpose-SAM that are not the same cells) or "suite2p-cellpose-sam" (Suite2p's ROIs, then those
+masks). cellpose_image="mean", "enhanced" or "max" is the image it reads (the mean image, the enhanced
+mean image, the maximum projection; default "mean"). The official model file (cpsam_v2, 1.23 GB) is
+downloaded once into the user's folder; cellpose_download="no" forbids that and cellpose_model=FILE names
+a copy on the PC. The download is not asked for: when it starts, it and its terms are printed, whatever
+verbose is (the model is published as BSD-3-Clause, Segment Anything's code is Apache-2.0, and the authors
+of Cellpose state that its models are trained on data licensed under CC-BY-NC: NOTICE.md). CPU only. With "max-cellpose-sam" Max takes its own options as it does alone
+(max_model, cnn_weights, cnn_weights_sha256, cnn_device). docs/cellpose-sam.md.
 
 exe: the neo2p program (find_exe). verbose: what it prints is shown as it comes. extra_args: options passed on
 as they are, after the settings'. Raises Neo2pError with the program's message when the run fails.
@@ -264,9 +289,12 @@ Detect ROIs again on the bins kept by run(..., keep_binned=True).
 Returns fresh ROI dicts in full-image coordinates. Uses the run's crop and detector
 settings, including neoSoma's decay in bins. The results on disk are left alone.
 Override diameter or max_iterations, or the detector's own options (soma_threshold,
-soma_tau_bins, soma_polarity and soma_wand for neoSoma, cnn_device, cnn_wand and cnn_extra_candidates
-for neoSoma CNN, or threshold and spatial_scale for Suite2p).
-Both neoSoma detectors replay the saved contour and soma_multiscale settings.
+soma_tau_bins, soma_polarity and soma_wand for neoSoma, cnn_device, cnn_wand, cnn_match_diameter and cnn_extra_candidates
+for neoSoma CNN 1.0 Light, cnn_device, cnn_weights and cnn_match_diameter for native neoSoma CNN 1.0 Max,
+or threshold and spatial_scale for Suite2p). Max checks the saved model hash unless
+you explicitly supply cnn_weights, and repeats the run's model (max_model, written by 0.9.7 and later
+for Max 1.0N and Max 1.1ribo-beta).
+neoSoma and neoSoma CNN 1.0 Light replay the saved contour and soma_multiscale settings.
 Earlier runs use the primary scale only and use unrefined masks if they predate Magic wand.
 Raises ValueError for settings the standalone detector cannot reproduce.
 ```
@@ -640,15 +668,39 @@ progress: as run()'s - a function called as progress("Frames", done, total), or 
 `neo2p.detect(binned, out=None, *, exe=None, verbose=False, extra_args=(), **options)`
 
 ```text
-Cell detection alone on a binned movie (`neo2p --detect`). Returns the ROIs as Plane.stat has them.
+Cell detection alone on a binned movie. Returns the ROIs as Plane.stat has them.
 
 binned: bins x Ly x Lx, an array or a float32 .npy file. This processes the whole input.
     Use plane.detect() to reuse a run's crop and detector settings.
 out: a folder to keep the files in (stat.json, stat.npy, detect.json, run.txt); not kept when None.
-options: detector ("neosoma", the default, "neosoma-cnn" or "suite2p"), diameter, spatial_scale, threshold,
-    max_iterations, cnn_device ("auto", "cpu" or "gpu" for the beta CNN), cnn_wand (bool, default True),
-    cnn_extra_candidates (bool, prepare for separate CNN trace classification),
-    soma_multiscale (bool, search +/-15% soma diameter, default True for both neoSoma detectors),
+For neoSoma CNN 1.0 Max, use detector="neosoma-residual-cnn" on finite float32 one-second
+bins, at least 32 x 96 x 96, with each pixel's time average above -1. Both backends use the
+standard eight views and default to CPU. Without cnn_weights the executable detects with its
+built-in weights. To give it a converted .n2pm file in cnn_weights, set cnn_backend="native".
+Optionally pass the SHA-256 of the weights as cnn_weights_sha256.
+max_model chooses the model of this detector: "max-1.0" (default), "max-1.0n" (the same network, weights
+trained with added noise; built-in weights only) or "max-1.1ribo-beta" (experimental: another network, which
+chooses the magnification of its input itself, so cnn_match_diameter does not apply). The last two are
+native only; an executable older than 0.9.7 refuses the option. detect.json has the model in max_model.
+cnn_device="gpu" requires the OpenCL encoder and
+"auto" permits CPU fallback. cnn_backend="torch", the default with cnn_weights, takes a trusted
+state dict there and needs neo2p[residual-cnn]. Only that backend accepts cnn_device="cuda"
+(CUDA-enabled PyTorch and native bfloat16 support required, no fallback). ROIs include
+residual_center (row, column) and residual_score. With out, cnn_diagnostics=True also saves
+input planes and intermediate arrays as .npy (native) or .npy and .npz (torch).
+cnn_match_diameter=True with diameter (px) resamples the bins so that it becomes 12 px, in both
+backends. The saved arrays are then on that grid, the ROIs on the original pixels, and
+detect.json has the factor and the grid in cnn_match. The torch backend holds the resampled
+bins as a whole and refuses more than 2 GiB of them; the native one does not hold them.
+
+Other native options (neo2p --detect) include detector ("neosoma" for the default neoSoma,
+    "neosoma-cnn" for the bundled neoSoma CNN 1.0 Light, "neosoma-residual-cnn" as above, or
+    "suite2p", "cellpose-sam", "max-cellpose-sam", "suite2p-cellpose-sam" with cellpose_image,
+    cellpose_model and cellpose_download as in run()), diameter, spatial_scale, threshold, max_iterations, cnn_device ("auto", "cpu"
+    or "gpu" for either native CNN),
+    cnn_wand (bool, default True), cnn_match_diameter (bool, default False, either CNN),
+    cnn_extra_candidates (bool, prepare for trace classification),
+    soma_multiscale (bool, search +/-15% soma diameter, default True for neoSoma and neoSoma CNN 1.0 Light),
     soma_threshold, soma_tau_bins, soma_polarity, soma_wand (bool, default True), threads,
     image=(Ly, Lx) and crop=(y0, x0) when the movie is a crop of a larger image.
 ```
@@ -669,7 +721,7 @@ movie: frames x Ly x Lx, an array (written to a temporary file: give a file for 
 out: a folder to keep the files in; when None they are read at once and not kept (Plane.path is None).
 fs, tau: the frame rate [Hz] and the indicator's decay time [s], for the deconvolution.
 classifier: a classifier .json, "builtin:suite2p", "builtin:neosoma", or "builtin:neosoma-cnn".
-    The latter two require scores from their corresponding detector in stat.json.
+    The latter two require scores in stat.json from neoSoma and neoSoma CNN 1.0 Light, respectively.
 valid: a vector of frames x 0 / 1 (an array or a .npy), the frames to use.
 ```
 

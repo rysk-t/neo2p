@@ -29,12 +29,13 @@ def movie(frames=400, size=128, cells=14, seed=0):
     return out
 
 
-def write_tiff(path, mov):
+def write_tiff(path, mov, *, ad_zero=None):
     """mov (T, H, W) uint16 as a classic TIFF, a page per frame."""
     mov = np.ascontiguousarray(mov, dtype="<u2")
     T, H, W = mov.shape
-    tags = 10
-    ifd_size = 2 + tags * 12 + 4
+    desc = b"" if ad_zero is None else f"ad_zero={ad_zero}\n\0".encode("ascii")
+    tags = 11 if desc else 10
+    ifd_size = 2 + tags * 12 + 4 + len(desc) + len(desc) % 2
     page = H * W * 2
     if 8 + T * (ifd_size + page) >= 2**32:
         raise ValueError("too large for a classic TIFF")
@@ -45,8 +46,11 @@ def write_tiff(path, mov):
             data = ifd + ifd_size
             entries = [(256, 4, W), (257, 4, H), (258, 3, 16), (259, 3, 1), (262, 3, 1), (273, 4, data),
                        (277, 3, 1), (278, 4, H), (279, 4, page), (339, 3, 1)]
+            if desc:
+                entries.insert(5, (270, 2, ifd + 2 + tags * 12 + 4))
             f.write(struct.pack("<H", tags))
             for tag, kind, value in entries:
-                f.write(struct.pack("<HHI", tag, kind, 1) + (struct.pack("<HH", value, 0) if kind == 3 else struct.pack("<I", value)))
+                f.write(struct.pack("<HHII", tag, kind, len(desc) if kind == 2 else 1, value))
             f.write(struct.pack("<I", data + page if t + 1 < T else 0))
+            f.write(desc + b"\0" * (len(desc) % 2))
             f.write(mov[t].tobytes())

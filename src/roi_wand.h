@@ -46,4 +46,13 @@ inline MagicWandResult magicWand(const std::vector<float>& img, int W, int H, do
     return magicWand(img.data(), W, H, seedX, seedY, opt);
 }
 
+// The maximum inscribed circle of a closed contour (vertices in pixel-center coordinates, as magicWand gives them): a circle
+// in um, so an ellipse in px where the pixel is not square. The contour's inside has no holes. diameterUm 0: no such circle.
+struct InscribedCircle {
+    double x = 0, y = 0;    // its center, pixel-center coordinates
+    double diameterUm = 0;  // [um] (or px when umPerPx == 1)
+};
+InscribedCircle maxInscribedCircle(const std::vector<float>& contourX, const std::vector<float>& contourY, double umPerPxX,
+                                   double umPerPxY);
+
 }  // namespace s2p

@@ -317,10 +317,10 @@ void ViewerApp::roiPanel() {
     ImGui::SetNextItemWidth(85 * scale_);
     const char* modes[] = {"Intensity", "ΔF/F"};
     ImGui::Combo("##pm", &plotMode_, modes, 2);
-    tip("Intensity: mean ROI pixel value minus AD 0 V offset (or F - F0 when Baseline is enabled)\n"
-        "ΔF/F: (F - F0) / F0, where F0 comes from Baseline if enabled, otherwise the 20th percentile of the ROI's full trace (clamped >= 1)",
-        "輝度: ROI の画素の平均 − AD の 0 V の値 (Baseline のときは F − F0)\n"
-        "ΔF/F: (F − F0) / F0。F0 は Baseline のときはその値、ほかはその ROI の記録全体の 20 パーセンタイル (1 未満は 1)");
+    tip("Intensity: the ROI's mean less the 0 V offset (F - F0 with Baseline). ΔF/F: (F - F0) / F0, F0 from "
+        "Baseline or the trace's 20th percentile",
+        "輝度: ROI の平均 − 0 V の値 (Baseline のときは F − F0)。ΔF/F: (F − F0) / F0。F0 は Baseline "
+        "の値か、時系列の 20 パーセンタイル");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(90 * scale_);
     if (ImGui::BeginCombo("##ph", plotH_ ? fmt("%d px", plotH_).c_str() : "Fit")) {
@@ -339,8 +339,9 @@ void ViewerApp::roiPanel() {
                           "ROI を選ぶ (像かグラフを左クリック) と、それを消せる。Delete キーでも"));
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear all")) clearRois();
-    tip("Delete all ROIs and remove their cached ROIs/traces (<name>_rois.json, _traces_obs5.f32 in _cached). To delete one at a time, select and press X/Delete or right-click on the image",
-        "ROI を全部消し、_cached の ROI と時系列 (<名前>_rois.json、_traces_obs5.f32) も消す。1 つずつなら選んで X か Delete、または像の上で右クリック");
+    tip("Delete all ROIs and their cached traces. To delete one, select it and press X / Delete, or right-click "
+        "it on the image",
+        "ROI と保存済みの時系列を全部消します。1 つだけなら選んで X か Delete、または像の上で右クリック。");
     if (ImGui::SmallButton(roiPx_ ? "px##roiunit" : "µm##roiunit")) roiPx_ = !roiPx_;
     tip("The ROI's size in µm or in pixels (x); click to switch", "ROI の大きさを µm か画素 (x) で。押して切り替え");
     ImGui::SameLine();
@@ -351,15 +352,11 @@ void ViewerApp::roiPanel() {
     } else {
         ImGui::SliderFloat("##pr", &roiUm_, 2, 50, "ROI %.0f µm", ImGuiSliderFlags_Logarithmic);
     }
-    tip(fmt("Diameter of newly placed ROIs (currently %.1f x %.1f px). Existing ROIs keep their size.\n"
-            "Right-click on an image to add/remove (that image only: per path, direct vs. delayed, per channel). Ctrl + right-click applies to all shown images at the same position.\n"
-            "Left-click to select and drag to move (traces recompute on release). ROIs placed while computing join the run.\n"
-            "Uses motion-corrected frames when 'Motion-corrected' is checked",
+    tip(fmt("Diameter of ROIs placed from now on (%.1f x %.1f px); existing ROIs keep their size. Right-click an "
+        "image to add or remove an ROI",
             roiUm_ / stepX(), roiUm_ / stepY()),
-        fmt("これから置く ROI の直径 (いま %.1f x %.1f 画素)。置いてある ROI の大きさは変わらない。\n"
-            "像の上で右クリックで追加 / 削除 (その像だけ: パス、直進と delayed、ch ごとの像は別)。Ctrl + 右クリックで、表示しているすべての像の同じ場所に。\n"
-            "左クリックで選び、ドラッグで動かす (時系列は離したときに計算し直す)。計算中に置いた ROI はその計算に加わる。\n"
-            "「揺れ補正済み」のときは、補正した後の像で計算する",
+        fmt("これから置く ROI の直径 (%.1f x %.1f 画素)。置いてある ROI "
+            "の大きさは変わりません。像の上で右クリックすると ROI を追加 / 削除します",
             roiUm_ / stepX(), roiUm_ / stepY()));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1);
@@ -386,10 +383,9 @@ void ViewerApp::roiPanel() {
     ImGui::EndDisabled();
     if (roiAlongT()) {
         ImGui::Checkbox("Baseline", &baseOn_);
-        tip("Estimate slow-varying F0 using the Xth percentile within a sliding window around each time point. ΔF/F divides by this F0, and Intensity plots F - F0.\n"
-            "Applied in order: neuropil subtraction -> baseline -> time filter (display only)",
-            "F0 を各点の前後 (窓) の X パーセンタイルにする (褪色などのゆっくりした変化を除く)。ΔF/F はこの F0 で割り、輝度は F − F0 を描く。\n"
-            "順に neuropil を引く → baseline → 時間フィルタ。表示だけ");
+        tip("F0 as a percentile within a sliding window around each point. ΔF/F divides by it; Intensity plots F - "
+            "F0. Display only",
+            "F0 を各点の前後の窓でのパーセンタイルにします。ΔF/F はこの F0 で割り、輝度は F − F0 を描きます。表示だけ");
         ImGui::SameLine();
         ImGui::BeginDisabled(!baseOn_);
         ImGui::SetNextItemWidth(80 * scale_);

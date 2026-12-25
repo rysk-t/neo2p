@@ -33,11 +33,15 @@ std::string recordingStamp(const Recording& r) {
     if (r.joined()) {  // a session's: each member's folder and frames too (two days' scan.dat apart)
         for (size_t i = 0; i < r.members().size(); ++i)
             s += fmt(";%s:%d", r.members()[i]->firstFile().parent_path().filename().u8string().c_str(), r.members()[i]->T);
+        for (size_t i = 0; i < r.members().size(); ++i)  // (a later file of a recording may start within a volume)
+            if (r.members()[i]->pageOrder != r.pageOrder) s += fmt(";%zu:", i + 1) + r.members()[i]->pageOrder;
     }
     if (r.valueShift) s += fmt(";values>>%d", r.valueShift);  // a DCIMG's halved values (2026-11-19): not what was made before
     // An AD zero other than 8192 (another microscope's TIFF read as stored, 2026-12-10): its traces and images not the ones
     // made with 8192 taken off before
     if (r.cfg.adZero != 8192) s += fmt(";ad_zero=%g", r.cfg.adZero);
+    // A ScanImage TIFF's pages taken otherwise than before 2026-12-22 (Recording::pageOrder)
+    if (!r.pageOrder.empty()) s += ";" + r.pageOrder;
     return s;
 }
 

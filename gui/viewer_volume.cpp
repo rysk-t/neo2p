@@ -122,12 +122,10 @@ void ViewerApp::volumeControls() {
          "段と段の間に面を足す (Catmull-Rom の 3 次補間)。x 4 なら 5 µm の段が 1.25 µm 間隔になる。\n"
          "情報が増えるわけではないが、斜めや横から見たときの段々が目立たなくなる");
     ImGui::Checkbox("Deconvolve", &volOpt_.deconvolve);
-    tip("Richardson-Lucy iterative deconvolution (non-negative) on the interpolated volume using a Gaussian PSF.\n"
-        "PSF uses FWHM below. Defaults to the diffraction-limited 2P PSF from the NA of the recording's objective (Config's Objective lens) and the wavelength (typically broader in tissue).\n"
-        "More iterations sharpen features further, at the cost of stronger noise",
-        "Richardson-Lucy: PSF (点像の広がり、ガウス形) で、補間した後のボリュームを逆畳み込みする。正の値を保つ反復法。\n"
-        "PSF は下の FWHM (半値全幅)。既定は記録の対物 (Config の Objective lens) の NA と波長からの 2 光子の PSF (回折限界、組織の中では普通もっと広い)。\n"
-        "反復を増やすほど締まるが、ノイズも強まる");
+    tip("Richardson-Lucy deconvolution of the volume with a Gaussian PSF (FWHM below). More iterations sharpen "
+        "further but also strengthen noise",
+        "ガウス形の PSF (下の FWHM) でボリュームを Richardson-Lucy "
+        "逆畳み込みします。反復を増やすほど締まりますが、ノイズも強まります");
     if (volOpt_.deconvolve) {
         ImGui::SetNextItemWidth(110 * scale_);
         ImGui::SliderInt("Iterations", &volOpt_.iterations, 1, 50);
@@ -151,10 +149,10 @@ void ViewerApp::volumeControls() {
             double fxy = 0, fz = 0;
             vol::psfFwhm(optics_, fxy, fz);
             if (ImGui::Button(fmt("Apply to PSF (%.2f / %.2f µm)", fxy, fz).c_str())) volOpt_.fwhmXyUm = fxy, volOpt_.fwhmZUm = fz;
-            tip("Diffraction-limited two-photon PSF (Zipfel, Williams & Webb 2003). NA and immersion n come from Config's Objective lens.\n"
-                "Actual PSF is broader if the back aperture is underfilled or tissue aberrations are present",
-                "2 光子励起の PSF (Zipfel, Williams & Webb 2003): 回折限界の値。NA と液浸は記録の対物 (Config の Objective lens) から。\n"
-                "後ろ側の開口を満たしていない、組織の収差がある、などのときは実際にはもっと広い");
+            tip("The diffraction-limited two-photon PSF for the objective's NA (Zipfel, Williams & Webb 2003). The real "
+                "PSF in tissue is broader",
+                "対物の NA から求めた回折限界の 2 光子 PSF です (Zipfel, Williams & Webb "
+            "2003)。組織の中では実際にはもっと広くなります");
             ImGui::TreePop();
         }
     }
@@ -170,11 +168,14 @@ void ViewerApp::volumeControls() {
         if (stale) ImGui::PopStyleColor();
         tip(std::string(stale ? "Settings, path, or time changed: click to rebuild" : "Rebuild with current settings") +
                 (volMemNote_.empty() ? "" : "\n\nLast build " + volMemNote_ + "\n") +
-                "\nLimit is chosen from free memory at build time: up to 50% of RAM (6 B / voxel / ch, +12 B when deconvolving) and 60% of GPU memory (2 B 3D texture); XY binning increases automatically if exceeded",
+                "\n"
+            "The size limit comes from the free memory at build time (up to 50% of RAM, 60% of GPU memory); XY "
+            "binning increases if it is exceeded",
             std::string(stale ? "設定か、パス・時刻が変わった: 押すと組み立て直す" : "今の設定で組み立て直す") +
                 (volMemNote_.empty() ? "" : "\n\n前回の" + volMemNote_ + "\n") +
-                "\n上限は組み立てるときの空きメモリから決める: メモリはその半分まで (1 ボクセル・1 ch あたり 6 バイト、"
-                "逆畳み込みは 12 バイト足す)、GPU は 6 割まで (3D テクスチャ 2 バイト)。超えるときは x / y の間引きを上げる");
+                "\n"
+            "上限は組み立てるときの空きメモリから決めます (メモリは半分まで、GPU は 6 割まで)。超えるときは x / y "
+            "の間引きを上げます");
         ImGui::SameLine();
         ImGui::BeginDisabled(volume_.data.empty());
         if (ImGui::Button("Save TIFF")) saveVolume();

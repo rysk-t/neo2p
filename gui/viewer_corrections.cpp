@@ -118,8 +118,10 @@ void ViewerApp::scanChanged() {
 void ViewerApp::scanControls() {
     const bool busy=scanJob_ || motionJob_ || alignJob_;
     ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Scan phase");
-    tip("Estimate the forward/backward line phase in the original scan coordinates, before motion correction. Uses scan metadata when available. The calibration is saved in _cached and can be shared with --scan file.",
-        "往路と復路の行の位相を生の走査座標で推定し、揺れ補正より前に適用する。走査メタデータがあれば自動で使う。推定値は _cached に残し、CLI の --scan file と共用できる。");
+    tip("Estimate the forward/backward line phase in the scan's coordinates, before motion correction. The "
+        "calibration is saved in _cached (also for --scan file).",
+        "往路と復路の行の位相を走査座標で推定し、揺れ補正より前に適用します。推定値は _cached に残ります (CLI の "
+        "--scan file でも使えます)。");
     ImGui::SameLine(110*scale_);
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("Estimate##scan")) startScan();
@@ -137,8 +139,10 @@ void ViewerApp::scanControls() {
     ImGui::BeginDisabled(!scan_ || scanDirty_);
     if (ImGui::Checkbox("Apply scan correction##scan",&scanOn_)) scanChanged();
     ImGui::EndDisabled();
-    tip("Toggle to compare before/after with the same display range. Applies to frames, projections, ROI traces and all exports; incompatible motion/alignment tables are disabled.",
-        "表示範囲を変えずに補正前後を比較。フレーム、投影、ROI 時系列、すべての書き出しに適用し、指紋が異なる揺れ補正・位置合わせは使わない。");
+    tip("Toggle to compare before and after. Applies to frames, projections, ROI traces and all exports; motion "
+        "and alignment tables that do not match are disabled.",
+        "切り替えて補正前後を比較します。フレーム、投影、ROI "
+        "時系列、すべての書き出しに適用。合わない揺れ補正・位置合わせの表は無効になります。");
     ImGui::EndDisabled();
     if (scanJob_) {
         ImGui::TextDisabled("Estimating scan phase..."); ImGui::SameLine();
@@ -209,7 +213,8 @@ void ViewerApp::scanControls() {
             gui::scanTip("Identified correction model: effective phase only if timing and response tail cannot be independently separated.","同定できた補正モデルです。時間ずれと応答尾を独立に分離できない場合は実効位相だけ補正します。");
             if (applied) {ImGui::TextDisabled("Applied %s %.3f, tau %.3f",e.at("phase_only").get<bool>()?"phase":"delta",
                  e.at(e.at("phase_only").get<bool>()?"applied_effective_phase":"applied_delta").get<double>(), e.at("applied_tau").get<double>());
-            gui::scanTip("Applied timing offset Δ and response-tail time constant τ in central-pixel dwell units. Phase-only uses effective Δ+τ with τ=0 because the two were not separately identified.","適用する時間ずれ Δ と応答尾の時定数 τ（中央画素滞在時間単位）。位相のみの場合は実効 Δ+τ を適用し、分離できないため τ=0 とします。"); }
+            gui::scanTip("Applied timing offset Δ and response time constant τ, in pixel dwell times. Phase-only: Δ+τ shown as Δ "
+                "with τ = 0.","適用する時間ずれ Δ と応答の時定数 τ (画素滞在時間単位)。位相のみ: Δ+τ を Δ として表示し、τ = 0。"); }
             const auto diagnostic=lane.value("diagnostic",nlohmann::json::object());
             if(diagnostic.contains("geometry_proposal")){
                 const auto& suggestion=diagnostic.at("geometry_proposal");
@@ -504,14 +509,10 @@ bool ViewerApp::overlayFrame(int s, Frame& f) const {
 void ViewerApp::alignControls() {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Ref day");
-    tip("Align to the same FOV from another day to track the same cells across days.\n"
-        "Computes a rotation and shift, an affine transform fitted to the blocks' shifts, then a correction per block, from both mean and max projections (after motion correction if measured).\n"
-        "Saved to _cached\\<name>_align.json and loaded automatically next time. View with Display 'Align to ref' / 'Overlay', and export with Export 'Align to ref'.\n"
-        "Supported between time-series or single images with matching pixel dimensions per path",
-        "別の日の同じ視野に合わせる (同じ細胞を日をまたいで見るため)。\n"
-        "両方の平均と最大の像 (揺れ補正を測ってあれば補正後) から、回転と平行移動、ブロックのずれに当てはめたアフィン変換、残りのブロックごとの補正を求める。\n"
-        "結果は記録のフォルダの _cached\\<名前>_align.json に残し、次に開いたときはそれを使う。見るのは Display の「基準に合わせる」と「重ねる」、TIFF には Export の「基準に合わせる」で。\n"
-        "時系列か 1 枚の像どうし、パスごとに同じ画素数のときだけ");
+    tip("Align to the same field of view from another day, to follow the same cells. Saved in _cached and loaded "
+        "next time. See Display 'Align to ref' and Export 'Align to ref'",
+        "別の日の同じ視野に合わせます (同じ細胞を日をまたいで見るため)。結果は _cached "
+        "に残り、次回も使います。表示は Display、TIFF は Export の「基準に合わせる」");
     ImGui::SameLine(110 * scale_);
     ImGui::BeginDisabled(alignJob_ != nullptr || scanJob_ != nullptr);
     if (ImGui::Button("Choose##al")) chooseReference();
@@ -638,13 +639,11 @@ void ViewerApp::processingControls() {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Motion");
         tip(std::string(howEn) +
-                ". Measured for all paths in the background (time-multiplex measures direct and delayed images separately and applies each to its channels).\n"
-                "Shifts (rigid and optional non-rigid blocks) are saved to _cached\\<name>_motion.json and reused automatically.\n"
-                "Toggle via Display 'Motion-corrected' (auto-enabled on completion; affects display, projections, and 3D) and Export 'Motion' (unused in tiling)",
+                ". Measured for all paths in the background and saved in _cached for the next time. See Display "
+            "'Motion-corrected' and Export 'Motion'",
             std::string(howJa) +
-                "。全部のパスを裏で測る (time-multiplex は直進と delayed の像を別々に測り、それぞれの ch にかける)。\n"
-                "ずれ (剛体と、非剛体ならブロックごと) だけを記録のフォルダの _cached\\<名前>_motion.json に残し、次に開いたときはそれを使う。\n"
-                "見るのは Display の「揺れ補正済み」で (計算が終わると入る)。表示、投影、3D に効く。TIFF には Export の「揺れ補正」で (タイルの合成には使わない)");
+                "。全部のパスを裏で測り、_cached に残して次回も使います。表示は Display の「揺れ補正済み」、TIFF は "
+            "Export の「揺れ補正」");
         ImGui::SameLine(110 * scale_);
         int nr = motionNonrigid_ ? 1 : 0;
         ImGui::RadioButton("Rigid##mc", &nr, 0);
@@ -680,10 +679,9 @@ void ViewerApp::processingControls() {
                     if (ImGui::Selectable(fmt("%d", s).c_str(), motionBlock_ == s)) motionBlock_ = s;
                 ImGui::EndCombo();
             }
-            tip("Side length of overlapping blocks (50% overlap). Smaller blocks track finer local deformation, but blocks with too little signal cannot be measured\n"
-                "(unmeasurable blocks fall back to smoothing with neighboring block correlations, as in suite2p)",
-                "ブロックの一辺。半分ずつ重ねて並べる。小さいほど細かい変形を追えるが、構造の少ないブロックは測れない\n"
-                "(測れないブロックは、隣のブロックの相関とならして測る。suite2p と同じ)");
+            tip("Side of the overlapping blocks (50% overlap). Smaller blocks follow finer deformation, but blocks with "
+                "little signal cannot be measured",
+                "ブロックの一辺 (半分ずつ重ねます)。小さいほど細かい変形を追えますが、構造の少ないブロックは測れません");
             {  // about square on the sample 
                 const double ux = r.scaleKnown ? r.cfg.step[1] : 0, uy = r.scaleKnown ? r.cfg.step[2] : 0;
                 int bw = motionBlock_, bh = motionBlock_;
@@ -701,28 +699,25 @@ void ViewerApp::processingControls() {
                     ux > 0 && uy > 0 ? fmt("この記録 (%.2f x %.2f µm/px): %d x %d px = %.0f x %.0f µm", ux, uy, um ? bw : motionBlock_,
                                            um ? bh : motionBlock_, (um ? bw : motionBlock_) * ux, (um ? bh : motionBlock_) * uy)
                                      : std::string("この記録は画素の大きさが分からない");
-                tip("Make blocks roughly square in physical sample µm rather than pixels: shortens the coarser-pixel side by the pixel aspect ratio rounded to a power of two (down to 16 px).\n"
-                    "Useful for line-decimated recordings (where y µm/px is much larger than x) so blocks are not elongated vertically with fewer rows.\n"
-                    "Block [px] specifies the longer side; recompute after changing. Disabled when pixels are nearly square\n" + nowEn,
-                    "ブロックを、画素の数ではなく実際の長さでほぼ正方形にする: 画素の大きいほうの軸の辺を、画素の比 (2 のべき乗に丸める) だけ短くする (16 px まで)。\n"
-                    "行を間引いた記録 (y の画素が x の何倍もある) では、そのままだとブロックが縦に長く、行の数も少なくなる。\n"
-                    "Block [px] は長いほうの辺。変えたら「計算」で測り直す。画素がほぼ正方形の記録では選べない\n" + nowJa);
+                tip("Make the blocks roughly square in µm, not in pixels: for line-decimated recordings. Block [px] is the "
+                    "longer side; recompute after changing\n" + nowEn,
+                    "ブロックを画素の数ではなく実際の長さでほぼ正方形にします (行を間引いた記録向け)。Block [px] "
+            "は長いほうの辺。変えたら測り直します\n" + nowJa);
             }
             // The blocks over the images (a preview, as the acquisition software's arrows).
             ImGui::SameLine();
             ImGui::Checkbox("Dots##mcblock", &blockPoints_);
-            tip("Draw block centers on images. White: grid only (before computing at this size, projections, or unshifted frames);\n"
-                "Yellow: measured on current frame; Gray: smoothed from neighbors",
-                "各ブロックの中心を像の上に。白: 並びだけ (この大きさで「計算」する前、投影、ずれのないフレーム)、\n"
-                "黄: 表示しているフレームで測れた、灰: 測れず、隣のブロックとならして測った");
+            tip("Block centers on the image. White: the grid only. Yellow: measured on the current frame. Gray: smoothed "
+                "from neighbors",
+                "各ブロックの中心を像の上に描きます。白: 並びだけ、黄: 表示しているフレームで測れた、灰: "
+            "隣のブロックとならして測った");
             gui::sameLineIfFits(gui::checkboxWidth("Arrows##mcblock"));  // (on the next line where the panel is narrow: its label was cut off)
             ImGui::BeginDisabled(!measuredBlocks());
             ImGui::Checkbox("Arrows##mcblock", &blockArrows_);
             ImGui::EndDisabled();
-            tip("Draw 5x-scaled residual block shift vectors relative to rigid shift from each block center\n"
-                "(available after computing at this block size, when not viewing a projection)",
-                "表示しているフレームの、各ブロックの剛体のずれからの残りのずれを 5 倍の矢印で (ブロックの中心から。\n"
-                "この大きさで「計算」した後、投影でないとき)");
+            tip("Each block's residual shift relative to the rigid shift, drawn 5x from its center (after computing at "
+                "this block size)",
+                "各ブロックの、剛体のずれからの残りのずれを中心から 5 倍の矢印で表示します (この大きさで「計算」した後)。");
         }
         if (!alongZ) {  // how many times (motion seemed to be left)
             ImGui::AlignTextToFramePadding();
@@ -745,19 +740,17 @@ void ViewerApp::processingControls() {
                         lastJa += fmt("  %zu 回目 %.2f / %.2f px", k + 1, pm.passes[k].rigidPx, pm.passes[k].blockPx);
                     }
                 }
-            tip("Number of motion correction passes. Pass 2+ rebuilds the reference from previously corrected frames and adds residual shifts.\n"
-                "Runtime scales linearly with passes" +
+            tip("Motion correction passes. Pass 2+ rebuilds the reference from the corrected frames. Runtime grows with "
+                "the passes" +
                     (lastEn.empty() ? std::string() : "\n\nMean measured shift per pass (rigid / non-rigid residual after rigid; pass 2+ is residual):" + lastEn),
-                "揺れ補正を何回かけるか。2 回目からは、それまでの補正をかけたフレームで参照を作り直し、残ったずれを測って足す。\n"
-                "時間は回数倍" + (lastJa.empty() ? std::string() : "\n\n前の計算で測ったずれの平均 (剛体 / ブロックの剛体からの残り。2 回目からは残り):" + lastJa));
+                "揺れ補正の回数。2 回目からは補正後のフレームで参照を作り直します。時間は回数に比例" + (lastJa.empty() ? std::string() : "\n\n前の計算で測ったずれの平均 (剛体 / ブロックの剛体からの残り。2 回目からは残り):" + lastJa));
         }
         // How far the shifts are searched (changeable; always 40 / 6 px before).
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Max shift [px]");
-        tip("Maximum shift search range. Frames moving farther cannot be measured accurately (typically left uncorrected or clamped at the boundary).\n"
-            "Too wide a range risks false matches with distant structures. Recompute after changing",
-            "ずれを探す範囲。これより大きく動いたフレームは正しく測れない (たいていは補正しない。範囲の端のずれで補正されることもある)。\n"
-            "広げすぎると、離れた似た構造と取り違えやすくなる。変えたら「計算」で測り直す");
+        tip("The range searched for shifts. Larger motion cannot be measured; too wide a range risks false matches. "
+            "Recompute after changing",
+            "ずれを探す範囲です。これより大きい動きは測れません。広げすぎると取り違えやすくなります。変えたら測り直します");
         ImGui::SameLine(110 * scale_);
         ImGui::SetNextItemWidth(70 * scale_);
         if (ImGui::InputInt("Rigid##mcmax", &motionMaxRigid_, 0, 0))
@@ -803,20 +796,20 @@ void ViewerApp::processingControls() {
     if (r.Z < 2) {advanced();return;}
     // 3D filters on the steps: x and y in pixels, z in steps.
     ImGui::Checkbox("Median", &medianOn_);
-    tip("3D median filter window x, y [px], z [steps] (odd values; 1 disables filtering along that axis).\n"
-        "Applies to display, Z projections, and 3D. Use Export 'Median' for TIFF export with these window sizes",
-        "3D の中央値フィルタ。窓の大きさ x、y [px]、z [段] (奇数、1 = その向きにはかけない)。\n"
-        "チェックは表示、Z の投影、3D に。TIFF には Export の「Median」で (窓はここの値)");
+    tip("3D median filter: window x, y [px], z [steps] (odd; 1: off along that axis). For display, Z projections "
+        "and 3D; for TIFF use Export 'Median'",
+        "3D の中央値フィルタ: 窓 x、y [px]、z [段] (奇数、1 = かけない)。表示、Z の投影、3D に効きます。TIFF "
+        "には Export の「Median」");
     ImGui::SameLine(110 * scale_);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputInt3("##median", medSize_))
         for (int& v : medSize_) v = std::clamp(v | 1, 1, 15);
     tip("x, y [px], z [steps]", "x、y [px]、z [段]");
     ImGui::Checkbox("Gaussian", &gaussOn_);
-    tip("3D Gaussian filter sigma x, y [px], z [steps] (0 disables filtering along that axis; truncated at +/- 3 sigma).\n"
-        "Applies to display, Z projections, and 3D. Use Export 'Gaussian' for TIFF export with these sigmas",
-        "3D のガウスフィルタ。σ x、y [px]、z [段] (0 = その向きにはかけない。±3σ まで)。\n"
-        "チェックは表示、Z の投影、3D に。TIFF には Export の「Gaussian」で (σ はここの値)");
+    tip("3D Gaussian filter: sigma x, y [px], z [steps] (0: off along that axis). For display, Z projections and "
+        "3D; for TIFF use Export 'Gaussian'",
+        "3D のガウスフィルタ: σ x、y [px]、z [段] (0 = かけない)。表示、Z の投影、3D に効きます。TIFF には "
+        "Export の「Gaussian」");
     ImGui::SameLine(110 * scale_);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputFloat3("##gauss", sigma_, "%.1f"))

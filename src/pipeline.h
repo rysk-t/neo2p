@@ -36,6 +36,7 @@
 
 #include "detect.h"
 #include "extract.h"
+#include "cells.h"
 #include "recording.h"
 #include "session.h"
 #include "s2p_shared.h"
@@ -68,6 +69,7 @@ struct RunOptions {
     // Runtime progress: name, total (0 if unknown), initial count. Motion counts frame visits
     // across paths and passes. Binning counts time points, detection counts planes.
     std::function<void(const std::string&, int, int)> stage;
+    TraceProgress* traces=nullptr; // the frames read within "Detection and traces" (GUI); --progress prints the stages alone
     std::vector<int> planes;  // the planes (indices of planeSpecs; --planes); empty: see paths
     std::vector<int> paths;   // every plane of these paths (--paths); empty: all
     int channel = -1;         // only the planes of this AD channel (--channel); -1 all
@@ -88,7 +90,8 @@ struct RunOptions {
     double tau = 1, fs = 0;   // the bin: suite2p's tau (s) and the frame rate (Hz; 0: from the recording)
     int nbins = 5000, binSize = 0;  // binSize 0: suite2p's
     // plane<k>/binned.npy kept; else only made for the detection, in a folder of the local temporary directory (read back
-    // once and removed: OUTDIR is often on a NAS) or in plane<k>/ when there is no room there
+    // once and removed: OUTDIR is often on a NAS) or in plane<k>/ when there is no room there. An earlier run's is replaced
+    // (removed) with its plane's ops.json only: a run that stops before leaves the two as they are
     bool keepBinned = false;
     bool movie = false;       // mov.npy written (the corrected signal, int16)
     // plane<k>/data.bin (--data-bin; the earlier viewer's --bin): every frame as the run read it (motion-corrected,
@@ -101,11 +104,13 @@ struct RunOptions {
     std::vector<RoiInput> rois;  // given: traced instead of detecting (stage 3)
     bool cells = true;           // stage 3: detection (or the ROIs given), traces, OASIS, the classifier
     // The detection: suite2p's settings (diameter, threshold_scaling, ...), its denoise (PCA by blocks of denoiseBlock px)
-    // and the margins left out at the top, bottom, left and right (suite2p's yrange / xrange; with the motion crop, the larger).
+    // and the margins left out at the top, bottom, left and right (suite2p's yrange / xrange; with the motion crop, the
+    // larger); marginAuto: taken from this run's motion correction instead, plane by plane (s2p_shared.h: motionMargins).
     DetectOptions detect;
     bool denoise = false;
     int denoiseBlock = 64;
     int margin[4] = {0, 0, 0, 0};
+    bool marginAuto = false;
     // The area ROIs are looked for in (--detect-area; detect.h: DetectArea), inside the motion crop and the margins; none:
     // all of that. The same for every plane.
     DetectArea detectArea;

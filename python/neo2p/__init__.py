@@ -24,7 +24,7 @@ from .recording import open_recording as open  # neo2p.open; not in __all__: `fr
 from .results import CorrelationMap, Plane, Result, load
 from .settings import default_settings, run_args, settings_from_suite2p
 
-__version__ = "0.9.6"
+__version__ = "0.9.7"
 __all__ = ["ClusterMap", "CorrelationMap", "HistoryEntry", "Neo2pError", "Plane", "PostTable", "Recording", "Result", "cluster_map", "deconvolve", "default_settings", "detect", "exe_version",
            "extract", "find_exe", "has_cluster_map", "has_corr_map", "has_extract_run", "has_frames", "has_post", "has_progress", "has_replay", "history", "load", "postprocess", "run", "run_args",
            "settings_from_suite2p", "__version__"]

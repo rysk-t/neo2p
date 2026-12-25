@@ -55,6 +55,7 @@
 #include "scan_prompt.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "implot.h"
 
 #include "avi_writer.h"
@@ -112,8 +113,13 @@ inline std::string tipText(const std::string& en, const std::string& ja) {
     return japaneseTooltips() && !ja.empty() ? ja : en;
 }
 
+// Wrapped at 42 font sizes (2026-12-26: ImGui's SetTooltip puts a sentence on one line as wide as the screen).
 inline void tip(const std::string& t) {
-    if (!t.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", t.c_str());
+    if (t.empty() || !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || !ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_None)) return;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 42.f);
+    ImGui::TextUnformatted(t.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
 }
 
 inline void tip(const std::string& en, const std::string& ja) { tip(tipText(en, ja)); }
@@ -721,6 +727,7 @@ private:
     int motionPasses_ = 1;                              // a time series measured this many times (MotionOptions::passes)
     int motionMaxRigid_ = MotionOptions().maxRigid, motionMaxBlock_ = MotionOptions().maxBlock;  // the search (px)
     std::string extractErr_;                            // opening the signal extraction window failed
+    std::map<std::vector<fs::path>, DWORD> extractionWindows_;  // last extraction opened here for each recording/session
     bool blockPoints_ = false, blockArrows_ = false;   // the blocks over the images (drawBlocks)
     std::shared_ptr<const MotionTable> motion_;  // this recording's (measured, or read from <name>_motion.json)
     std::unique_ptr<MotionJob> motionJob_;

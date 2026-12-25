@@ -281,6 +281,15 @@ std::vector<DetectionHistory> detectionHistory(const fs::path& output,std::strin
     }catch(const std::exception& e){err+=e.what();}
     return entries;
 }
+bool verifyDetectionHistory(const fs::path& output,const fs::path& entry,std::string& err){
+    err.clear();
+    try{
+        const auto source=historyPath(output,entry);
+        const auto j=readJson(source/"run.json");
+        verify(source,j);
+        return true;
+    }catch(const std::exception& e){err=e.what();return false;}
+}
 bool deleteDetectionHistory(const fs::path& output,const fs::path& entry,std::string& err){
     err.clear();
     try{removeTree(historyPath(output,entry));return true;}catch(const std::exception& e){err=e.what();return false;}

@@ -56,10 +56,10 @@ void ViewerApp::controls() {
         if (ImGui::Button("Open...", ImVec2(80 * scale_, 0))) browse();
         ImGui::PopStyleColor(3);
         ImGui::EndDisabled();
-        tip("Choose a recording (Config_*.txt, .dat, TIFF, ND2, or DCIMG). You can also drop a folder or file onto this window.\n"
-        "If the parent of recording folders is opened, its recordings are listed newest first",
-        "記録 (Config_*.txt、.dat、TIFF、ND2、DCIMG) を選ぶ。フォルダやファイルをウィンドウにドロップしても開ける。\n"
-        "記録の入ったフォルダの親なら、その中の記録を新しい順に並べる");
+        tip("Choose a recording (Config_*.txt, .dat, TIFF, ND2 or DCIMG), or drop a file or folder on the window. A "
+            "parent folder lists its recordings newest first",
+        "記録 (Config_*.txt、.dat、TIFF、ND2、DCIMG) "
+        "を選びます。ウィンドウへのドロップでも開けます。親フォルダなら中の記録を新しい順に並べます");
         ImGui::SameLine();
         ImGui::BeginDisabled(openJob_ != nullptr);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(ac.x, ac.y, ac.z, 0.55f));
@@ -172,12 +172,10 @@ void ViewerApp::controls() {
         const KeptSection sec("3D", kTint3d, "3d", true);
         if (sec.open()) {
             ImGui::Checkbox("Show##3d", &view3d_);
-            tip("Build a 3D volume from Z slices to inspect from any angle (controls appear below). Uses current t and selected path below.\n"
-                "Tilings use stitched Z slices; Z spacing is interpolated because Z steps are much coarser than XY pixels.\n"
-                "Optional Richardson-Lucy deconvolution sharpens out-of-focus PSF blur",
-                "Z の段を 3D のボリュームに組み立てて、好きな向きから見る (下に設定が出る)。時刻は今の t、パスは下で選ぶ。\n"
-                "タイリングはつないだ像の段ごと。Z の段の間隔は x、y の画素よりずっと粗いので、段の間を補間する。\n"
-                "逆畳み込み (Richardson-Lucy) で、PSF (点像) の広がりを戻すこともできる");
+            tip("Build a 3D volume from the Z slices to look at from any angle (controls below), at the current t. "
+                "Optional Richardson-Lucy deconvolution sharpens it",
+                "Z の段を 3D のボリュームに組み立てて、好きな向きから見ます (下に設定)。時刻は今の t。逆畳み込み "
+            "(Richardson-Lucy) もかけられます");
             if (show3d()) volumeControls();
         }
     }
@@ -249,11 +247,11 @@ void ViewerApp::timeControls() {
             ImGui::SetNextItemWidth(90 * scale_);
             if (ImGui::InputInt("Max frames", &projMaxFrames_, 0)) projMaxFrames_ = std::clamp(projMaxFrames_, 0, r.T);
             const bool edited = ImGui::IsItemDeactivatedAfterEdit();
-            tip(fmt("Maximum frames sampled for time projections (recording has %d frames; 0 = all). Subsamples uniformly across the recording\n"
-                    "(Max temporal median operates on that sequence). Applies to display projections only (TIFF export uses all frames); cached per frame count (..._n<count>.f32)",
+            tip(fmt("The most frames used for time projections, spread evenly (the recording has %d; 0 = all). Display only: "
+                "the TIFF export uses all frames",
                     r.T),
-                fmt("時間方向の投影に使うフレームの数の上限 (この記録は %d フレーム)。0 = 全部。少ないときは記録全体から等間隔に取る\n"
-                    "(Max の median はその並びで)。画面の投影だけで、TIFF の書き出しの投影は全フレーム。_cached には枚数別に残す (..._n<枚数>.f32)",
+                fmt("時間方向の投影に使うフレーム数の上限 (この記録は %d フレーム。0 = "
+                    "全部)。等間隔に取ります。画面の投影だけで、TIFF の書き出しは全フレームです",
                     r.T));
             if (edited && proj_ && projAxis_ == 0) ch = true, p = proj_;
         }
@@ -294,15 +292,21 @@ void ViewerApp::openExtraction(const wchar_t* mode) {
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + mode + L" \"" + f.wstring() + L"\"";
-    if (std::wstring(mode) == L"--preprocess")
+    if (std::wstring(mode) == L"--preprocess" || std::wstring(mode) == L"--post")
         for(size_t k=1;k<e.joined.size();++k)cmd+=L" --join \""+e.joined[k].wstring()+L"\"";
     if (std::wstring(mode) == L"--extract")  // a session: every recording of it, joined there too
         for (size_t k = 1; k < e.joined.size(); ++k) cmd += L" \"" + e.joined[k].wstring() + L"\"";
+    const auto session = e.joined.empty() ? std::vector<fs::path>{f} : e.joined;
+    if (std::wstring(mode) == L"--post") {
+        const auto it = extractionWindows_.find(session);
+        if (it != extractionWindows_.end()) cmd += L" --from-extraction=" + std::to_wstring(it->second);
+    }
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
         return void(extractErr_ = fmt("Cannot launch (%lu)", GetLastError()));
+    if (std::wstring(mode) == L"--extract") extractionWindows_[session] = pi.dwProcessId;
     CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
 }
 
@@ -313,15 +317,15 @@ void ViewerApp::exportPanel() {
         const KeptSection sec("Signal Extraction", kTintExtraction, "Extraction", false, false);  // folded at every start (2026-11-30)
         if (sec.open()) {
             if (ImGui::Button("Signal extraction", ImVec2(-1, 0))) openExtraction();
-            tip("suite2p (1.1)-compatible ROI detection, trace extraction, spike deconvolution, and classifier in a separate window: configure and run,\n"
-                "curate ROIs (cell / not a cell), and Alt + left-click to add ROIs. Outputs default to neo2p in the recording folder",
-                "suite2p (1.1) と同じ検出・時系列・スパイク推定・分類を別のウインドウで: run-suite2p の設定と実行、\n"
-                "見つかった ROI の手での選別 (細胞 / 細胞でない) と、Alt + 左クリックでの ROI の追加。結果は既定で記録のフォルダの neo2p に");
+            tip("ROI detection, traces, spikes and classification in a separate window: configure and run, then curate "
+                "the ROIs. Outputs go to neo2p in the recording's folder",
+                "ROI の検出・時系列・スパイク推定・分類を別のウインドウで行います: 設定と実行、ROI "
+            "の選別。結果は既定で記録のフォルダの neo2p に入ります");
             if (ImGui::Button("Post-process", ImVec2(-1, 0))) openExtraction(L"--post");
-            tip("Inspect extracted traces across all (or one) planes vertically stacked in a separate window: baseline (maximin / percentile),\n"
-                "dF/F, moving average, Z-score, per-plane mean. Exports PNG / NPY / CSV without modifying extraction outputs",
-                "抽出結果の時系列を、全平面 (または 1 平面) の ROI を縦に並べて一望する別のウインドウで: baseline (maximin / パーセンタイル)、\n"
-                "dF/F、移動平均、Z-score、平面ごとの平均。PNG / NPY / CSV に書き出す (抽出結果は書き換えない)");
+            tip("Open the run selected in Signal Extraction: its traces stacked in a separate window, with baseline, "
+                "dF/F, smoothing and Z-score. Exports PNG / NPY / CSV",
+                "Signal Extraction で選択中の run を開きます: "
+            "時系列を縦に並べる別のウインドウで、baseline、dF/F、平滑化、Z-score。PNG / NPY / CSV に書き出せます");
             if (!extractErr_.empty()) ImGui::TextColored(kWarn, "%s", extractErr_.c_str());
         }
     }
@@ -330,10 +334,10 @@ void ViewerApp::exportPanel() {
         exportH_ = ImGui::GetCursorPosY() - y0;  // folded: only its header (and Signal Extraction's) stays at the bottom
         return;
     }
-    tip("TIFF exports depend strictly on the checkboxes in this section.\n"
-        "Display settings (display range, Subtract min, interpolation, LUT, Motion-corrected, Paths, t/Z projections, Processing Median/Gaussian) do not affect exports",
-        "TIFF に書き出すものは、この欄のチェックだけで決まる。\n"
-        "表示の設定 (Display の表示レンジ・Subtract min・補間・色・揺れ補正済み、Paths、t / Z の投影、Processing の Median / Gaussian) は効かない");
+    tip("What a TIFF export writes is set by the checkboxes in this section only. The display settings (range, "
+        "LUT, projections, filters) do not affect it",
+        "TIFF に書き出すものは、この欄のチェックだけで決まります。表示の設定 (レンジ、色、投影、フィルタ) "
+        "は効きません");
     if (r.planes > 1) {
         for (int s = 0; s < std::min(r.planes, kMaxPlanes); ++s) {
             const std::string l = fmt("%s##ex%d", r.planeName(s).c_str(), s);
@@ -434,11 +438,11 @@ void ViewerApp::exportPanel() {
             int w = W0, h = H0;
             double qx = 0, qy = 0;
             squareSize(a, W0, H0, ux, uy, w, h, qx, qy);
-            tip(fmt("Resample pixels to square aspect: interpolate %s from %d x %d -> %d x %d px (%.3f x %.3f µm/px). %s\n"
-                    "Upsampling uses linear interpolation; downsampling averages covered pixels. Applies to TIFF and 16-bit Movie (AVI/RGB keep width on x or height on y for square aspect)",
+            tip(fmt("Write square pixels: interpolate %s from %d x %d -> %d x %d px (%.3f x %.3f µm/px). %s\nUpsampling is "
+                "linear; downsampling averages",
                     a == 1 ? "x (width)" : "y (height)", W0, H0, w, h, qx, qy, a == 1 ? "Uncheck to keep original pixel dimensions" : "x and y are mutually exclusive"),
-                fmt("画素を正方形にして書く: %s を補間して %d x %d → %d x %d 画素 (%.3f x %.3f µm/画素)。%s\n"
-                    "増やす向きは線形、減らす向きは覆う画素の平均。TIFF と Movie の 16-bit に (AVI と RGB は x なら幅で、ほかは高さで正方形に)",
+                fmt("画素を正方形にして書きます: %s を補間して %d x %d → %d x %d 画素 (%.3f x %.3f "
+                    "µm/画素)。%s\n増やす向きは線形、減らす向きは平均",
                     a == 1 ? "x (幅)" : "y (高さ)", W0, H0, w, h, qx, qy, a == 1 ? "外すと記録のまま" : "x と y はどちらか一方"));
         }
         ImGui::SameLine();
@@ -446,13 +450,11 @@ void ViewerApp::exportPanel() {
     ImGui::BeginDisabled(exportPxMin_ && pxMinUsable());  // F - Fmin has the offset off already
     ImGui::Checkbox("Subtract offset##ex", &exportOffset_);
     ImGui::EndDisabled();
-    tip(fmt("Subtract AD 0 V offset (%.0f) and write int16 (0 V = 0; preserves negative values).\n"
-            "When unchecked, writes raw AD values as uint16 (clamped >= 0). ImageJ opens signed 16-bit with +32768 offset while preserving calibrated display values.\n"
-            "Signed TIFFs written with this option cannot be reopened in neo2p-view",
+    tip(fmt("Subtract the 0 V offset (%.0f) and write int16, keeping negative values. Unchecked: raw AD values as "
+        "uint16.\nneo2p-view cannot reopen a signed TIFF written this way",
             r.cfg.adZero),
-        fmt("AD の 0 V (%.0f) を引いた値を int16 で書く (0 V = 0、負の値も残る)。\n"
-            "外すと AD の値そのまま (uint16、0 未満は 0)。ImageJ は符号付き 16 bit を 32768 足して開く (表示の値は元のまま)。\n"
-            "この TIFF は neo2p-view では開けない",
+        fmt("AD の 0 V (%.0f) を引いた値を int16 で書きます (負の値も残る)。外すと AD の値そのまま "
+            "(uint16)。\nこの符号付きの TIFF は neo2p-view では開けません",
             r.cfg.adZero));
     // Subtract pixel min: F - Fmin per pixel in the TIFF.
     // Not measured yet: Export TIFF measures it first (pressed again when done); being measured: it waits
@@ -460,16 +462,10 @@ void ViewerApp::exportPanel() {
     if (pxMinUsable()) {
         gui::sameLineIfFits(gui::checkboxWidth("Subtract pixel min"));
         if (ImGui::Checkbox("Subtract pixel min##ex", &exportPxMin_) && exportPxMin_) startPxMin();
-        tip("Write each pixel less its own darkest value across the recording (all t and Z): F - Fmin, uint16 (below 0 written as 0).\n"
-            "The same minimum as Display's Subtract min > Per pixel (_cached\\<name>_pxmin.u16; measured once). It includes the 0 V offset,\n"
-            "so Subtract offset does not apply with it. On the frames (before their motion correction, where it was measured) and on\n"
-            "Mean / Max (from the projection of the corrected frames); with the 3D filters, from the filtered frames; not on Std.\n"
-            "With motion correction a projection or a filtered stack thus has it at the uncorrected places (small when the motion is). The file name ends in _minsub",
-            "画素ごとに、記録全体 (全部の t と Z) で一番暗い値を引いて書く: F − Fmin、uint16 (0 未満は 0)。\n"
-            "Display の Subtract min > Per pixel と同じ最小値 (_cached\\<名前>_pxmin.u16。1 回だけ測る)。0 V の値も含むので、\n"
-            "Subtract offset はいっしょにかからない。フレーム (揺れ補正の前に。測った場所のまま) と Mean / Max (補正後のフレームの投影から) に。\n"
-            "3D フィルタのときはフィルタ後のフレームから。Std にはかけない。揺れ補正があると、投影とフィルタ後のフレームでは補正前の場所の最小値を引く\n"
-            "(揺れが小さければ差も小さい)。ファイル名は _minsub で終わる");
+        tip("Write each pixel less its darkest value across the recording: F - Fmin, uint16. Includes the 0 V "
+            "offset, so Subtract offset does not apply. Not on Std. File name: _minsub",
+            "画素ごとに、記録全体で一番暗い値を引いて書きます: F − Fmin、uint16。0 V の値も含むので Subtract offset "
+            "はかかりません。Std にはかけません。ファイル名は _minsub");
         if (pxMinJob_) {
             ImGui::SameLine();
             ImGui::TextDisabled("%d %%", pxMinJob_->total ? 100 * pxMinJob_->progress / pxMinJob_->total : 0);
@@ -520,12 +516,10 @@ void ViewerApp::exportPanel() {
     if (rec_ && (r.T > 1 || r.Z > 1)) {  // the movie of every path 
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Movie");
-        tip("Export a side-by-side movie of the paths selected above (all t, or all Z slices for Z-stacks). Uses Motion and Align checkboxes above.\n"
-            "AVI and TIFF RGB render using Display colors, range, Merge/Split, Subtract min, and square-pixel interpolation.\n"
-            "TIFF 16-bit writes raw AD values (ImageJ channels = AD channels, calibrated in µm)",
-            "上で選んだパスを並べた動画 (全部の t。Z スタックは全部の段)。揺れ補正と基準に合わせるは上のチェックのまま。\n"
-            "AVI と TIFF RGB は Display の色・レンジ・ch (Merge / Split)・Subtract min・補間で描く (画素は正方形に)。\n"
-            "TIFF 16-bit は生の値 (ImageJ のチャンネル = AD のチャンネル、µm の目盛り付き)");
+        tip("A side-by-side movie of the paths selected above. AVI and TIFF RGB are drawn as displayed (colors, "
+            "range, Merge/Split); TIFF 16-bit writes raw AD values",
+            "上で選んだパスを並べた動画。AVI と TIFF RGB は表示どおり (色、レンジ、Merge / Split) に描き、TIFF "
+            "16-bit は生の値を書きます");
         ImGui::SameLine(60 * scale_);
         ImGui::SetNextItemWidth(110 * scale_);
         const char* fmts[] = {"AVI", "TIFF RGB", "TIFF 16-bit"};
@@ -763,10 +757,10 @@ void ViewerApp::info() {
     tip(moreEn, moreJa);
     if (r.filledBlocks > 0) {
         ImGui::TextColored(kWarn, "Missing blocks: %d", r.filledBlocks);
-        tip("Blocks dropped during acquisition and zero-filled by the acquisition software (filled entries in <name>_frames.csv).\n"
-            "Excluded from projections, ROI traces (NaN), and motion correction; remain zero in display and exports (<file>_missing.csv lists them on export)",
-            "記録中にフレームが届かず、取得ソフトがゼロで埋めたブロック (<name>_frames.csv の filled)。\n"
-            "投影、ROI のトレース (NaN)、揺れ補正からは外す。表示と書き出しではゼロのまま (書き出すと <ファイル名>_missing.csv に一覧)");
+        tip("Blocks dropped during acquisition and zero-filled. Left out of projections, ROI traces (NaN) and motion "
+            "correction; zero in the display and exports",
+            "記録中に届かず、ゼロで埋められたブロックです。投影、ROI のトレース "
+            "(NaN)、揺れ補正からは外します。表示と書き出しではゼロのままです");
     }
     if (!r.note.empty()) ImGui::TextColored(kWarn, "%s", r.note.c_str());
     // Planes by frame: a time series whose frames cycle through n focuses, as n planes.
@@ -783,12 +777,10 @@ void ViewerApp::info() {
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        tip("Split a time series whose frames cycle across n focal planes (e.g., an ND2 time loop) into n planes.\n"
-            "With n = 2, even frames (0, 2, ...) and odd frames (1, 3, ...) become 2 planes, advancing t by 1 every n frames.\n"
-            "Reopens the recording when changed; saved in _cached for subsequent opens and signal extraction. Set 1 to restore",
-            "フレームごとに焦点を切り替えて撮った時系列 (ND2 の時間ループなど) を面に分ける。\n"
-            "n = 2 なら偶数フレーム (0, 2, ...) と奇数フレーム (1, 3, ...) が 2 つの面になる。t は n フレームで 1 つ進む。\n"
-            "選ぶと記録を開き直す。選んだ数は _cached に残り、次に開いたときと信号抽出にも使われる。1 で元に戻す");
+        tip("Split a time series whose frames cycle across n focal planes into n planes. Reopens the recording; "
+            "remembered for it and used by signal extraction. 1: off",
+            "フレームごとに焦点を切り替えて撮った時系列を n "
+            "面に分けます。選ぶと記録を開き直し、次回と信号抽出にも使われます。1 で元に戻します");
     }
 }
 
@@ -960,12 +952,10 @@ void ViewerApp::ratioControls() {
     // R's range from the image it gives (0.5 - 1.5 saturated); ΔR/R0 keeps its own (-2.5 .. 5 %).
     const bool autoR = ratioMode_ == 0;
     if (redraw && ratioOn_) ratioAuto_ = autoR;
-    tip("Show one more image: one path divided by another, pixel by pixel ((num - offset) / (den - offset), each less the 0 V value first).\n"
-        "ROIs placed on the ratio image trace the mean of their pixels' own ratios (pixels whose den is not above the offset left out;\n"
-        "baseline and ΔF/F apply to it; Subtract neuropil does not: it is of intensities, not of ratios)",
-        "もう 1 枚、パスどうしを画素ごとに割った像を出す ((分子 − オフセット) / (分母 − オフセット)。どちらも先に 0 V の値を引く)。\n"
-        "ratio の像に置いた ROI は、ROI の画素ごとの比の平均を時系列にする (分母がオフセット以下の画素は除く。baseline・ΔF/F はかかる。\n"
-        "Subtract neuropil は蛍光の値から引くもので比にはかけない)");
+    tip("One more image: one path divided by another, pixel by pixel, each less the 0 V value and the Offset. "
+        "ROIs on it trace the mean of their pixels' ratios",
+        "もう 1 枚、パスどうしを画素ごとに割った像を出します (どちらも先に 0 V の値と Offset "
+        "を引く)。その像に置いた ROI は、画素ごとの比の平均を時系列にします");
     if (!ratioOn_) {
         if (redraw) markRatioDirty();
         return;
@@ -988,12 +978,9 @@ void ViewerApp::ratioControls() {
     if (ratioSame()) {  // the same path over itself (as the acquisition software's "the same channel twice")
         if (r.T > 1) ImGui::TextDisabled("Same path: F / F0, ΔF / F0 (F0 its mean)");
         else ImGui::TextColored(kWarn, "Same path: needs a time series (F / F0)");
-        tip("The same path over itself shows its change over time: R = F / F0, ΔR/R0 = F / F0 - 1 (dF/F0),\n"
-            "F0 each pixel's mean F over time (from 'F0 from' on, Max frames of them, as shown), each less the 0 V value and the Offset.\n"
-            "ROIs on it trace F (less the same); the plots' ΔF/F gives their change",
-            "同じパスどうしは時間の変化を出す: R = F / F0、ΔR/R0 = F / F0 − 1 (dF/F0)。\n"
-            "F0 は画素ごとの時間平均の F (「F0 from」以降の Max frames 枚、表示しているとおりの像で)。どちらも 0 V の値と Offset を引いてから。\n"
-            "この像に置いた ROI は F (同じく引いた値) を時系列にする。変化はグラフの ΔF/F で");
+        tip("The same path over itself shows its change over time: R = F / F0, ΔR/R0 = F / F0 - 1, with F0 each "
+            "pixel's mean F over time",
+            "同じパスどうしは時間の変化を出します: R = F / F0、ΔR/R0 = F / F0 − 1。F0 は画素ごとの時間平均の F です");
     }
     if (r.adCh > 1) {
         ImGui::SetNextItemWidth(-1);
@@ -1008,8 +995,7 @@ void ViewerApp::ratioControls() {
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Default").x - ImGui::GetStyle().FramePadding.x * 2 -
                             ImGui::GetStyle().ItemSpacing.x);
     redraw |= ImGui::DragFloat("##roff", &ratioOff_, 1, -32768, 32767, "Offset %.0f");
-    tip(fmt("Subtracted from both paths before dividing, in the values shown (after the 0 V value %.0f is subtracted)%s.\n"
-            "E.g. the camera's dark level, so that the ratio is of the signal",
+    tip(fmt("Subtracted from both paths before dividing (after the 0 V value %.0f)%s. E.g. the camera's dark level",
             r.cfg.adZero, r.valueShift ? "; this recording's values are camera counts / 2" : ""),
         fmt("割る前に両方のパスから引く値 (表示している値で。0 V の値 %.0f を引いた後)%s。\n"
             "カメラの暗レベルなど: 信号どうしの比にするため",
@@ -1021,12 +1007,12 @@ void ViewerApp::ratioControls() {
     ImGui::BeginDisabled(!known);
     if (ImGui::Button(defLabel)) ratioOff_ = float(def), redraw = true, ratioAuto_ = autoR;  // R's range again for it
     ImGui::EndDisabled();
-    tip(known ? fmt("Set Offset to the camera's offset from the file: %.0f counts%s = %.0f as shown (HCImage's eOffset1; electrons = (counts - offset) x eCoeff1). "
-                    "The ratio range is set again as Auto",
+    tip(known ? fmt("Set Offset to the camera's offset from the file: %.0f counts%s = %.0f as shown. The ratio range is set "
+        "again as Auto",
                     r.cameraOffset, r.valueShift ? " / 2" : "", def)
               : std::string("The file has no camera offset (only a DCIMG's eOffset1 is read)"),
-        known ? fmt("Offset をファイルにあるカメラのオフセットにする: %.0f カウント%s = 表示の値で %.0f (HCImage の eOffset1。電子数 = (カウント − オフセット) × eCoeff1)。"
-                    "比の範囲も Auto と同じに決め直す",
+        known ? fmt("Offset をファイルにあるカメラのオフセットにします: %.0f カウント%s = 表示の値で %.0f。比の範囲も Auto "
+            "と同じに決め直します",
                     r.cameraOffset, r.valueShift ? " ÷ 2" : "", def)
               : std::string("このファイルにはカメラのオフセットがない (読むのは DCIMG の eOffset1 だけ)"));
     // R or ΔR/R0 (a ratio dF/F).
@@ -1038,13 +1024,10 @@ void ViewerApp::ratioControls() {
     tip("The ratio itself, R = num / den", "比そのもの R = 分子 / 分母");
     ImGui::SameLine();
     redraw |= ImGui::RadioButton(ratioSame() ? "ΔF/F0##rmode" : "ΔR/R0##rmode", &ratioMode_, 1);
-    tip("Each pixel's ratio relative to its own mean ratio over time: R / R0 - 1, R0 = the pixel's R(t) averaged over time (from 'R0 from' on;\n"
-        "Max frames of them spread evenly, motion-corrected when shown so; computed on opening it and again when the Offset changes).\n"
-        "Static differences (vessels, inside / outside the brain) cancel and only changes over time remain\n"
-        "(a ratio dF/F; another form divides by mean(g) / mean(v) instead)",
-        "画素ごとに、その画素の時間平均の比に対する比: R / R0 − 1。R0 = その画素の R(t) の時間平均 (「R0 from」以降の、Max frames 枚を均等に。\n"
-        "揺れ補正を表示しているときは補正した像で。選んだときと Offset を変えたときに計算する)。場所ごとの違い (血管、脳の内と外) は打ち消し合い、\n"
-        "時間の変化だけが残る (比の dF/F。mean(g) / mean(v) で割る形もある)");
+    tip("Each pixel's ratio relative to its own mean over time: R / R0 - 1. Static differences (vessels, inside "
+        "/ outside the brain) cancel; only changes over time remain",
+        "画素ごとに、その画素の時間平均の比に対する比: R / R0 − 1。場所ごとの違い (血管、脳の内と外) "
+        "は打ち消し合い、時間の変化だけが残ります");
     ImGui::EndDisabled();
     if (ratioNeedsR0()) {  // ΔR/R0, or the same path's F0
         const bool hasTimes = times_.size() == size_t(r.T);
@@ -1111,9 +1094,9 @@ void ViewerApp::averageControl() {
         ImGui::BeginDisabled(proj_ != 0);
         if (ImGui::SliderInt("##dispavg", &dispAvg_, 1, 16, dispAvg_ > 1 ? "%d frames" : "1 frame (off)", ImGuiSliderFlags_AlwaysClamp)) markFrameDirty();
         ImGui::EndDisabled();
-        tip("Display only: average current frame with the preceding N - 1 frames (excluding missing frames), applied after motion correction and before ref-day alignment.\nDoes not affect ROI traces, projections, or exports; disabled while showing a projection",
-            "表示だけ: 今のフレームとその前の N - 1 枚 (欠けたフレームは除く) の平均を出す。揺れ補正済みなら補正してから平均し、"
-            "基準に合わせるはその後。\nROI の時系列、投影、書き出しは変わらない。投影を出している間は効かない");
+        tip("Display only: the mean of the current frame and the N - 1 before it. ROI traces, projections and "
+            "exports are unchanged",
+            "表示だけ: 今のフレームとその前の N - 1 枚の平均を出します。ROI の時系列、投影、書き出しは変わりません");
     }
 }
 
@@ -1156,13 +1139,11 @@ void ViewerApp::displayControls() {
                 vals += fmt("\n  %s%s%s: %d", ref_->planes > 1 ? ref_->planeName(int(s)).c_str() : "", ref_->planes > 1 ? " " : "",
                             chName(int(c)).c_str(), recMin_[s][c]);
         const double zeroV = ref_ ? ref_->cfg.adZero : double(kDisplayLo);
-        tip(fmt("Subtract each path/channel's darkest value across the entire recording (all t and Z), shifting the display range so that minimum aligns with 0 V (%.0f).\n"
-                "Ignores 0 (no data) pixels and missing blocks; scans the whole recording once and caches in _cached\\<name>_min.json.\n"
-                "Auto once and Reset apply relative to this shift. Display only: TIFF export, projections, ROIs, and pixel readouts use original values%s",
+        tip(fmt("Subtract each path/channel's darkest value across the recording, so that it lies at 0 V (%.0f). Display "
+            "only: exports, ROIs and readouts keep the original values%s",
                 zeroV, vals.empty() ? "" : ("\nDarkest values:" + vals).c_str()),
-            fmt("記録全体 (全部の t と Z) で一番暗い値を、パスごと ch ごとに引いて見る: その値を 0 V (%.0f) として、表示レンジをその分ずらす。\n"
-                "0 (データなし) の画素と欠けたブロックは数えない。初めての記録は全部を読んで測り、_cached\\<名前>_min.json に残す。\n"
-                "Auto once と Reset はずらした上での値。表示だけ: TIFF の書き出し、投影、ROI、値の読み取りは元の値のまま%s",
+            fmt("パスごと ch ごとに、記録全体で一番暗い値を引いて、それが 0 V (%.0f) になるように表示します。表示だけ: "
+                "書き出し、ROI、値の読み取りは元の値のままです%s",
                 zeroV, vals.empty() ? "" : ("\n一番暗い値:" + vals).c_str()));
     }
     if (minJob_) {
@@ -1177,14 +1158,11 @@ void ViewerApp::displayControls() {
             redraw = true;
             if (subMinPx_) startPxMin();
         }
-        tip("Subtract each pixel's own darkest value across the recording (all t and Z) instead: the image shows F - Fmin, with 0 at 0 V.\n"
-            "Differences between places (inside / outside the brain, vessels, uneven light) mostly cancel. The minimum is of the frames as recorded\n"
-            "(before motion correction) and lies a little below the dark level (the noise's lowest). Scans the recording once and caches in\n"
-            "_cached\\<name>_pxmin.u16. Display only (pixel readouts show F - Fmin); the TIFF export has its own Subtract pixel min",
-            "代わりに、画素ごとに記録全体 (全部の t と Z) で一番暗い値を引く: 像は F − Fmin (0 V が 0)。\n"
-            "場所による違い (脳の内と外、血管、照明のむら) はほぼ消える。最小値は記録のままのフレーム (揺れ補正の前) から取り、\n"
-            "ノイズの一番低いところを拾うので暗レベルより少し低い。初めての記録は全部を読んで測り、_cached\\<名前>_pxmin.u16 に残す。\n"
-            "表示だけ (値の読み取りも F − Fmin)。TIFF の書き出しには別に Subtract pixel min がある");
+        tip("Subtract each pixel's own darkest value instead: the image shows F - Fmin, and differences between "
+            "places mostly cancel. Display only (Export has its own)",
+            "代わりに画素ごとに一番暗い値を引きます: 像は F − Fmin "
+            "になり、場所による違いはほぼ消えます。表示だけです。TIFF の書き出しには別に Subtract pixel min "
+            "があります");
         if (pxMinJob_) {
             ImGui::SameLine();
             ImGui::TextDisabled("%d %%", pxMinJob_->total ? 100 * pxMinJob_->progress / pxMinJob_->total : 0);
@@ -1221,10 +1199,10 @@ void ViewerApp::displayControls() {
                     views_[c].lo = planeRanges_[size_t(rangePlane_)][size_t(c)].lo, views_[c].hi = planeRanges_[size_t(rangePlane_)][size_t(c)].hi;
             redraw = true;
         }
-        tip("Each plane keeps its own display range (Auto once sets every plane shown from its own image; Reset sets all).\n"
-            "The colours and the channels shown stay common. The movie export uses each plane's range",
-            "plane ごとに表示レンジを持つ (Auto once は表示中の各 plane を自分の像から決める。Reset は全部)。\n"
-            "色と表示する ch は共通。動画の書き出しも plane ごとのレンジで");
+        tip("Each plane keeps its own display range (Auto once sets each from its own image). The colours and "
+            "channels stay common",
+            "plane ごとに表示レンジを持ちます (Auto once は各 plane を自分の像から決めます)。色と表示する ch "
+            "は共通です。");
         if (perPlaneOn()) {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(-1);
@@ -1266,11 +1244,11 @@ void ViewerApp::displayControls() {
     ImGui::SameLine();
     redraw |= ImGui::Checkbox("x##interp", &xi);
     if (rec_ && !rec_->gapMask.empty())
-        tip(fmt("Interpolate along x (resonant axis): fill unsampled pixels from line neighbors. Uncheck for raw pixels (unfilled shown in navy).\n"
-                "Unsampled pixels: %d px/frame, %.1f %% (from session.json scan.samples_per_pixel)",
+        tip(fmt("Interpolate along x: fill unsampled pixels from their neighbours in the line. Unchecked: raw pixels "
+            "(unfilled ones in navy).\nUnsampled: %d px/frame, %.1f %%",
                 rec_->gapsPerFrame, 100.0 * rec_->gapsPerFrame / std::max(1, rec_->W * rec_->H)),
-            fmt("x (レゾナントの向き) を補間する: サンプルの入らなかった画素を同じ行の隣から埋める。外すと生の画素 (その画素は紺)。\n"
-                "サンプルの入らなかった画素: 1 フレーム %d 画素、%.1f %% (session.json の scan.samples_per_pixel から)",
+            fmt("x を補間します: サンプルの入らなかった画素を同じ行の隣から埋めます。外すと生の画素 "
+                "(その画素は紺)。\nサンプルなし: 1 フレーム %d 画素、%.1f %%",
                 rec_->gapsPerFrame, 100.0 * rec_->gapsPerFrame / std::max(1, rec_->W * rec_->H)));
     else
         tip("Interpolate along x (resonant axis). Uncheck for raw nearest pixels (square blocks when zoomed). Gap pixel map is not stored in this recording",
@@ -1306,19 +1284,20 @@ void ViewerApp::displayControls() {
     }
     if (alignCompatible() && alignable()) {  // aligned (Processing) or read from <name>_align.json (2026-10-26)
         if (ImGui::Checkbox("Align to ref", &alignOn_)) afterProcChange();
-        tip(fmt("Resample frames into the reference day (%s) coordinates (after motion correction; affects ROI traces too). Uncheck for original FOV.\nFor TIFF export use Export 'Align to ref'",
+        tip(fmt("Resample the frames into the reference day's (%s) coordinates; ROI traces follow. Uncheck for the "
+            "original field of view. For TIFF: Export 'Align to ref'",
                 u8(fs::u8path(align_->reference).filename()).c_str()),
-            fmt("この日のフレームを基準の日 (%s) の画素に直して見る (揺れ補正の後に。ROI の時系列も)。外すと元の位置。\nTIFF には Export の「基準に合わせる」で",
+            fmt("この日のフレームを基準の日 (%s) の座標に直して表示します (ROI の時系列も)。外すと元の視野。TIFF には "
+                "Export の「基準に合わせる」で",
                 u8(fs::u8path(align_->reference).filename()).c_str()));
         ImGui::SameLine();
         if (ImGui::Checkbox("Overlay", &overlay_)) {
             if (overlay_ && ovFor_ != align_ && !alignJob_) startAlign(true);  // the mean images again (read from the file)
             markDisplayDirty();
         }
-        tip("Overlay reference day mean (red) and current day mean (cyan, warped if 'Align to ref' is checked; matching regions appear white).\n"
-            "Builds mean images from the files if loaded from cache (requires reference file). Hidden while viewing a projection",
-            "基準の日の平均 (赤) と、この日の平均 (水色。「基準に合わせる」なら合わせた後) を重ねて見る。重なると白。\n"
-            "ファイルから読んだときは平均の像を作り直す (基準の記録が要る)。投影中は出さない");
+        tip("Overlay the reference day's mean (red) and this day's mean (cyan); matching regions appear white. "
+            "Hidden while a projection is shown",
+            "基準の日の平均 (赤) とこの日の平均 (水色) を重ねて見ます。重なると白になります。投影中は出しません");
     }
     vopt_.xRaw = !xi;
     vopt_.yRaw = !yi;

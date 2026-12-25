@@ -107,8 +107,13 @@ static void testPipeline(){
     Member m;m.r=r;m.file=tif;m.name=m.e.name="a";std::vector<Member> members{m};
     RunOptions o;o.motion=RunOptions::kNone;o.fs=30;o.threads=2;o.xbin=2;
     RoiInput roi;roi.plane=0;roi.xpix={6,7,6,7,6,7};roi.ypix={9,9,10,10,11,11};o.rois={roi};std::vector<PlaneOutput> out;
-    require(runPipeline(members,o,dir/"registered",out,report,e,no),e.c_str());
-    o.extract.rawMode=RawExtractMode::Adjoint;require(runPipeline(members,o,dir/"adjoint",out,report,e,no),e.c_str());
+    // The frames read are counted apart from the planes (progress: what --progress prints), on either way of extraction
+    TraceProgress traces;std::atomic<int> planes{0};o.traces=&traces;
+    const auto counted=[&]{return traces.step==TraceProgress::Writing&&traces.frames==14&&traces.total==14&&planes==1;};
+    require(runPipeline(members,o,dir/"registered",out,report,e,no,&planes),e.c_str());
+    require(counted(),"registered extraction counts its frames");planes=0;
+    o.extract.rawMode=RawExtractMode::Adjoint;require(runPipeline(members,o,dir/"adjoint",out,report,e,no,&planes),e.c_str());
+    require(counted(),"raw extraction counts its frames");o.traces=nullptr;
     auto F=npy(dir/"registered/plane0/F.npy"),G=npy(dir/"adjoint/plane0/F.npy"),q=npy(dir/"adjoint/plane0/F_weight_sq.npy");
     require(F.size()==14&&G.size()==14&&q.size()==14,"run raw diagnostics sizes");
     for(size_t i=0;i<F.size();++i)require(closeEnough(F[i],G[i],.001)&&q[i]>0,"identity xbin trace");

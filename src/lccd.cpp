@@ -4,6 +4,8 @@
 
 #include "lccd.h"
 #include "cnn/detector.h"
+#include "cnn/residual.h"
+#include "cellpose/detector.h"
 
 #include <algorithm>
 #include <array>
@@ -315,7 +317,11 @@ void updateMergedStats(std::vector<RoiStat>& stat, int w, const std::vector<int>
 }  // namespace
 
 const char* detectMethodName(DetectMethod method) {
+    if (method == DetectMethod::CellposeSam) return cellpose::detectorName;
+    if (method == DetectMethod::MaxCellposeSam) return "max-cellpose-sam";
+    if (method == DetectMethod::Suite2pCellposeSam) return "suite2p-cellpose-sam";
     if (method == DetectMethod::NeoSomaCnn) return "neosoma-cnn";
+    if (method == DetectMethod::NeoSomaResidualCnn) return "neosoma-residual-cnn";
     return method == DetectMethod::NeoSoma ? "neosoma" : method == DetectMethod::Lccd ? "lccd" : method == DetectMethod::Hybrid ? "hybrid" : "suite2p";
 }
 
@@ -576,6 +582,24 @@ bool detectWithMethod(std::vector<float>& mov, int nb, int ch, int cw, int y0, i
                       const LccdBlocks* originalBlocks, const std::vector<float>* rawNoise) {
     out = {};
     if (canceled(cancel)) return err = "Canceled", false;
+    // Not available for the detectors without a CNN: refuse rather than ignore it.
+    if (o.cnnMatchDiameter && !usesCnn(o.method))
+        return err = "Matching the CNN input to the diameter (cnnMatchDiameter) applies to neoSoma CNN 1.0 Light and Max only", false;
+    if (usesCellpose(o.method)) {
+        // Cellpose-SAM first: the other detector changes the movie. Then that detector as it runs alone, and its
+        // ROIs with Cellpose-SAM's (cellpose/detector.h has the rule).
+        cellpose::Candidates candidates;
+        if (!cellpose::find(mov, nb, ch, cw, y0, x0, h, w, o, candidates, err, cancel)) return false;
+        if (o.method == DetectMethod::CellposeSam) return cellpose::alone(std::move(candidates), o, out), true;
+        DetectOptions first = o;
+        first.method = firstDetector(o.method);
+        DetectOutput joined;
+        if (!detectWithMethod(mov, nb, ch, cw, y0, x0, h, w, first, joined, err, cancel, nullptr, rawNoise)) return false;
+        cellpose::join(joined, std::move(candidates), detectMethodName(first.method), h, w, o);
+        if (canceled(cancel)) return err = "Canceled", false;
+        out = std::move(joined);
+        return true;
+    }
     DetectOutput pending;
     if (o.method == DetectMethod::Suite2p) {
         if (!detect(mov, nb, ch, cw, y0, x0, h, w, o, pending, err, cancel, rawNoise)) return false;
@@ -586,6 +610,8 @@ bool detectWithMethod(std::vector<float>& mov, int nb, int ch, int cw, int y0, i
     if (o.method == DetectMethod::Lccd) return detectLccd(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
     if (o.method == DetectMethod::NeoSomaCnn)
         return cnn::detect(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
+    if (o.method == DetectMethod::NeoSomaResidualCnn)
+        return cnn::residual::detect(mov, nb, ch, cw, y0, x0, h, w, o, out, err, cancel);
     if (o.method == DetectMethod::NeoSoma) {
         // Release each set of evidence maps before preparing the next diameter.
         const auto run = [&](const DetectOptions& opts, DetectOutput& result) {

@@ -7,19 +7,35 @@
 #include <fstream>
 
 namespace neo2p {
+// The run's record of its recordings: in the plane's ops.json, else in run_index.json (empty: none kept).
+inline nlohmann::json resultRecords(const std::filesystem::path& results,const nlohmann::json& ops){
+    using nlohmann::json;
+    json records=ops.value("recording_index",json::array());
+    if(records.empty()&&ops.contains("run_id")){
+        std::ifstream in(ioPath(results/"run_index.json"));
+        if(in){const auto index=json::parse(in);const auto& runs=index.at("runs");
+            const auto id=ops.at("run_id").get<std::string>();
+            if(runs.contains(id))records=runs.at(id).value("recordings",json::array());}
+    }
+    return records;
+}
+// How the result's run took the pages of each of its recordings (Recording::pageOrder; empty: as before 2026-12-22,
+// also where the run kept no record).
+inline std::vector<std::string> resultPageOrders(const std::filesystem::path& results,const nlohmann::json& ops){
+    std::vector<std::string> v;
+    try{
+        for(const auto& r:resultRecords(results,ops))
+            v.push_back(r.contains("identity")?r.at("identity").value("page_order",std::string()):std::string());
+    }catch(const std::exception&){}
+    return v;
+}
 // The Planes by frame the result's run opened its recordings with (the run's record of them; 1: not split; 0: not
 // recorded). A run of the command line with --planes-by-frame leaves no choice beside the recording, and the choice
 // beside it can be changed after the run, so the recording opened again by itself would not be the run's.
 inline int resultPlanesByFrame(const std::filesystem::path& results,const nlohmann::json& ops){
     using nlohmann::json;
     try{
-        json records=ops.value("recording_index",json::array());
-        if(records.empty()&&ops.contains("run_id")){
-            std::ifstream in(ioPath(results/"run_index.json"));
-            if(in){const auto index=json::parse(in);const auto& runs=index.at("runs");
-                const auto id=ops.at("run_id").get<std::string>();
-                if(runs.contains(id))records=runs.at(id).value("recordings",json::array());}
-        }
+        const json records=resultRecords(results,ops);
         if(records.is_array()&&!records.empty()&&records.front().contains("identity"))
             return std::max(0,records.front().at("identity").value("frames_per_cycle",0));
     }catch(const std::exception&){}
@@ -35,18 +51,16 @@ inline bool resultRecordingMatches(const std::vector<Member>& members,const std:
     auto path=[](std::string s){std::replace(s.begin(),s.end(),'\\','/');return fs::u8path(s);};
     auto lower=[](std::string s){for(auto& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;};
     auto mismatch=[&](const std::string& detail){err="The recording opened is not the result's: "+detail;return false;};
-    json records=ops.value("recording_index",json::array()),calibration;
-    if(records.empty()&&ops.contains("run_id")){
-        std::ifstream in(ioPath(results/"run_index.json"));
-        if(in){const auto index=json::parse(in);const auto& runs=index.at("runs");
-            const auto id=ops.at("run_id").get<std::string>();
-            if(runs.contains(id))records=runs.at(id).value("recordings",json::array());}
-    }
+    json records=resultRecords(results,ops),calibration;
     fs::path calibrationFile;
     if(resolveResultArtifact(ops,results,"scan_calibration_file",calibrationFile)&&!calibrationFile.empty()){
         std::ifstream in(ioPath(calibrationFile));if(in)calibration=json::parse(in);
     }
     if(!records.empty()&&records.size()!=members.size())return mismatch("member count differs");
+    const auto orders=resultPageOrders(results,ops);
+    for(size_t k=0;k<members.size();++k)
+        if((k<orders.size()?orders[k]:std::string())!=members[k].r->pageOrder)
+            return err="The result was made with this recording's pages taken as other slices and frames: Run again",false;
     for(size_t k=0;k<members.size();++k){
         const auto actual=members[k].r->dataFiles();json expected=json::array();
         if(!records.empty()){

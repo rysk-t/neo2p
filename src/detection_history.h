@@ -27,6 +27,8 @@ bool historyMovie(const std::filesystem::path& file);
 bool snapshotDetection(const std::filesystem::path& output,nlohmann::json entry,
                        std::filesystem::path& saved,std::string& err,const HistoryTestHooks* hooks=nullptr);
 std::vector<DetectionHistory> detectionHistory(const std::filesystem::path& output,std::string& err);
+// Check a selected snapshot without restoring or changing any results.
+bool verifyDetectionHistory(const std::filesystem::path& output,const std::filesystem::path& entry,std::string& err);
 bool deleteDetectionHistory(const std::filesystem::path& output,const std::filesystem::path& entry,std::string& err);
 // Refuses incomplete snapshots. Saves all current results before replacing anything;
 // rollback restores the current files if installation fails. Movies are never touched.

@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 The `neo2p` package runs the neo2p command-line program from Python (Jupyter, analysis scripts) and reads its results, which are in suite2p's file formats. Its shape follows suite2p's API: `default_settings()`, one call for the whole pipeline, and functions for single stages.
 
-It needs the `neo2p` program (a release download or your own build) and `numpy`; Python 3.9 or later. The processing itself runs in the program, as on the command line: the same options give the same files.
+Use Python 3.9 or later with `numpy`. The native functions also need the `neo2p` program (a release download or your own build). They write the same files as the command line with the same options.
 
 More than this page:
 
@@ -18,13 +18,13 @@ More than this page:
 pip install ./python            # from this repository's folder; not on PyPI yet
 ```
 
-The program is looked for in this order: the `exe=` argument, the environment variable `NEO2P_EXE` (the program or its folder), the package's own `bin` folder (a wheel with the program inside, below), `PATH`. `neo2p.exe_version()` shows which version answers. On macOS, a downloaded program that was never opened is blocked; allow it once with `xattr -dr com.apple.quarantine FOLDER`.
+The program is looked for in this order: the `exe=` argument, the environment variable `NEO2P_EXE` (the program or its folder), the package's own `bin` folder (a wheel with the program inside, below), `PATH`. `neo2p.exe_version()` shows which version answers. On macOS, the released program is notarized from v0.9.7; a downloaded program of an earlier release that was never opened is blocked: allow it once with `xattr -dr com.apple.quarantine FOLDER`.
 
 ### A wheel with the program inside
 
 ```
-python tools/build_wheel.py dist/neo2p-v0.9.6-windows-x64.zip      # -> dist/neo2p-0.9.6-py3-none-win_amd64.whl
-pip install dist/neo2p-0.9.6-py3-none-win_amd64.whl
+python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7-py3-none-win_amd64.whl
+pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
 ```
 
 - `tools/build_wheel.py` makes a wheel from a download's zip (Windows or macOS), with that zip's `neo2p` program, `LICENSE` and `NOTICE.md` inside. After `pip install` of it nothing else has to be set up. `neo2p-view` is not in it.
@@ -101,7 +101,7 @@ settings, skipped = neo2p.settings_from_suite2p(settings, db)   # suite2p 1.x
 
 This fills in what has the same meaning in neo2p (`tau`, `fs`, `diameter`, rigid / nonrigid and the block size, `threshold_scaling`, `spatial_scale`, the high-pass, `denoise`, `nbins`, the limit of ROIs, a classifier in neo2p's `.json`) and sets the detector to `suite2p`. `skipped` names what was set but is not taken over, with the reason (`maxregshift`, a `.npy` classifier, a neuropil coefficient other than 0.7, `nplanes`, ...): read it before running. neo2p's `max_iterations` is the limit of ROIs (suite2p 1.x's `max_ROIs`), not suite2p's count of iterations. There is no `run_s2p`: suite2p's `db` describes files in ways neo2p does not use.
 
-## neoSoma CNN (Beta)
+## neoSoma CNN 1.0 Light
 
 ```python
 result = neo2p.run("rec.tif", "cnn-out", fs=30, detector="neosoma-cnn", cnn_device="auto", keep_binned=True)
@@ -110,17 +110,48 @@ print(plane.ops["cnn_backend"], plane.ops["cnn_model"])
 rois_cpu = plane.detect(cnn_device="cpu")
 ```
 
-Use a build that includes the beta detector. The model is embedded in the executable. The default `"auto"` tries an OpenCL GPU and repeats inference on CPU if necessary. `"cpu"` skips GPU discovery and `"gpu"` requires a working GPU. Check `plane.ops.get("cnn_fallback")` for the reason a run fell back to CPU.
+The default neoSoma detector (`"neosoma"`) uses no CNN. Select `"neosoma-cnn"` to use neoSoma CNN 1.0 Light, which is embedded in the executable. The default `"auto"` tries an OpenCL GPU and repeats inference on CPU if necessary. `"cpu"` skips GPU discovery and `"gpu"` requires a working GPU. Check `plane.ops.get("cnn_fallback")` for the reason a run fell back to CPU.
 
-The CNN uses about one second per bin by default and needs at least two bins. It ranks and selects somata within each plane. With the default classifier setting, the primary ROIs start as cells with unknown probability. `min_size` or an explicit compatible classifier can change those labels. `cnn_score` records the relative ranking score. The CNN has fixed thresholds and does not support `optimize=True`.
+The model uses about one second per bin by default and needs at least two bins. It ranks and selects somata within each plane. With the default classifier setting, the primary ROIs start as cells with unknown probability. `min_size` or an explicit compatible classifier can change those labels. `cnn_score` records the relative ranking score. It has fixed thresholds and does not support `optimize=True`.
 
-Both neoSoma detectors search ±15% around their reference diameter by default. Regular neoSoma uses `diameter`. CNN uses the scale it learned and maps the additional masks back to the original image. Pass `soma_multiscale=False` to search only at the reference scale. `plane.detect()` replays the saved choice and uses one scale for older runs.
+By default, neoSoma and neoSoma CNN 1.0 Light search ±15% around their reference diameter. The reference is `diameter` for neoSoma and the training scale for neoSoma CNN 1.0 Light. Additional masks are mapped back to the original image. Pass `soma_multiscale=False` to search only at the reference scale. `plane.detect()` replays the saved choice and uses one scale for older runs.
 
 To find the added rows, use `[i for i, r in enumerate(plane.stat) if r.get("soma_diameter_offset_pct")]`. Their offset (-15 or 15) denotes the search setting. After extraction they start with label 0, even if their review score is high. Keep `stat.json` when re-extracting. `stat.npy` lacks this field. The primary rows keep their original masks and neuropil.
 
-By default, neoSoma and neoSoma CNN refine near-circular masks with Magic wand (smoothness 0.25) before extraction. To keep the original masks, pass `soma_wand=False` for neoSoma or `cnn_wand=False` for neoSoma CNN. `plane.detect()` follows the saved setting and leaves masks unrefined for runs made before this option was available.
+By default, neoSoma and neoSoma CNN 1.0 Light refine near-circular masks with Magic wand (smoothness 0.25) before extraction. To keep the original masks, pass `soma_wand=False` for neoSoma or `cnn_wand=False` for neoSoma CNN 1.0 Light. `plane.detect()` follows the saved setting and leaves masks unrefined for runs made before this option was available.
 
-For neoSoma CNN, to retain additional primary candidates and score them after extraction, set `classifier="builtin:neosoma-cnn"`. This classifier is off by default. The classifier combines `cnn_score`, mask shape and fluorescence traces. `plane.iscell[:, 1]` holds its relative score. Candidates below 0.30 remain available with a label of 0. For separate steps use `neo2p.detect(..., detector="neosoma-cnn", cnn_extra_candidates=True)`, then pass those ROIs or their `stat.json` to `neo2p.extract(..., classifier="builtin:neosoma-cnn")`.
+To retain additional primary candidates from neoSoma CNN 1.0 Light and score them after extraction, set `classifier="builtin:neosoma-cnn"`. This classifier is off by default. The classifier combines `cnn_score`, mask shape and fluorescence traces. `plane.iscell[:, 1]` holds its relative score. Candidates below 0.30 remain available with a label of 0. For separate steps use `neo2p.detect(..., detector="neosoma-cnn", cnn_extra_candidates=True)`, then pass those ROIs or their `stat.json` to `neo2p.extract(..., classifier="builtin:neosoma-cnn")`.
+
+## neoSoma CNN 1.0 Max
+
+**Native execution** uses the weights built into the executable for the fixed 32-input, 64-channel, eight-block network. An external `.n2pm` file can replace them. `max_model="max-1.0n"` or `"max-1.1ribo-beta"` (experimental) chooses another built-in model, native only: see [Max 1.0N and Max 1.1ribo-beta](../docs/neosoma-max-models.md) for what has been measured and what has not. See [conversion, GUI and CLI instructions](../docs/neosoma-max.md). Calling the executable from Python requires neither PyTorch nor SciPy.
+
+```python
+import neo2p
+
+result = neo2p.run("rec.tif", "max-out", fs=30, detector="neosoma-residual-cnn",
+                   keep_binned=True)
+again = result.planes[0].detect()
+stat = neo2p.detect("seconds.npy", "max-detect", detector="neosoma-residual-cnn",
+                    cnn_diagnostics=True)
+for roi in stat:
+    print(roi["residual_center"], roi["residual_score"])
+```
+
+`run()` builds one-second bins from the recording and runs the executable. `plane.detect()` reuses the saved bins and checks the SHA-256 of the weights that the run used. To use other weights, pass a converted file as `cnn_weights="models/external.n2pm"`, to standalone `detect()` together with `cnn_backend="native"`. With `plane.detect()` it overrides the saved path, for example after moving the file. CPU is the default. `cnn_device="gpu"` requires an OpenCL GPU for the encoder. `"auto"` records the reason for a failure and retries on CPU.
+
+**PyTorch comparison** remains the default for standalone Max `detect()` with `cnn_weights` when you omit `cnn_backend`. It always needs `cnn_weights`, also with `cnn_backend="torch"`, because the built-in weights are in the executable. Install the extra with `pip install "./python[residual-cnn]"` and supply only a trusted state dict. CPU is the default. `cnn_device="cuda"` requires CUDA-enabled PyTorch and native bfloat16 support and fails if unavailable.
+
+For cells much smaller than 12 px, as in coarse imaging, or much larger, pass their diameter with `cnn_match_diameter=True`, for example `neo2p.run(..., diameter=8, cnn_match_diameter=True)`. It is off by default and works with `run()`, `plane.detect()` and both backends of `detect()`. `cnn_match` in `ops.json` or `detect.json` records the factor. The PyTorch comparison holds the resampled bins as a whole and refuses more than 2 GiB of them. Use the native backend for longer recordings. See [Match the diameter](../docs/neosoma-max.md#match-the-diameter-coarse-imaging).
+
+```python
+stat = neo2p.detect("seconds.npy", "reference-out", detector="neosoma-residual-cnn",
+                    cnn_weights="models/external.pt", threads=2)
+```
+
+Use a finite float32 array or `.npy` of one-second averages in time, row, column order, at least 32 × 96 × 96. The logarithmic features require a time average above −1 at every pixel. The standard grid uses eight views and a two-pixel stride. Each ROI has its predicted centre in full-image (row, column) coordinates, its centre probability and the usual `ypix`, `xpix`, `lam` for `neo2p.extract()`. The mask probabilities within each ROI are normalized to sum to one in `lam`. Keep the detection's `stat.json` to retain the residual fields. The `builtin:neosoma-cnn` trace classifier requires `cnn_score` from neoSoma CNN 1.0 Light.
+
+`detect.json` records the model, weights SHA-256, crop, grid, thresholds and backend. With `out` and `cnn_diagnostics=True`, native detection saves the features and intermediate arrays as individual `.npy` files. PyTorch writes `features.npy`, `stages.npz` and `standard.npz`. Different arithmetic can move scores and boundary pixels.
 
 ## Single stages
 
@@ -131,7 +162,7 @@ plane = neo2p.extract(stat, movie, fs=30, tau=1.0,                    # neo2p --
 plane.F, plane.spks, plane.iscell
 ```
 
-- `detect` takes an array or a float32 `.npy` (the binned movie `run(..., keep_binned=True)` keeps as `plane<k>/binned.npy`) and returns the ROIs as `plane.stat` has them. Its options: `detector` (`neosoma`, `neosoma-cnn` or `suite2p`), `cnn_device`, `cnn_wand`, `cnn_extra_candidates`, `diameter`, `spatial_scale`, `threshold`, `max_iterations`, `soma_threshold`, `soma_tau_bins`, `soma_polarity`, `soma_wand`, `threads`, and `image=(Ly, Lx)`, `crop=(y0, x0)` for a movie cropped from a larger image.
+- `detect` takes an array or a float32 `.npy` (the binned movie `run(..., keep_binned=True)` keeps as `plane<k>/binned.npy`) and returns the ROIs as `plane.stat` has them. Its native options include `detector` (`neosoma`, `neosoma-cnn`, `neosoma-residual-cnn`, `suite2p`, `cellpose-sam`, `max-cellpose-sam` or `suite2p-cellpose-sam`, with `cellpose_image`, `cellpose_model` and `cellpose_download` as in `run`), `cnn_device`, `cnn_wand`, `cnn_match_diameter`, `cnn_extra_candidates`, `diameter`, `spatial_scale`, `threshold`, `max_iterations`, `soma_threshold`, `soma_tau_bins`, `soma_polarity`, `soma_wand`, `threads`, and `image=(Ly, Lx)`, `crop=(y0, x0)` for a movie cropped from a larger image.
 - `extract` takes ROIs (from `detect`, a `Plane`, your own dicts with `ypix`, `xpix`, `lam`, or a `stat.json`) and a registered movie: an array, a `.npy` (int16 or float32) or a raw int16 file such as `plane<k>/data.bin` (`plane.movie()` maps it). An array is written to a temporary file first, so give a file for a large movie. Over a run's `data.bin` or `mov.npy` the ROIs near the frame's edge get another `Fneu` than the run's: see `plane.extract` below. `extract` writes `iscell` when a classifier or extra diameter candidates are present.
 - An int16 array is written as int16 for `extract`; any other dtype as float32.
 - Both keep their files when `out=FOLDER` is given; otherwise `extract` reads them at once (`plane.path` is `None`).
@@ -154,7 +185,7 @@ traces = plane.extract(changed)                         # traces for the new ROI
 
 `neo2p.detect("out/plane0/binned.npy")` processes the whole movie with default settings. `plane.detect()` uses `binned.npy` and `ops.json` from the same run to repeat its crop for motion and margins, detector and settings, including neoSoma's decay time in bins. It returns ROI coordinates in the full image and leaves `plane.stat` and the files on disk unchanged.
 
-All three detectors accept `diameter`, `max_iterations` and `threads`. Both neoSoma detectors accept `soma_multiscale`. You can also change `soma_threshold`, `soma_tau_bins`, `soma_polarity` and `soma_wand` for neoSoma, `cnn_device`, `cnn_wand` and `cnn_extra_candidates` for neoSoma CNN, or `threshold` and `spatial_scale` for Suite2p. Settings that the standalone `--detect` cannot reproduce, such as PCA denoising or a nonrectangular detection area, raise `ValueError`.
+Max uses the settings above and accepts `cnn_match_diameter` with `diameter`. The three other native detectors accept `diameter`, `max_iterations` and `threads`. neoSoma and neoSoma CNN 1.0 Light accept `soma_multiscale`. You can also change `soma_threshold`, `soma_tau_bins`, `soma_polarity` and `soma_wand` for neoSoma, `cnn_device`, `cnn_wand`, `cnn_match_diameter` and `cnn_extra_candidates` for neoSoma CNN 1.0 Light, or `threshold` and `spatial_scale` for Suite2p. Settings that the standalone `--detect` cannot reproduce, such as PCA denoising or a nonrectangular detection area, raise `ValueError`.
 
 ## Reading a recording
 
@@ -291,5 +322,7 @@ Changing the results (cell labels, removing ROIs), putting back an earlier entry
 ```
 python -m unittest discover -s python/tests            # with NEO2P_EXE set, the tests against the program run too
 ```
+
+The neoSoma CNN 1.0 Max tests generate their own inputs and weights. Set `NEO2P_EXE` for native tests. Set `NEO2P_TEST_OPENCL=1` to test the native encoder on a compatible GPU, or `NEO2P_TEST_NO_OPENCL=1` to test explicit GPU errors and automatic fallback in a build configured with `NEO2P_ENABLE_OPENCL=OFF`. Installing the `residual-cnn` extra also enables PyTorch tests. Its small CUDA test requires `NEO2P_TEST_CUDA=1` on a compatible GPU.
 
 One test compares the options `python/neo2p/settings.py` knows with those `src/commands.cpp` parses: it fails when an option is added to the program and not here. Another compares the pages in `python/docs/` with the package (every setting and every public name is there, the examples name what exists) and runs `python/examples/tutorial.py`. `docs/api.md` is written by `python tools/python_api_reference.py`.

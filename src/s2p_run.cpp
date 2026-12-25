@@ -33,6 +33,8 @@
 #include "export_file.h"
 #include "lccd.h"
 #include "cnn/project.h"
+#include "cnn/residual.h"
+#include "cellpose/detector.h"
 #include "motion_correct.h"
 #include "pipeline.h"
 #include "linalg.h"
@@ -119,6 +121,8 @@ private:
     std::mutex mu_;
 };
 
+using neo2p::run_detail::BinnedSwap;
+using neo2p::run_detail::ownRunFile;
 using neo2p::run_detail::RunFolders;
 
 }  // namespace
@@ -165,7 +169,7 @@ static void applyPreset(RunOptions& o, int& xbin, const neo2p::PresetSettings& p
     o.tau = p.tau, o.fs = 0, o.nbinned = p.nbins, o.binSize = 0;
     o.detect = p.detect;
     o.denoise = p.denoise, o.denoiseBlock = p.denoiseBlock;
-    std::copy(std::begin(p.margin), std::end(p.margin), std::begin(o.margin));
+    std::copy(std::begin(p.margin), std::end(p.margin), std::begin(o.margin)), o.marginAuto = false;
     o.extract = p.extract;
 }
 
@@ -178,11 +182,11 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     const auto outDir=neo2p::ioPath(output,48);
     RunOptions o = given;  // (its detection's settings changed by Auto-optimize when asked)
     out.clear();
-    if (o.optimizePlane >= 0 && o.detect.method == neo2p::DetectMethod::NeoSomaCnn)
-        return err = neo2p::cnnOptimizeError, false;
+    if (o.optimizePlane >= 0 && neo2p::fixedDetection(o.detect.method))
+        return err = neo2p::cnnOptimizeError(o.detect.method), false;
     o.detect.cnnExtraCandidates = o.classifier == neo2p::kCnnClassifier;
     if (o.detect.cnnExtraCandidates && o.detect.method != neo2p::DetectMethod::NeoSomaCnn)
-        return err = "Select the neoSoma CNN detector to use its classifier", false;
+        return err = "Select the neoSoma CNN 1.0 Light detector to use its classifier", false;
     if (o.classifier == neo2p::kSomaClassifier && o.detect.method != neo2p::DetectMethod::NeoSoma)
         return err = "Select the neoSoma detector to use its classifier", false;
     if(!neo2p::validatePreprocessing(o.preprocessing,o.denoise,err))return false;
@@ -192,9 +196,10 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // branches; do not register or scan-correct a pre-registered Source.
         neo2p::RunOptions p;p.preprocessing=o.preprocessing;p.planes=o.planes;
         if(progress)p.deepCadProgress=[progress](const std::string& s){progress->recordDeepCad(s);};
-        p.xbin=src.xbin;p.fs=o.fs>0?o.fs:src.fs;p.tau=o.tau;p.nbins=o.nbinned;p.binSize=o.binSize;
+        p.xbin=src.xbin;p.fs=o.fs>0?o.fs:src.fsFrom.rfind("ScanImage",0)==0?0:src.fs;  // (0: the run takes the TIFF's own and says so)
+        p.tau=o.tau;p.nbins=o.nbinned;p.binSize=o.binSize;
         p.keepBinned=o.keepBinned;p.dataBin=o.writeBin;p.denoise=o.denoise;p.denoiseBlock=o.denoiseBlock;
-        std::copy_n(o.margin,4,p.margin);p.detectArea=o.detectArea;p.detect=o.detect;p.extract=o.extract;p.classifier=o.classifier;
+        std::copy_n(o.margin,4,p.margin);p.marginAuto=o.marginAuto;p.detectArea=o.detectArea;p.detect=o.detect;p.extract=o.extract;p.classifier=o.classifier;
         p.binningTestHooks=o.binningTestHooks;
         p.minDiameterUm=o.minDiameterUm;p.threads=o.threads;p.mc=o.rawMotionOptions;p.interpolation=o.rawInterpolation;
         p.optimize=o.optimizePlane>=0&&o.optimized;p.optimizePlane=o.optimizePlane;p.optimized=o.optimized;
@@ -210,6 +215,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         std::sort(chosen.begin(),chosen.end());chosen.erase(std::unique(chosen.begin(),chosen.end()),chosen.end());
         for(int k:chosen)if(k<0||k>=planeCount)return err="invalid raw plane",false;
         if(!neo2p::checkRunOutput(outDir,chosen,err,o.preprocessing.noisePairs>0))return false;
+        if (!neo2p::cnn::residual::safeForRun(o.detect, outDir, chosen, err)) return false;
         // Capture current ops before RunFolders moves them aside. The
         // artifact lifetime also encloses rollback (including Cancel).
         neo2p::RunArtifacts artifacts(outDir);
@@ -220,6 +226,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // The report's length with each stage: the window puts the lines a stage wrote under it (the callback runs
         // on this thread, the only one writing the report)
         if(progress)p.stage=[progress,&report](const std::string& s,int n,int initial){progress->set(s,n,initial,report.size());};
+        p.traces=progress?&progress->traces:nullptr;
         json history;
         if(!neo2p::runPipeline(*src.rawMembers,p,outDir,result,report,err,cancel,progress?&progress->done:nullptr,&artifacts,&history))return false;
         for(const auto& r:result){PlaneResult q;q.plane=r.plane;q.dir=outDir/fs::u8path("plane"+std::to_string(r.plane));q.rois=r.rois;q.cells=r.cells;out.push_back(q);}
@@ -245,12 +252,27 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         if (k < 0 || k >= int(src.planes.size())) return err = fmt("Plane %d does not exist", k), false;
     if (which.empty()) return err = "No planes", false;
     if(!neo2p::checkRunOutput(outDir,which,err))return false;
+    if (!neo2p::cnn::residual::safeForRun(o.detect, outDir, which, err)) return false;
     const double fs = o.fs > 0 ? o.fs : src.fs;
+    if (const std::string note = neo2p::frameRateNote(o.fs, src.fs, src.fsFrom); !note.empty()) report += "warning: " + note + "\n";
     if (!(fs > 0)) return err = "Frame rate (fs) unknown from recording: please enter it", false;
     const int bin = neo2p::detectionBinSize(o.detect.method, T, o.nbinned, o.tau, fs, o.binSize);
     const int nb = neo2p::binCount(T, o.nbinned, bin);
-    if (o.detect.method == neo2p::DetectMethod::NeoSomaCnn && nb < 2)
-        return err = "neoSoma CNN requires at least two time bins. Check frames per bin and nbins.", false;
+    if (!neo2p::validateCnnBins(o.detect.method, T, o.nbinned, o.tau, fs, o.binSize, err)) return false;
+    for (int k : which) {  // (the motion, if any, is known: src.planes have its crop)
+        const auto margins = neo2p::detectMargins(src.planes[size_t(k)], o.marginAuto, o.margin, W, H, src.xbin);
+        report += neo2p::marginsLine(src.planes[size_t(k)], o.marginAuto, margins);
+        if (!neo2p::checkDetectRegion(H, W, margins.data(), o.detectArea, o.detect.method, err))
+            return err = src.planes[size_t(k)].name + ": " + err + (o.marginAuto ? " (margins from the motion correction: check it, or give the margins by hand)" : ""), false;
+    }
+    if (neo2p::usesMax(o.detect.method) &&
+        !neo2p::cnn::residual::prepare(o.detect, err)) return false;
+    // Cellpose-SAM's model: on the PC, or downloaded when the window has asked (cellposeDownload).
+    if (neo2p::usesCellpose(o.detect.method)) {
+        if (!neo2p::cellpose::prepare(o.detect, o.detect.cellposeDownload, err, [&](std::uint64_t done, std::uint64_t total) {
+                if (progress) progress->set(fmt("Cellpose-SAM model: %.0f / %.0f MB", done / 1e6, total / 1e6), 1, 0, report.size());
+            }, &cancel, [&](const std::string& text) { report += text + "\n"; })) return false;
+    }
     if (o.detect.method == neo2p::DetectMethod::NeoSoma) o.detect.somaTauBins = o.tau * fs / bin;
     const size_t px = size_t(W) * size_t(H);
     const int P = int(which.size());
@@ -319,7 +341,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     // folder of the local temporary directory, read back once and removed (2026-11-22: the output folder is
     // the recording's by default, often on a NAS, and reading 431 MB back from there took the detection from 2.5 to 6.2 s
     // a plane), or in the plane's folder as before when the temporary directory has not the room. Whatever is left of
-    // them goes when this goes (after the writers below, made later, have closed them).
+    // them goes when this goes (after the writers below, made later, have closed them). In a plane's folder they have a name
+    // of this run's own until its ops are written (BinnedSwap): the folder can be the earlier result's (RunFolders).
     struct TempBins {
         fs::path dir;
         std::vector<fs::path> files;
@@ -343,19 +366,18 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
     if (!o.keepBinned) {
         std::error_code te;
         const fs::path base = neo2p::core::localcache::tempDir(te);  // the local cache's _temp, else TEMP 
-        const fs::space_info room = te ? fs::space_info{} : neo2p::diskSpace(base, te);
+        fs::space_info room = te ? fs::space_info{} : neo2p::diskSpace(base, te);
+        if (o.binningTestHooks) room.available = std::min<uintmax_t>(room.available, o.binningTestHooks->tempBytes);
         if (!te && room.available >= binnedBytes + (uint64_t(256) << 20)) {
             temp.dir=neo2p::createRunScratch(base,"neo2p-binned-",64,te);
         }
     }
     std::vector<fs::path> dirs(static_cast<size_t>(P));
     std::vector<NpyWriter> bw(static_cast<size_t>(P));
-    const auto binnedFile = [&](int k) {
-        return neo2p::ioPath(temp.dir.empty() ? dirs[size_t(k)] / L"binned.npy" : temp.dir / fs::u8path(fmt("plane%d_binned.npy", which[size_t(k)])));
-    };
+    std::vector<fs::path> made(static_cast<size_t>(P));  // each plane's bins
     if(!temp.dir.empty()){
         for(int k=0;k<P;++k){
-            const auto f=binnedFile(k);temp.files.push_back(f);
+            const auto f=made[size_t(k)]=neo2p::ioPath(temp.dir/fs::u8path(fmt("plane%d_binned.npy",which[size_t(k)])));temp.files.push_back(f);
             if(!bw[size_t(k)].open(f,"<f4",{nb,H,W})){
                 for(auto& w:bw)w.close();
                 std::error_code rm;neo2p::removeRunTree(temp.dir,rm);
@@ -372,6 +394,11 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         return err = fmt("Insufficient disk space: %s needs %.1f GB (%.1f GB free)", outDir.u8string().c_str(), need / 1e9, space.available / 1e9), false;
     for (int q = 0; q < P; ++q)
         if (!folders.plane(which[size_t(q)], dirs[size_t(q)])) return false;
+    for (const fs::path& dir : dirs) {  // an earlier binned.npy that cannot give way when its plane is done: said before the pass
+        neo2p::RunEntry earlier;
+        if (!neo2p::inspectRunEntry(dir / L"binned.npy", earlier, err)) return false;
+        if ((o.keepBinned || earlier == neo2p::RunEntry::File) && !neo2p::checkRunFileReplaceable(dir / L"binned.npy", err)) return false;
+    }
     // suite2p's registered binary, a plane each (writeBin): each frame at its place as it is read (the bins are read in
     // parallel), the file cut to T frames at the end. Written as data.bin.new and put in place as data.bin only when its
     // plane's ops are written (an earlier run's data.bin stays with its ops until then); a
@@ -424,16 +451,17 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         neo2p::binningMemoryBudget(o.binningTestHooks?o.binningTestHooks->availableBytes:UINT64_MAX));
     if(!nw)return err="Invalid binning scratch dimensions",false;
     if(o.binningTestHooks){o.binningTestHooks->slotBytes=slotBytes;o.binningTestHooks->slots=nw;o.binningTestHooks->ringSize=nw;}
-    for (int k = 0; k < P; ++k) {
-        if (!temp.dir.empty()) {
-            neo2p::removeRunEntry(dirs[size_t(k)] / L"binned.npy", ec);  // an earlier run's (keepBinned) not left beside new results
-        } else if (!bw[size_t(k)].open(binnedFile(k), "<f4", {nb, H, W})) return err = "Cannot write: " + binnedFile(k).u8string(), false;
+    for (int k = 0; k < P && temp.dir.empty(); ++k) {
+        const fs::path& f = made[size_t(k)] = ownRunFile(dirs[size_t(k)], "binned");
+        temp.files.push_back(f);
+        if (!bw[size_t(k)].open(f, "<f4", {nb, H, W})) return err = "Cannot write: " + f.u8string(), false;
     }
     std::vector<std::vector<double>> sum(size_t(P), std::vector<double>(px, 0.0));
     std::vector<std::vector<double>> sq(size_t(P), std::vector<double>(px, 0.0));  // the sum of squares (the Std image)
     std::vector<std::vector<float>> mx(size_t(P), std::vector<float>(px, -std::numeric_limits<float>::infinity()));
     std::vector<std::vector<float>> mn(size_t(P), std::vector<float>(px, std::numeric_limits<float>::infinity()));  // (minImg: Max - Min, )
     std::vector<int> used(size_t(P), 0);
+    std::vector<neo2p::MissingBins> missing(static_cast<size_t>(P));  // (neoSoma CNN 1.0 Max)
     std::vector<uint8_t> somaFrameRead;
     if (o.detect.method == neo2p::DetectMethod::NeoSoma && !filtered) somaFrameRead.resize(size_t(nb) * bin);
     std::vector<std::vector<float>> chunk(size_t(nw) * size_t(P), std::vector<float>(px));  // [slot * P + k]: a bin's mean
@@ -524,7 +552,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                 const int c=cn[at];
                 float* m = chunk[size_t(slot) * P + k].data();
                 const auto& counts = binInvalid[size_t(slot) * P + k];
-                const bool cnnBins = o.detect.method == neo2p::DetectMethod::NeoSomaCnn;
+                const bool cnnBins = neo2p::usesCnn(o.detect.method);
                 if (cnnBins && !detectOnly) neo2p::cnn::binMean(m, px, c, counts.empty() ? nullptr : counts.data());
                 else for (size_t i = 0; i < px; ++i) {
                     const int valid = c - (counts.empty() ? 0 : counts[i]);
@@ -543,7 +571,8 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                 const auto& d=detectOnly?detectChunk[size_t(slot)*P+k]:m;
                 if(rawNoiseGuard&&!rawNoise[size_t(k)].add((detectOnly?m:rawChunk[size_t(slot)*P+k]).data()))
                     return err="Cannot accumulate raw detection noise",false;
-                if (!bw[size_t(k)].write(d.data(), px * 4)) return err = "Cannot write: " + binnedFile(k).u8string(), false;
+                if (neo2p::usesMax(o.detect.method)) missing[size_t(k)].add(d.data(), px);
+                if (!bw[size_t(k)].write(d.data(), px * 4)) return err = "Cannot write: " + made[size_t(k)].u8string(), false;
                 const double* s = csum[size_t(slot) * P + k].data();
                 double* a = sum[size_t(k)].data();
                 float* x = mx[size_t(k)].data();
@@ -601,15 +630,15 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         for (int q = 0; q < P; ++q)
             if (which[size_t(q)] == o.optimizePlane) qo = q;
         const PlaneSpec& ps = src.planes[size_t(which[size_t(qo)])];
-        const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, W / 4);
-        neo2p::DetectRegion region;  // (with an area: its bounding box inside the crop and the margins, and its mask)
-        if (!neo2p::detectRegion(H, W, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+        const auto margins = neo2p::detectMargins(ps, o.marginAuto, o.margin, W, H, src.xbin);
+        neo2p::DetectRegion region;  // (with an area: its bounding box inside the margins, and its mask)
+        if (!neo2p::detectRegion(H, W, 0, 0, margins.data(), o.detectArea, region, err)) return err = ps.name + ": " + err, false;
         const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
         const int Lyc = y1 - y0, Lxc = x1 - x0;
         std::vector<float> cm;
         std::vector<int64_t> sh;
-        if (!readNpyAs(binnedFile(qo), "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != W)
-            return err = "Cannot read: " + binnedFile(qo).u8string(), false;
+        if (!readNpyAs(made[size_t(qo)], "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != W)
+            return err = "Cannot read: " + made[size_t(qo)].u8string(), false;
         for (int b = 0; b < nb; ++b)
             for (int y = 0; y < Lyc; ++y)
                 std::memmove(&cm[(size_t(b) * Lyc + size_t(y)) * Lxc], &cm[(size_t(b) * H + size_t(y + y0)) * W + size_t(x0)], size_t(Lxc) * 4);
@@ -623,6 +652,20 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         report += fmt("Auto-optimize on plane%d\n", which[size_t(qo)]) + optimizeReport(found);
         applyOptimizeResult(found, o.detect, o.denoise);
     }
+
+    // The detection's region of the q-th plane (yrange / xrange): the image less the margins (detectMargins), with an area
+    // its bounding box inside that and its mask; for neoSoma CNN 1.0 Max where enough bins have a value.
+    const auto planeRegion = [&](int q, const std::array<int, 4>& margins, neo2p::DetectRegion& region, neo2p::MaxRegionUse& use) {
+        if (neo2p::detectRegion(H, W, 0, 0, margins.data(), o.detectArea, region, err) &&
+            (!neo2p::usesMax(o.detect.method) || neo2p::maxDetectRegion(missing[size_t(q)], H, W, o.detect, region, use, err))) return true;
+        return err = src.planes[size_t(which[size_t(q)])].name + ": " + err, false;
+    };
+    if (neo2p::usesMax(o.detect.method))  // every plane's looked at before the first is detected
+        for (int q = 0; q < P; ++q) {
+            neo2p::DetectRegion region;
+            neo2p::MaxRegionUse use;
+            if (!planeRegion(q, neo2p::detectMargins(src.planes[size_t(which[size_t(q)])], o.marginAuto, o.margin, W, H, src.xbin), region, use)) return false;
+        }
 
     // Each plane: the detection on its bins (cropped), then the traces (the recording read again for it), OASIS, the classifier.
     for (int q = 0; q < P && !cancel; ++q) {
@@ -652,24 +695,28 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             return err = "Cannot write: " + dir.u8string(), false;
         if (progress) progress->set(fmt("Detect: %s", ps.name.c_str()), 1, 0, report.size());
         const auto t1 = Clock::now();
-        // The detection's region: the motion crop (the largest rigid shift either way, as suite2p) and the margins asked
-        // for (yrange / xrange), the larger of the two at each side.
-        const int ycut = std::min(ps.ycut, H / 4), xcut = std::min(ps.xcut, W / 4);
-        neo2p::DetectRegion region;  // (with an area: its bounding box inside the crop and the margins, and its mask)
-        if (!neo2p::detectRegion(H, W, ycut, xcut, o.margin, o.detectArea, region, err)) return err = ps.name + ": " + err, false;
+        const auto margins = neo2p::detectMargins(ps, o.marginAuto, o.margin, W, H, src.xbin);
+        neo2p::DetectRegion region;
+        neo2p::MaxRegionUse maxUse;
+        if (!planeRegion(q, margins, region, maxUse)) return false;
+        if (maxUse.missing) report += neo2p::maxRegionLine(ps.name, maxUse);
         const int y0 = region.y0, y1 = region.y1, x0 = region.x0, x1 = region.x1;
         const int Lyc = y1 - y0, Lxc = x1 - x0;
         std::vector<float> cm;
         std::vector<int64_t> sh;
-        if (!readNpyAs(binnedFile(q), "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != W)
-            return err = "Cannot read: " + binnedFile(q).u8string(), false;
+        if (!readNpyAs(made[size_t(q)], "<f4", sh, cm) || sh.size() != 3 || sh[0] != nb || sh[1] != H || sh[2] != W)
+            return err = "Cannot read: " + made[size_t(q)].u8string(), false;
         for (int b = 0; b < nb; ++b)
             for (int y = 0; y < Lyc; ++y)
                 std::memmove(&cm[(size_t(b) * Lyc + size_t(y)) * Lxc], &cm[(size_t(b) * H + size_t(y + y0)) * W + size_t(x0)], size_t(Lxc) * 4);
         cm.resize(size_t(nb) * size_t(Lyc) * size_t(Lxc));
-        if (o.detect.method != neo2p::DetectMethod::NeoSoma && o.detect.method != neo2p::DetectMethod::NeoSomaCnn)
+        // Cellpose-SAM's images from the bins as they were read, whatever is done to them for the other detector.
+        std::shared_ptr<const neo2p::cellpose::Projections> cellposeKept;
+        if (neo2p::usesCellpose(o.detect.method)) cellposeKept = neo2p::cellpose::keep(cm, nb, Lyc, Lxc, o.threads);
+        if (o.detect.method != neo2p::DetectMethod::NeoSoma && !neo2p::usesCnn(o.detect.method))
             neo2p::fillNonFiniteBins(cm, nb, Lyc, Lxc);
-        if (!o.keepBinned) neo2p::removeRunEntry(binnedFile(q), ec);
+        if (maxUse.missing) neo2p::interpolateMissingBins(cm, nb, Lyc, Lxc);
+        if (!o.keepBinned) neo2p::removeRunEntry(made[size_t(q)], ec);
         const bool appliedDenoise = o.denoise && neo2p::usesSuite2p(o.detect.method);
         neo2p::LccdBlocks originalBlocks;
         if (appliedDenoise) {
@@ -681,6 +728,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         DetectOptions dop = o.detect;
         dop.threads = o.threads;
         dop.area = region.mask;
+        dop.cellposeProjections = cellposeKept;
         if (!o.detectArea.empty()) report += fmt("%s: detection area %.1f%% of the image, rows %d .. %d, columns %d .. %d\n", ps.name.c_str(), 100 * region.fraction, y0, y1, x0, x1);
         DetectOutput det;
         std::vector<float> rawSd;
@@ -693,7 +741,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         }
         const auto* blocks = originalBlocks.maps.empty() ? nullptr : &originalBlocks;
         if (!neo2p::detectWithMethod(cm, nb, Lyc, Lxc, y0, x0, H, W, dop, det, err,&cancel,blocks,rawSd.empty()?nullptr:&rawSd)) return err = ps.name + ": " + err, false;
-        if(det.limitReached){const auto warning=ps.name+": "+neo2p::detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);report+=warning+"\n";std::cerr<<warning<<std::endl;}
+        if(det.limitReached){const auto warning=ps.name+": "+neo2p::detectionLimitWarning(dop,det);report+=warning+"\n";std::cerr<<warning<<std::endl;}
         if(!rawSd.empty())report+=fmt("%s: raw detection noise floor %.3f, activity threshold %.2f\n",ps.name.c_str(),det.noiseFloorRatioUsed,det.activityThreshold);
         cm.clear(), cm.shrink_to_fit();
         std::vector<RoiStat> stat = std::move(det.stat);
@@ -705,7 +753,6 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         const std::vector<int> one = {k};
         auto frame = [&](int t, float* buf) {
             if (cancel) return false;  // (the rest of the frames not read: cellsAndSave then says Canceled)
-            if (progress) ++progress->done;
             if(!filt.extract())return (!filtered||!src.acquired||src.acquired(t,k))&&src.read(t,one,{buf},{},true)&&(!filtered||!src.acquired||src.acquired(t,k));
             if(!signal(t,k,buf))return false;
             std::vector<float> scratch(px);std::vector<uint64_t> bits;
@@ -717,7 +764,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         std::string line;
         const auto t2 = Clock::now();
         shapeStats(stat, src.umPerPxY, src.umPerPxX, true);  // roughness, solidity into stat 
-        if (!stat.empty() && !cellsAndSave(stat, H, W, T, frame, eo, o.classifier, dir, co, line, err, &cancel))
+        if (!stat.empty() && !cellsAndSave(stat, H, W, T, frame, eo, o.classifier, dir, co, line, err, &cancel, {}, progress ? &progress->traces : nullptr))
             return cancel ? (err = "Canceled", false) : (err = ps.name + ": " + err, false);
         if (stat.empty()) {  // the files still there (empty), so the window opens the plane
             for (const wchar_t* f : {L"F.npy", L"Fneu.npy", L"spks.npy"}) writeNpy(dir / f, "<f4", {0, T}, std::vector<float>());
@@ -746,6 +793,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                           {"Ly", H},
                           {"nframes", T},
                           {"fs", fs},
+                          {"fs_from", o.fs > 0 ? "given" : src.fsFrom},
                           {"tau", o.tau},
                           {"bin", bin},
                           {"nbinned", nb},
@@ -775,11 +823,14 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             ops["motion_warning"]=motionWarnings[size_t(k)];
         }
         ops["detection_limit_reached"]=det.limitReached;
-        if (dop.method == neo2p::DetectMethod::NeoSomaCnn) neo2p::addCnnMetadata(ops, dop, det);
+        if (neo2p::usesCnn(dop.method)) neo2p::addCnnMetadata(ops, dop, det);
+        if (neo2p::usesCellpose(dop.method)) neo2p::addCellposeMetadata(ops, dop, det);
         if (dop.method == neo2p::DetectMethod::NeoSoma) neo2p::addSomaMetadata(ops, dop, det, somaFrameRead);
         ops["detect_region"]={y0,y1,x0,x1};
+        ops["margins"]=neo2p::marginsJson(ps,o.marginAuto,o.margin,margins);
+        if(maxUse.missing)ops["detect_missing"]=neo2p::maxRegionJson(maxUse);
         if(!o.detectArea.empty())ops["detect_area"]=o.detectArea.polygons,ops["detect_area_fraction"]=region.fraction;
-        if(det.limitReached)ops["detection_warning"]=neo2p::detectionLimitWarning(dop.maxRois,det.nextScore,det.energyThreshold);
+        if(det.limitReached)ops["detection_warning"]=neo2p::detectionLimitWarning(dop,det);
         if(det.limitReached&&det.nextScore>0)ops["detection_next_score"]=det.nextScore,ops["detection_score_threshold"]=det.energyThreshold;
         if(o.preprocessing.scanEvidence.is_array())ops["preprocessing"]["scan_direction"]=o.preprocessing.scanEvidence;
         if(o.preprocessing.scanPreview.is_array())ops["preprocessing"]["scan_preview"]=o.preprocessing.scanPreview;
@@ -832,10 +883,12 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
         // these frames), and the error says whether it could.
         if (o.writeBin && !neo2p::publishRunMovie(binNew, binPath, artifacts.id(), k, cancel, err)) return false;
         bool written = false;
+        BinnedSwap swap(dir, err);
         try {
             written = writeNpy(dir / L"meanImgE.npy", "<f4", {H, W}, enhanced) && writeNpy(dir / L"Vcorr.npy", "<f4", {Lyc, Lxc}, det.Vcorr) &&
                       writeNpy(dir / L"max_proj.npy", "<f4", {Lyc, Lxc}, det.maxProj) && writeOpsNpy(dir, ops, err);
             if (!written && err.empty()) err = "Cannot write suite2p images: " + dir.u8string();
+            if (written) written = swap.place(o.keepBinned ? made[size_t(q)] : fs::path(), ownRunFile(dir, "earlier-binned"));
             if (written) {
                 std::ofstream oj(dir / L"ops.json", std::ios::binary | std::ios::trunc);
                 oj << opsText << "\n";
@@ -859,10 +912,12 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
             }
             return false;
         }
-        report += fmt("plane%d %s: scale %d px%s%s, %d found, %d ROIs, %d cells%s; detection %.1f s, traces %.1f s\n", k, ps.name.c_str(), det.spatscalePix,
+        swap.keep(report);
+        report += fmt("plane%d %s: scale %d px%s%s%s, %d found, %d ROIs, %d cells%s; detection %.1f s, traces %.1f s\n", k, ps.name.c_str(), det.spatscalePix,
                       det.scaleEstimated ? " (estimated)" : "",
-                      dop.method == neo2p::DetectMethod::NeoSomaCnn ? (", " + neo2p::cnnReport(det.cnn)).c_str() :
-                      dop.method == neo2p::DetectMethod::NeoSoma ? (", neoSoma polarity " + neo2p::somaPolarityReport(dop.somaPolarity, det.somaPolarityUsed)).c_str() : "", det.found, res.rois, res.cells,
+                      neo2p::usesCnn(dop.method) ? (", " + neo2p::cnnReport(det.cnn)).c_str() :
+                      dop.method == neo2p::DetectMethod::NeoSoma ? (", neoSoma polarity " + neo2p::somaPolarityReport(dop.somaPolarity, det.somaPolarityUsed)).c_str() : "",
+                      neo2p::usesCellpose(dop.method) ? (", " + neo2p::cellposeReport(dop, det.cellpose)).c_str() : "", det.found, res.rois, res.cells,
                       o.minDiameterUm > 0 ? fmt(" (%d not cells: under %.1f um)", small, o.minDiameterUm).c_str() : "", res.detectSeconds, res.extractSeconds);
         out.push_back(res);
         historyPlanes.push_back({{"plane", k}, {"detector", neo2p::detectMethodName(o.detect.method)},
@@ -879,7 +934,7 @@ bool run(const Source& src, const RunOptions& given, const fs::path& output, std
                                              {"frames_per_recording", src.framesPerFile},
                                              {"motion_paths", src.motionPaths},
                                              {"decimate_x", src.decimateX},
-                                             {"margins_px", o.margin},
+                                             {"margins_px", o.marginAuto ? json("auto") : json(o.margin)},
                                              {"detect_area", o.detectArea.polygons},
                                              {"max_bins", o.nbinned},
                                              {"denoise_block_px", o.denoiseBlock},
@@ -1178,7 +1233,7 @@ bool applySomaScore(PlaneData& p, double threshold, std::string& err) {
 bool applyCnnClassifier(PlaneData& p, double threshold, std::string& err) {
     const auto classifier = p.ops.find("classifier");
     if (classifier == p.ops.end() || *classifier != neo2p::kCnnClassifier)
-        return err = "The plane has no neoSoma CNN classifier scores", false;
+        return err = "The plane has no neoSoma CNN 1.0 Light classifier scores", false;
     return applyScore(p, [&](size_t i) {
         return p.stat[i].manual ? std::numeric_limits<double>::quiet_NaN() : p.iscell[2 * i + 1];
     }, threshold, err);
@@ -1328,7 +1383,7 @@ static const wchar_t* const kRoiRowFiles[]={L"F_weight_sq.npy",L"Fneu_weight_sq.
 // plane's end; the ROIs the plane and the junk held before it.
 struct RoiRowMove{bool toJunk=false;std::vector<int> which;size_t planeBefore=0,junkBefore=0;};
 static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::string& err,const RoiEditTestHooks* hooks=nullptr,
-                        const RoiRowMove* move=nullptr){
+                        const RoiRowMove* move=nullptr,const std::atomic<bool>* cancel=nullptr){
     err.clear();
     try{
     const auto dir=neo2p::ioPath(p.dir,112);
@@ -1440,6 +1495,8 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
     if(!out)return err="Cannot stage ops.json",false;
     // Older results have no detection images from which to rebuild ops.npy.
     if(hasOps&&!writeOpsNpy(dir,ops,err,stage/L"ops.npy"))return false;
+    // Staging a long recording can take time. Once publication starts it must finish as a unit.
+    if(cancel&&*cancel)return err="Canceled",false;
     if(!tx.publish(hooks,err))return false;
     p.ops.swap(ops);
     return true;
@@ -1449,10 +1506,10 @@ static bool saveRoiEdit(PlaneData& p,bool changeJunk,bool keepDetected,std::stri
 // Capture only the ROI and the surround needed by somaFeatures while reading its trace.
 // The saved binned.npy is optional and can belong to another run after a history restore.
 struct ManualSomaBins {
-    int bin = 1, y0 = 0, x0 = 0, h = 0, w = 0;
-    size_t pixels = 0;
-    std::vector<float> movie;
-    std::vector<int> counts;
+    struct Pixel { float sum = 0; int count = 0; };
+    int bin = 1, nBins = 0, y0 = 0, x0 = 0, h = 0, w = 0;
+    size_t pixels = 0, offset = 0;
+    std::vector<Pixel> samples;
     std::vector<uint8_t> pending;
 
     ManualSomaBins(const PlaneData& p, const RoiStat& r, const DetectOptions& d, const json& prep) {
@@ -1490,26 +1547,24 @@ struct ManualSomaBins {
             // Older runs can only establish the original frame set when every frame was read.
             return;
         }
-        movie.resize(pixels * nb);
-        counts.resize(movie.size());
-        bin = length;
+        bin = length, nBins = nb;
     }
 
     // extractTraces assigns each complete bin to one worker, in frame order.
-    void add(int t, const float* frame, int stride) {
-        if (movie.empty() || size_t(t) >= pending.size() || !pending[size_t(t)]) return;
+    void add(int t, const float* frame, int stride, Pixel* dst) {
+        if (!pending[size_t(t)]) return;
         pending[size_t(t)] = 0;
-        size_t i = size_t(t / bin) * pixels;
         for (int y = 0; y < h; ++y) {
             const float* row = frame + size_t(y + y0) * stride + x0;
-            for (int x = 0; x < w; ++x, ++i)
-                if (core::finiteBits(row[x])) movie[i] += row[x], ++counts[i];
+            for (int x = 0; x < w; ++x, ++dst)
+                if (core::finiteBits(row[x])) dst->sum += row[x], ++dst->count;
         }
     }
 
-    void score(RoiStat& r, const DetectOptions& d) {
+    void score(RoiStat& r, const DetectOptions& d) const {
         // A previously available frame could not be read this time. Do not score a different movie.
-        if (movie.empty() || std::find(pending.begin(), pending.end(), 1) != pending.end()) return;
+        if (samples.empty() || std::find(pending.begin(), pending.end(), 1) != pending.end()) return;
+        std::vector<float> movie(samples.size());
         std::vector<double> sum(pixels);
         std::vector<int> n(pixels);
         std::vector<float> mean(pixels), amplitude(pixels);
@@ -1517,8 +1572,8 @@ struct ManualSomaBins {
         for (size_t start = 0; start < movie.size(); start += pixels) {
             for (size_t j = 0; j < pixels; ++j) {
                 const size_t i = start + j;
-                if (counts[i]) {
-                    movie[i] /= float(counts[i]);
+                if (samples[i].count) {
+                    movie[i] = samples[i].sum / float(samples[i].count);
                     sum[j] += movie[i];
                     ++n[j];
                 } else movie[i] = std::numeric_limits<float>::quiet_NaN();
@@ -1532,17 +1587,107 @@ struct ManualSomaBins {
             if (missing[size_t(r.ypix[k] - y0) * w + r.xpix[k] - x0]) return;
         for (size_t start = 0; start < movie.size(); start += pixels)
             for (size_t j = 0; j < pixels; ++j)
-                if (counts[start + j]) amplitude[j] = std::max(amplitude[j], movie[start + j] - mean[j]);
+                if (samples[start + j].count) amplitude[j] = std::max(amplitude[j], movie[start + j] - mean[j]);
         r.somaScore = somaPrediction(somaFeatures(r, movie, mean, amplitude, h, w, y0, x0, d.diameter[0], d.diameter[1], missing));
     }
 };
+
+// One pass even when the neoSoma crops together exceed the binning budget. In that case each worker keeps just one
+// bin. Only the binned pixels go to a temporary file, never ROI rows. ExportFile removes it on every exit.
+bool addedTraces(const PlaneData& p, const Masks& masks, const Source& src, int plane, const std::vector<uint8_t>& valid,
+                 const DetectOptions& dop, std::vector<RoiStat>& rois, uint64_t budget, std::vector<float>& F, std::vector<float>& Fneu,
+                 std::string& err, const std::atomic<bool>& cancel, Progress* progress) {
+    using Pixel = ManualSomaBins::Pixel;
+    const auto prep = p.ops.value("preprocessing", json::object());
+    std::vector<ManualSomaBins> bins;
+    bins.reserve(rois.size());
+    size_t pixels = 0;
+    int group = 1, nb = 0;
+    for (const auto& roi : rois) {
+        auto& b = bins.emplace_back(p, roi, dop, prep);
+        if (!b.nBins) continue;  // unavailable for this ROI
+        group = b.bin, nb = b.nBins;  // same run, same bins
+        b.offset = pixels;
+        pixels += b.pixels;
+    }
+    const bool spill = nb && pixels > budget / sizeof(Pixel) / nb;
+    neo2p::core::vproc::ExportFile scratch;
+    std::fstream file;
+    std::mutex mutex;
+    std::atomic<bool> failed{false}, readAny{false};
+    int threads = 0;
+    if (spill) {
+        std::error_code ec;
+        const auto dir = neo2p::core::localcache::tempDir(ec);
+        if (ec || dir.empty()) return err = "No temporary folder for neoSoma bins", false;
+        if (!scratch.create(dir / "binned", err)) return false;
+        file.open(scratch.path, std::ios::in | std::ios::out | std::ios::binary);
+        if (!file) return err = "Cannot open temporary neoSoma bins", false;
+        threads = neo2p::boundedBinningSlots(std::max(1, int(std::thread::hardware_concurrency())), nb, pixels * sizeof(Pixel), budget);
+    } else {
+        for (auto& b : bins) b.samples.resize(b.pixels * b.nBins);
+    }
+    if (progress) progress->set("Traces (added ROI)", p.T);
+    const std::vector<int> which = {plane};
+    auto frame = [&](int t, float* buf) {
+        if (progress) ++progress->done;
+        if (cancel || failed) return false;
+        const bool read = (valid.empty() || valid[t]) && src.read(t, which, {buf}, {}, true);
+        if (read && !readAny) readAny = true;
+        if (t >= nb * group) return read;
+        const size_t bin = size_t(t / group);
+        NEO2P_THREAD_LOCAL(std::vector<Pixel>, row);
+        if (spill && t % group == 0) row.assign(pixels, Pixel{});
+        if (read) for (auto& b : bins)
+            if (b.nBins) b.add(t, buf, p.W, spill ? row.data() + b.offset : b.samples.data() + bin * b.pixels);
+        // The first or last frame of a bin may itself be missing.
+        if (spill && t % group == group - 1) {
+            std::lock_guard<std::mutex> lock(mutex);
+            file.seekp(std::streamoff(bin * pixels * sizeof(Pixel)));
+            if (!file.write(reinterpret_cast<const char*>(row.data()), std::streamsize(pixels * sizeof(Pixel)))) failed = true;
+        }
+        return read;
+    };
+    extractTraces(masks, p.T, size_t(p.W) * p.H, frame, threads, F, Fneu, true, group);
+    if (cancel) return err = "Canceled", false;
+    if (spill && (failed || !file.flush())) return err = "Cannot write temporary neoSoma bins", false;
+    if (!readAny) return err = "Could not read any frames for the added ROIs", false;
+    for (size_t i = 0; i < bins.size(); ++i) {
+        if (cancel) return err = "Canceled", false;
+        auto& b = bins[i];
+        if (!b.nBins) continue;
+        if (spill) {
+            b.samples.resize(b.pixels * nb);
+            for (int j = 0; j < nb; ++j) {
+                file.seekg(std::streamoff((size_t(j) * pixels + b.offset) * sizeof(Pixel)));
+                if (!file.read(reinterpret_cast<char*>(b.samples.data() + size_t(j) * b.pixels), std::streamsize(b.pixels * sizeof(Pixel))))
+                    return err = "Cannot read temporary neoSoma bins", false;
+            }
+        }
+        b.score(rois[i], dop);
+        std::vector<Pixel>().swap(b.samples);
+    }
+    return true;
+}
 } // namespace
 
 bool saveAll(PlaneData& p, std::string& err) {
     return saveRoiEdit(p,false,false,err);
 }
 
+bool canAddRois(const PlaneData& p, std::string& err) {
+    if(p.ops.contains("raw_extraction")||neo2p::preprocess::signalFiltered(p.ops.value("preprocessing",json::object())))
+        return err="ROI re-extraction needs the same experimental preprocessing; rerun the raw processing",false;
+    return true;
+}
+
 bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string& err, const std::atomic<bool>& cancel, Progress* progress,const RoiEditTestHooks* hooks) {
+    std::vector<RoiStat> one;
+    one.push_back(std::move(roi));
+    return addRois(p, std::move(one), src, plane, err, cancel, progress, hooks);
+}
+
+bool addRois(PlaneData& p, std::vector<RoiStat> rois, const Source& src, int plane, std::string& err, const std::atomic<bool>& cancel, Progress* progress,const RoiEditTestHooks* hooks) {
     // The viewer still supplies a legacy source. Never extract a newly added ROI
     // from different signal coordinates or filter settings than the original run.
     const auto prep=p.ops.value("preprocessing",json::object());
@@ -1551,33 +1696,39 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
     const bool replayed=!src.replayedRun.empty()&&src.replayedRun==p.ops.value("run_id",std::string());
     const bool chain=!prep.value("scan_fingerprint",std::string()).empty()||!prep.value("align_file",std::string()).empty()||
                      !prep.value("align_reference",std::string()).empty();
-    if(p.ops.contains("raw_extraction")||neo2p::preprocess::signalFiltered(prep)||(chain&&!replayed))
+    if(!canAddRois(p,err))return false;
+    if(chain&&!replayed)
         return err="ROI re-extraction needs the same experimental preprocessing; rerun the raw processing",false;
-    if (roi.ypix.empty()) return err = "No pixels", false;
-    if (roi.ypix.size() != roi.xpix.size() || roi.ypix.size() != roi.lam.size())
-        return err = "Inconsistent manual ROI pixels or weights", false;
-    // As in detection, put med on an actual mask pixel, even for a concave drawing.
-    const double my = math::median(roi.ypix), mx = math::median(roi.xpix);
-    double best = std::numeric_limits<double>::infinity();
-    for (size_t i = 0; i < roi.ypix.size(); ++i) {
-        const int y = roi.ypix[i], x = roi.xpix[i];
-        if (y < 0 || y >= p.H || x < 0 || x >= p.W) return err = "Manual ROI outside image", false;
-        const double distance = (y - my) * (y - my) + (x - mx) * (x - mx);
-        if (distance < best) best = distance, roi.med[0] = y, roi.med[1] = x;
+    if (rois.empty()) return err = "No ROIs", false;
+    if (p.W <= 0 || p.H <= 0 || p.T <= 0 || p.W != src.W || p.H != src.H || p.T != src.T ||
+        plane < 0 || (!src.planes.empty() && size_t(plane) >= src.planes.size()))
+        return err = "Recording geometry or frame count differs from result", false;
+    for (RoiStat& roi : rois) {
+        if (roi.ypix.empty()) return err = "No pixels", false;
+        if (roi.ypix.size() != roi.xpix.size() || roi.ypix.size() != roi.lam.size())
+            return err = "Inconsistent manual ROI pixels or weights", false;
+        // As in detection, put med on an actual mask pixel, even for a concave drawing.
+        const double my = math::median(roi.ypix), mx = math::median(roi.xpix);
+        double best = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < roi.ypix.size(); ++i) {
+            const int y = roi.ypix[i], x = roi.xpix[i];
+            if (y < 0 || y >= p.H || x < 0 || x >= p.W) return err = "Manual ROI outside image", false;
+            const double distance = (y - my) * (y - my) + (x - mx) * (x - mx);
+            if (distance < best) best = distance, roi.med[0] = y, roi.med[1] = x;
+        }
+        roi.residualScore = roi.cnnScore = roi.somaScore = roi.somaMotionR2 = std::numeric_limits<double>::quiet_NaN();
+        roi.detectedBy.clear();  // (drawn by hand, whatever it was copied from)
+        roi.residualCenter = {};
+        roi.somaDiameterOffset = 0;
+        roi.somaOutlineExtra.clear();
+        roi.manual = true;
     }
-    roi.cnnScore = roi.somaScore = roi.somaMotionR2 = std::numeric_limits<double>::quiet_NaN();
-    roi.somaDiameterOffset = 0;
-    roi.somaOutlineExtra.clear();
     std::vector<uint8_t> valid;
     if(p.ops.value("validity_mask",std::string())=="Valid.npy"){
         std::vector<int64_t> shape;
         if(!neo2p::readNpyAs(p.dir/"Valid.npy","|u1",shape,valid)||shape!=std::vector<int64_t>{p.T})
             return err="Missing or invalid DeepCAD Valid.npy; rerun extraction",false;
     }
-    // Its statistics as roi_stats makes them among the others (none dropped), the others left as they were.
-    std::vector<RoiStat> all = p.stat;
-    roi.manual = true;
-    all.push_back(roi);
     DetectOptions dop;
     if (p.ops.contains("detect")) {
         const json& d = p.ops["detect"];
@@ -1592,58 +1743,58 @@ bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string
         }
     }
     dop.somaCrop = false, dop.maxOverlap = 1, dop.npixNormMin = -1e30, dop.npixNormMax = 1e30;
-    roiStats(all, p.H, p.W, dop);
-    roi = all.back();
-    roi.manual = true;
-    {
-        double umY = 1, umX = 1;
-        if (p.ops.contains("um_per_px") && p.ops["um_per_px"].is_array() && p.ops["um_per_px"].size() == 2)
-            umY = p.ops["um_per_px"][0].get<double>(), umX = p.ops["um_per_px"][1].get<double>();
+    ExtractOptions eo = extractFrom(p.ops.value("extract", json::object()));
+    eo.threads = 0;
+    double umY = 1, umX = 1;
+    if (p.ops.contains("um_per_px") && p.ops["um_per_px"].is_array() && p.ops["um_per_px"].size() == 2)
+        umY = p.ops["um_per_px"][0].get<double>(), umX = p.ops["um_per_px"][1].get<double>();
+    // Each in turn among the ROIs there and those before it, so that several added at once are as added one by one: a
+    // ROI's neuropil leaves out the pixels of the ones before it, not of the ones after it.
+    std::vector<RoiStat> all = p.stat;
+    all.reserve(all.size() + rois.size());
+    Masks added;
+    if (progress) progress->set("Masks (added ROI)", int(rois.size()));
+    for (RoiStat& roi : rois) {
+        if (cancel) return err = "Canceled", false;
+        // Its statistics as roi_stats makes them among the others (none dropped), the others left as they were.
+        all.push_back(roi);
+        roiStats(all, p.H, p.W, dop);
+        roi = all.back();
+        roi.manual = true;
         std::vector<RoiStat> one = {roi};
         shapeStats(one, umY, umX, true);
         roi.roughness = one[0].roughness, roi.solidity = one[0].solidity;
-    }
-    // Its masks among every ROI's (its neuropil leaves their pixels out), its traces from the recording.
-    ExtractOptions eo = extractFrom(p.ops.value("extract", json::object()));
-    eo.threads = 0;
-    Masks m, one;
-    createMasks(all, p.H, p.W, eo, m);
-    one.cell = {m.cell.back()}, one.neuropil = {m.neuropil.back()}, one.lam = {m.lam.back()};
-    std::vector<float> F, Fneu;
-    if (progress) progress->set("Traces (added ROI)", p.T);
-    const std::vector<int> which = {plane};
-    ManualSomaBins bins(p, roi, dop, prep);
-    auto frame = [&](int t, float* buf) {
+        // Its masks among every ROI's (its neuropil leaves their pixels out), its traces from the recording.
+        Masks m;
+        createMasks(all, p.H, p.W, eo, m);
+        added.cell.push_back(std::move(m.cell.back())), added.neuropil.push_back(std::move(m.neuropil.back())), added.lam.push_back(std::move(m.lam.back()));
         if (progress) ++progress->done;
-        if (cancel||(!valid.empty()&&!valid[t])) return false;
-        if (!src.read(t, which, {buf}, {}, true)) return false;
-        bins.add(t, buf, p.W);
-        return true;
-    };
-    extractTraces(one, p.T, size_t(p.W) * p.H, frame, 0, F, Fneu, true, bins.bin);
-    if (cancel) return err = "Canceled", false;
-    bins.score(roi, dop);
-    std::vector<RoiStat> st = {roi};
-    auto spks = deconvolveTraces(F, Fneu, p.T, eo, st);
+    }
+    const uint64_t budget = hooks && hooks->somaBinBytes ? hooks->somaBinBytes : neo2p::binningMemoryBudget();
+    std::vector<float> F, Fneu;
+    if (!addedTraces(p, added, src, plane, valid, dop, rois, budget, F, Fneu, err, cancel, progress)) return false;
+    auto spks = deconvolveTraces(F, Fneu, p.T, eo, rois);
     // Preserve the human Cell call, even if the original classifier would reject the ROI.
     // A saved path alone cannot identify the exact weights of an external classifier.
-    double probability = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> probability(rois.size(), std::numeric_limits<double>::quiet_NaN());
     const auto classifier = p.ops.find("classifier");
-    if (classifier != p.ops.end() && *classifier == kSomaClassifier) probability = roi.somaScore;
+    if (classifier != p.ops.end() && *classifier == kSomaClassifier)
+        for (size_t k = 0; k < rois.size(); ++k) probability[k] = rois[k].somaScore;
     else if (classifier != p.ops.end() && *classifier == kBuiltinClassifier) {
         Classifier cls;
         if (!cls.load(kBuiltinClassifier, err, false)) return false;
-        probability = cls.run(st)[1];
+        const auto labels = cls.run(rois);
+        for (size_t k = 0; k < rois.size(); ++k) probability[k] = labels[2 * k + 1];
     }
     if (cancel) return err = "Canceled", false;
     auto candidate=p;
-    candidate.stat.push_back(st[0]);
+    candidate.stat.insert(candidate.stat.end(), rois.begin(), rois.end());
     for(auto& r:candidate.stat)r.advancedImageMeasured=false;
     candidate.F.insert(candidate.F.end(), F.begin(), F.end());
     candidate.Fneu.insert(candidate.Fneu.end(), Fneu.begin(), Fneu.end());
     candidate.spks.insert(candidate.spks.end(), spks.begin(), spks.end());
-    candidate.iscell.push_back(1), candidate.iscell.push_back(probability);
-    if(!saveRoiEdit(candidate,false,false,err,hooks))return false;
+    for (double v : probability) candidate.iscell.push_back(1), candidate.iscell.push_back(v);
+    if(!saveRoiEdit(candidate,false,false,err,hooks,nullptr,&cancel))return false;
     p=std::move(candidate);return true;
 }
 
@@ -1765,10 +1916,18 @@ std::vector<double> featureValues(const std::vector<RoiStat>& stat, curation::Co
 }  // namespace
 
 std::vector<std::vector<double>> curation::scatterFeatures(const std::vector<RoiStat>& stat, FeatureMask mask) {
+    return scatterFeatures(std::vector<const std::vector<RoiStat>*>{&stat}, mask);
+}
+
+std::vector<std::vector<double>> curation::scatterFeatures(const std::vector<const std::vector<RoiStat>*>& planes, FeatureMask mask) {
     std::vector<std::vector<double>> scores;
     for (const Feature& f : features) {
         if (!(mask & featureBit(f.column))) continue;
-        auto values = featureValues(stat, f.column);
+        std::vector<double> values;
+        for (const auto* stat : planes) {
+            const auto more = featureValues(*stat, f.column);
+            values.insert(values.end(), more.begin(), more.end());
+        }
         if (normalizeFeature(values, f.transform, true)) scores.push_back(std::move(values));
     }
     return scores;

@@ -33,6 +33,10 @@
 
 namespace neo2p {
 
+namespace cnn::residual { struct Model; struct Diagnostics; }
+namespace cellpose { struct Model; struct Projections; }
+namespace cnn::max11 { struct Model; struct Diagnostics; }
+
 // One ROI, with suite2p's stat fields (stat.npy).
 struct RoiStat {
     std::vector<int> ypix, xpix;  // its pixels (full image)
@@ -41,6 +45,8 @@ struct RoiStat {
     // enter stats, neuropil exclusion, extraction and Suite2p's stat.npy. Extras are (y,x).
     std::vector<std::array<int, 2>> somaOutlineExtra;
     double cnnScore = std::numeric_limits<double>::quiet_NaN();   // score for ranking accepted CNN ROIs
+    double residualScore = std::numeric_limits<double>::quiet_NaN();  // Max centre probability, never a Light classifier input
+    std::array<double, 2> residualCenter{};  // full-image (y, x) of pixel centres, from -0.5; on the half-pixel grid without cnnMatchDiameter
     int somaDiameterOffset = 0;  // percent, -15/+15 for a supplemental ROI, zero for a primary or hand-drawn mask
     double somaScore = std::numeric_limits<double>::quiet_NaN();  // built-in neoSoma, stat.json
     double somaMotionR2 = std::numeric_limits<double>::quiet_NaN();  // review only, stat.json
@@ -85,9 +91,98 @@ struct RoiStat {
     // Its type (a cell type, chosen from the viewer's list), "" none; stat.json only. It moves with the
     // ROI (removed to junk, restored, the detected\ copy).
     std::string type;
+    // The detectors that found it, in a run of two detectors (Max or Suite2p with Cellpose-SAM): the first one's name
+    // (detectMethodName), "cellpose-sam", or both joined by '+' when Cellpose-SAM found the first one's ROI too.
+    // "" in the other runs and for a ROI added by hand. stat.json and stat.npy ("detected_by").
+    std::string detectedBy;
 };
 
-enum class DetectMethod { Suite2p, Lccd, Hybrid, NeoSoma, NeoSomaCnn };
+// Append only. Presets store the integer values.
+// Hybrid (LCCD with Suite2p) is no longer offered for new settings (Issue #94): not in the window's lists nor in the
+// command line's help. Its value and its detector stay, so that the settings, presets and scripts of earlier runs are
+// read as what they were and still run; it is never turned into another method. hybridRetired is said when it is used.
+// CellposeSam: Cellpose-SAM alone; MaxCellposeSam and Suite2pCellposeSam: neoSoma CNN 1.0 Max's or Suite2p's ROIs with
+// the masks of Cellpose-SAM that are not among them (cellpose/detector.h).
+enum class DetectMethod { Suite2p, Lccd, Hybrid, NeoSoma, NeoSomaCnn, NeoSomaResidualCnn, CellposeSam, MaxCellposeSam,
+                          Suite2pCellposeSam };
+inline constexpr DetectMethod lastDetectMethod = DetectMethod::Suite2pCellposeSam;
+inline constexpr char hybridRetired[] =
+    "The Hybrid detector (LCCD with Suite2p) is retired: it still runs for earlier settings, but is no longer offered. "
+    "For new work choose Suite2p or LCCD alone, or Suite2p with Cellpose-SAM (--detector suite2p-cellpose-sam).";
+
+inline bool usesCellpose(DetectMethod method) {
+    return method == DetectMethod::CellposeSam || method == DetectMethod::MaxCellposeSam ||
+           method == DetectMethod::Suite2pCellposeSam;
+}
+// neoSoma CNN 1.0 Max, alone or with Cellpose-SAM.
+inline bool usesMax(DetectMethod method) {
+    return method == DetectMethod::NeoSomaResidualCnn || method == DetectMethod::MaxCellposeSam;
+}
+inline bool usesCnn(DetectMethod method) { return method == DetectMethod::NeoSomaCnn || usesMax(method); }
+// The detector that runs first in a run of two (its ROIs are all kept); the method itself otherwise.
+inline DetectMethod firstDetector(DetectMethod method) {
+    return method == DetectMethod::MaxCellposeSam       ? DetectMethod::NeoSomaResidualCnn
+           : method == DetectMethod::Suite2pCellposeSam ? DetectMethod::Suite2p
+                                                        : method;
+}
+inline bool combinesCellpose(DetectMethod method) { return usesCellpose(method) && method != DetectMethod::CellposeSam; }
+// The detectors whose masks are cells as they are found (the two CNNs, Cellpose-SAM alone): no classifier unless one
+// is asked for.
+inline bool choosesCells(DetectMethod method) { return usesCnn(method) || method == DetectMethod::CellposeSam; }
+// The detectors with nothing for Auto-optimize to search (or, with Cellpose-SAM, too slow to search).
+inline bool fixedDetection(DetectMethod method) { return usesCnn(method) || usesCellpose(method); }
+
+// The image Cellpose-SAM is given, each from the binned movie after the motion correction: its mean, the mean enhanced
+// as Suite2p's meanImgE, or its maximum (the maximum projection; not the detector neoSoma CNN 1.0 Max).
+enum class CellposeImage { Mean, Enhanced, Max };
+inline const char* cellposeImageName(CellposeImage image) {
+    switch (image) {
+    case CellposeImage::Mean: return "mean";
+    case CellposeImage::Enhanced: return "enhanced";
+    case CellposeImage::Max: return "max";
+    }
+    return "unknown";
+}
+inline bool parseCellposeImage(const std::string& value, CellposeImage& image) {
+    for (const auto candidate : {CellposeImage::Mean, CellposeImage::Enhanced, CellposeImage::Max}) {
+        if (cellposeImageName(candidate) == value) {
+            image = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The network and weights of the Max detector (DetectMethod::NeoSomaResidualCnn). Append only: presets store the integers.
+// Max10: neoSoma CNN 1.0 Max, the default. Max10N: the same network trained with imaging noise added to half of its
+// examples. Max11RiboBeta: another network (cnn/max11.h), experimental; it chooses its own magnification.
+enum class CnnModel { Max10, Max10N, Max11RiboBeta };
+inline constexpr CnnModel cnnModels[] = {CnnModel::Max10, CnnModel::Max10N, CnnModel::Max11RiboBeta};
+inline const char* cnnModelId(CnnModel model) {
+    switch (model) {
+    case CnnModel::Max10: return "max-1.0";
+    case CnnModel::Max10N: return "max-1.0n";
+    case CnnModel::Max11RiboBeta: return "max-1.1ribo-beta";
+    }
+    return "unknown";
+}
+inline const char* cnnModelName(CnnModel model) {
+    switch (model) {
+    case CnnModel::Max10: return "neoSoma CNN 1.0 Max";
+    case CnnModel::Max10N: return "neoSoma CNN Max 1.0N";
+    case CnnModel::Max11RiboBeta: return "neoSoma CNN Max 1.1ribo-beta";
+    }
+    return "unknown";
+}
+inline bool parseCnnModel(const std::string& value, CnnModel& model) {
+    for (const auto m : cnnModels) {
+        if (cnnModelId(m) == value) {
+            model = m;
+            return true;
+        }
+    }
+    return false;
+}
 
 enum class CnnDevice { Auto, Cpu, Gpu };
 inline const char* cnnDeviceName(CnnDevice device) {
@@ -136,7 +231,7 @@ inline bool parseSomaPolarity(const std::string& name, SomaPolarity& mode) {
 }
 
 inline bool usesSuite2p(DetectMethod method) {
-    return method == DetectMethod::Suite2p || method == DetectMethod::Hybrid;
+    return method == DetectMethod::Suite2p || method == DetectMethod::Hybrid || method == DetectMethod::Suite2pCellposeSam;
 }
 inline bool supportsSomaScales(DetectMethod method) {
     return method == DetectMethod::NeoSoma || method == DetectMethod::NeoSomaCnn;
@@ -189,9 +284,28 @@ struct DetectOptions {
     // candidate, no ROI pixel there); for every method detectWithMethod drops a ROI whose middle is outside.
     std::shared_ptr<const std::vector<uint8_t>> area;
     CnnDevice cnnDevice = CnnDevice::Auto;
+    std::string cnnWeights;  // external Max .n2pm file, UTF-8; empty: the built-in weights
+    std::string cnnWeightsSha256;  // optional expected digest, pinned when loading a model
+    std::shared_ptr<const cnn::residual::Model> residualModel;  // pinned per run, never serialized
+    CnnModel cnnModel = CnnModel::Max10;  // Max only: which built-in network and weights
+    std::shared_ptr<const cnn::max11::Model> max11Model;  // pinned per run for Max11RiboBeta, in place of residualModel
+    bool cnnDiagnostics = false;  // --detect only
     bool cnnExtraCandidates = false;  // derived from the classifier in --run; explicit in --detect
     bool cnnWand = true;  // refine near-circular CNN masks before fluorescence extraction
+    // neoSoma CNN 1.0 Light and Max: resample the binned movie so that `diameter` becomes the 12 px reference
+    // diameter (for coarse imaging). Off: the native image, whatever the diameter (it then sets ROI statistics only).
+    bool cnnMatchDiameter = false;
     bool somaCovarianceSeeds = false;  // Activity centers from off-scan-line and lag-one covariance.
+    // Cellpose-SAM (alone or with Max or Suite2p).
+    CellposeImage cellposeImage = CellposeImage::Mean;
+    std::string cellposeModel;  // a local copy of the official cpsam_v2 file, UTF-8; empty: the downloaded one
+    std::shared_ptr<const cellpose::Model> cellposeLoaded;  // pinned per run, never serialized
+    // The mean and maximum of the binned movie as it was before a runner changed it (PCA denoising), or null: taken
+    // from the movie given. Never serialized.
+    std::shared_ptr<const cellpose::Projections> cellposeProjections;
+    // Whether the model may be downloaded (1.23 GB, once) when it is not on the PC. Never serialized: the command
+    // line downloads, neo2p-view asks first.
+    bool cellposeDownload = true;
 };
 
 // The area ROIs are looked for in (「ROIをとるためのROI」, drawn after the motion correction): polygons,
@@ -219,16 +333,55 @@ inline bool inDetectArea(const DetectOptions& o, int y, int x, int ch, int cw) {
     return !o.area || (o.area->size() == size_t(ch) * size_t(cw) && y >= 0 && x >= 0 && y < ch && x < cw && (*o.area)[size_t(y) * size_t(cw) + size_t(x)]);
 }
 
+// DetectOptions::cnnMatchDiameter: the factor and grids used. (The supplemental passes are neoSoma CNN 1.0 Light's.)
+struct CnnMatch {
+    double diameter = 0;  // sqrt(dy * dx), px
+    double requested = 1, applied = 1;  // 12 / diameter; then limited to [0.5, 3]
+    bool clamped = false, bypass = true;  // bypass: |requested - 1| < 0.05, the native image as with the option off
+    std::array<int, 2> native{}, grid{};  // the crop's h, w and the base pass's (the crop's when bypassed)
+    std::array<double, 2> passFactors{};  // supplemental passes, as soma_scale_candidates (smaller, larger)
+    std::array<std::array<int, 2>, 2> passGrids{};
+    std::array<std::string, 2> passSkipped;  // why a supplemental pass did not run, or empty
+};
+
 struct CnnRun {
     std::string backend, fallback;
+    bool matched = false;  // cnnMatchDiameter was on; match below is then filled
+    CnnMatch match;
+    std::string weightsSha256, sourceSha256;
+    bool builtinWeights = false;  // Max only: the built-in weights, not an external file
+    int beforeNms = 0;
+    std::shared_ptr<cnn::residual::Diagnostics> diagnostics;
     std::array<std::string, 2> scaleBackends;
     std::array<int, 8> counts{};
     int peaks = 0;
     int refined = 0;  // modified candidates before the shared ROI filters
+    float brightnessOffset = 0;  // Max only, applied to brightness features in this crop
+    CnnModel model = CnnModel::Max10;  // Max only
+    // Max 1.1ribo-beta only: the magnification it chose, the working grid, and for each magnification tried the
+    // magnification, the detections and their summed score.
+    double scale = 0;
+    std::array<int, 2> grid{};
+    std::vector<std::array<double, 3>> scan;
+    std::shared_ptr<cnn::max11::Diagnostics> max11Diagnostics;
+};
+
+// What Cellpose-SAM did in a run.
+struct CellposeRun {
+    std::string backend;       // what computed the network
+    std::string modelSha256;
+    int masks = 0;             // those of Cellpose-SAM in the region
+    int outside = 0;           // left out: middle outside the detection area
+    int duplicates = 0;        // left out: the first detector's ROI is the same cell (so marked on that ROI)
+    int covered = 0;           // left out: mostly inside the first detector's ROIs
+    int added = 0;             // added to the first detector's ROIs (alone: all of them)
+    int first = 0;             // the first detector's ROIs
+    double networkSeconds = 0, maskSeconds = 0;
 };
 
 struct DetectOutput {
     CnnRun cnn;
+    CellposeRun cellpose;
     std::array<int, 2> scaleCandidates{};  // additional ROIs at smaller / larger diameter
     int somaRefined = 0;  // neoSoma masks changed by Magic wand before final ROI filtering
     SomaPolarity somaPolarityUsed = SomaPolarity::Auto;  // resolved by neoSoma
@@ -257,6 +410,13 @@ inline std::string detectionLimitWarning(int limit, double nextScore = 0, double
         left = b;
     }
     return "WARNING: ROI detection reached max_iterations ("+std::to_string(limit)+"); more ROIs may remain."+left+" Review threshold / spatial scale or increase the limit.";
+}
+
+inline std::string detectionLimitWarning(const DetectOptions& options, const DetectOutput& output) {
+    if (usesMax(options.method) || options.method == DetectMethod::CellposeSam)
+        return "WARNING: ROI detection reached max_iterations (" + std::to_string(options.maxRois) +
+               "). Increase max_iterations to retain more masks.";
+    return detectionLimitWarning(options.maxRois, output.nextScore, output.energyThreshold);
 }
 
 // Opt-in denoised detection: local sdmov must not collapse far below the

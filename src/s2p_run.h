@@ -8,7 +8,7 @@
 //
 //   one read          every plane's motion-corrected signal (the caller's Source) binned as suite2p bins it
 //                     (max(1, T / nbinned, round(tau * fs)) frames a bin, at most nbinned bins), its mean and the
-//                     binned movie's maximum (meanImg, maxImg); the bins streamed to plane<k>/binned.npy
+//                     binned movie's maximum (meanImg, maxImg); the bins streamed to a file (kept: plane<k>/binned.npy)
 //   detection         sparsery on the binned movie cropped by the largest rigid shift either way (as suite2p)
 //   extraction        masks, F / Fneu from the Source again, dF statistics, maximin baseline, OASIS, the classifier
 //                     (its json beside the exe or given; none: every ROI a cell)
@@ -21,6 +21,7 @@
 #include "interpolation.h"
 #include "deepcad_progress.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -108,10 +109,12 @@ struct RunOptions {
     // then (it would not match).
     bool writeBin = false;
     // The detection (the RCaMP3 settings): suite2p's denoise (PCA by blocks of denoiseBlock px) and
-    // the margins left out at the top, bottom, left and right (suite2p's yrange / xrange; with the motion crop, the larger).
+    // the margins left out at the top, bottom, left and right (suite2p's yrange / xrange; with the motion crop, the larger);
+    // marginAuto: taken from this run's motion correction instead, plane by plane (s2p_shared.h: motionMargins).
     bool denoise = false;
     int denoiseBlock = 64;
     int margin[4] = {0, 0, 0, 0};
+    bool marginAuto = false;
     // The area ROIs are looked for in (the window's Define area; detect.h: DetectArea), inside the motion crop and the
     // margins; none: all of that.
     neo2p::DetectArea detectArea;
@@ -145,22 +148,27 @@ struct PlaneResult {
 struct Progress {
     struct StageStart { std::string stage; double start = 0; size_t reportAt = std::string::npos; };
     std::atomic<int> done{0}, total{0};
+    TraceProgress traces;  // within a stage that reads the traces, whose own count is not the frames'; set() ends it
     void set(const std::string& s, int n, int initial = 0, size_t reportAt = std::string::npos) {
         std::lock_guard<std::mutex> lk(mu_);
         if (stages_.empty() || stages_.back().stage != s) {
             if (stages_.size() >= 256) stages_.erase(stages_.begin());  // bounded when no one clears it
             stages_.push_back({s, seconds(), reportAt});
         }
-        stage_ = s, done = initial, total = n;
+        stage_ = s, done = initial, total = n, traces.step = TraceProgress::None;
     }
     std::string stage() const {
         std::lock_guard<std::mutex> lk(mu_);
         return stage_;
     }
-    struct Snapshot { std::string stage; int done, total; };
+    // step Frames: done / total are the frames read; a later step: total, all of them
+    struct Snapshot { std::string stage; int done, total; TraceProgress::Step step = TraceProgress::None; };
     Snapshot snapshot() const {
         std::lock_guard<std::mutex> lk(mu_);
-        return {stage_, done.load(), total.load()};
+        const auto step = traces.step.load();
+        if (step == TraceProgress::None) return {stage_, done.load(), total.load(), step};
+        const int T = traces.total;
+        return {stage_, step == TraceProgress::Frames ? std::min(traces.frames.load(), T) : T, T, step};
     }
     void clearStages() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -256,15 +264,22 @@ bool saveTypes(PlaneData& p, std::string& err);
 bool setCellTypes(PlaneData& p, const std::vector<int>& rois, const std::string& type, std::string& err);
 // Every file of the ROIs written again (after ROIs were added or removed by hand).
 bool saveAll(PlaneData& p, std::string& err);
-// Inject an unsuccessful publication after N new entries have been moved into
-// place. Used only by the rollback regression tests.
-struct RoiEditTestHooks { int failPublishAfter = -1; };
+struct RoiEditTestHooks {
+    int failPublishAfter = -1;  // Fail after moving N new entries into place to test rollback.
+    size_t somaBinBytes = 0;    // Override the neoSoma binning memory budget in addRois (0 uses the normal budget).
+};
 // A ROI added by hand (as the viewer's add ROI): its statistics among the others (roi_stats, none
 // dropped), its masks among every ROI's, its traces from the recording (Source plane `plane`), dF, OASIS; a cell
 // with stat.json's "manual". The original built-in classifier supplies Prob when reproducible (else NaN).
 // The initial Cell label is independent of that score. Every file is written together.
 bool addRoi(PlaneData& p, RoiStat roi, const Source& src, int plane, std::string& err, const std::atomic<bool>& cancel,
             Progress* progress = nullptr, const RoiEditTestHooks* hooks = nullptr);
+// Add manual ROIs to one plane in order. Match successive addRoi calls with a single pass over the recording and
+// one transaction. On failure the plane and its files are unchanged.
+bool addRois(PlaneData& p, std::vector<RoiStat> rois, const Source& src, int plane, std::string& err, const std::atomic<bool>& cancel,
+             Progress* progress = nullptr, const RoiEditTestHooks* hooks = nullptr);
+// Check whether this result supports manual ROIs before asking the user to queue any.
+bool canAddRois(const PlaneData& p, std::string& err);
 // Junk ROIs `which` (indices into p.junk) put back at the end of the ROIs, every file written (both).
 bool restoreJunk(PlaneData& p, std::vector<int> which, std::string& err, const RoiEditTestHooks* hooks = nullptr);
 // The frames of a suite2p project's plane (suite2p_project.h; p read from it) for a ROI added: suite2p's registered

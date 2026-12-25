@@ -3,12 +3,14 @@
 
 #include "local_cache.h"
 #include "error_log.h"
+#include "export_file.h"
 #include "run_path.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <stdexcept>
 
@@ -160,6 +162,26 @@ int main() {
                 "POSIX cache keys preserve path case");
         require(lc::placeFor(temp.path / "a\\b" / "a.dat") != lc::placeFor(temp.path / "a" / "b" / "a.dat"),
                 "POSIX cache keys preserve literal backslashes");
+        {   // The lock of a result while TMPDIR names no folder
+            using neo2p::core::vproc::ExportLock;
+#ifdef __APPLE__
+            char own[PATH_MAX];
+            require(confstr(_CS_DARWIN_USER_TEMP_DIR, own, sizeof own) > 0 && !setenv("TMPDIR", own, 1), "the user's temporary folder");
+#else
+            unsetenv("TMPDIR");
+#endif
+            const fs::path result = temp.path / "result";
+            std::future<bool> other;
+            {
+                ExportLock first;
+                require(first.acquire(result, err), "result lock");
+                setenv("TMPDIR", (temp.path / "no-such-folder").c_str(), 1);
+                other = std::async(std::launch::async, [&] { ExportLock second; std::string e; return second.acquire(result, e); });
+                require(other.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout,
+                        "a run whose TMPDIR names no folder waits for the same lock");
+            }
+            require(other.get(), "... and takes it afterwards");
+        }
 #endif
     } catch (const std::exception& e) {
         std::fprintf(stderr, "  FAIL  %s\n", e.what());

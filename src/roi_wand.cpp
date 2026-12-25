@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <queue>
 #include <vector>
 
 namespace s2p {
@@ -415,6 +416,51 @@ MagicWandResult magicWand(const float* img, int W, int H, double seedX, double s
     res.equivDiameterUm = 2.0 * std::sqrt(double(res.xpix.size()) * ux * uy / kPi);
     res.ok = true;
     return res;
+}
+
+InscribedCircle maxInscribedCircle(const std::vector<float>& contourX, const std::vector<float>& contourY, double ux, double uy) {
+    InscribedCircle out;
+    const size_t n = contourX.size();
+    if (n < 3 || contourY.size() != n || !(ux > 0) || !(uy > 0) || !std::isfinite(ux) || !std::isfinite(uy)) return out;
+    for (size_t i = 0; i < n; ++i)
+        if (!std::isfinite(contourX[i]) || !std::isfinite(contourY[i])) return out;
+    // The distance [um] from (x, y) [px] to the contour, negative outside it.
+    const auto clearance = [&](double x, double y) {
+        double best = std::numeric_limits<double>::infinity();
+        for (size_t a = 0, b = n - 1; a < n; b = a++) {
+            const double ax = (contourX[a] - x) * ux, ay = (contourY[a] - y) * uy;
+            const double dx = (contourX[b] - x) * ux - ax, dy = (contourY[b] - y) * uy - ay;
+            const double len2 = dx * dx + dy * dy;
+            const double t = len2 > 0 ? std::clamp(-(ax * dx + ay * dy) / len2, 0.0, 1.0) : 0.0;
+            best = std::min(best, std::hypot(ax + t * dx, ay + t * dy));
+        }
+        return pointInPolygon(x, y, contourX, contourY) ? best : -best;
+    };
+    // Branch and bound over the bounding box: inside a cell the clearance is at most its center's plus the half diagonal.
+    struct Cell {
+        double x, y, hx, hy, bound;  // center and half sides [px]
+        bool operator<(const Cell& o) const { return bound < o.bound; }
+    };
+    const auto [x0, x1] = std::minmax_element(contourX.begin(), contourX.end());
+    const auto [y0, y1] = std::minmax_element(contourY.begin(), contourY.end());
+    const double tolerance = 1e-3 * std::max((*x1 - *x0) * ux, (*y1 - *y0) * uy);
+    double best = 0;
+    std::priority_queue<Cell> cells;
+    const auto visit = [&](double x, double y, double hx, double hy) {
+        const double c = clearance(x, y);
+        if (c > best) best = c, out.x = x, out.y = y;
+        const double bound = c + std::hypot(hx * ux, hy * uy);
+        if (bound > best + tolerance) cells.push({x, y, hx, hy, bound});
+    };
+    visit(0.5 * (double(*x0) + *x1), 0.5 * (double(*y0) + *y1), 0.5 * (double(*x1) - *x0), 0.5 * (double(*y1) - *y0));
+    while (!cells.empty() && cells.top().bound > best + tolerance) {
+        const Cell c = cells.top();
+        cells.pop();
+        for (const double sx : {-0.5, 0.5})
+            for (const double sy : {-0.5, 0.5}) visit(c.x + sx * c.hx, c.y + sy * c.hy, 0.5 * c.hx, 0.5 * c.hy);
+    }
+    out.diameterUm = 2 * best;
+    return out;
 }
 
 }  // namespace s2p

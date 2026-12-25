@@ -57,6 +57,11 @@ class _List(_Option):  # --flag A,B,...
         return [self.flags[0], _sequence(v, self.count)]
 
 
+class _Margins(_List):  # --flag A,B,C,D, or "auto"
+    def args(self, v):
+        return [self.flags[0], "auto"] if isinstance(v, str) and v == "auto" else super().args(v)
+
+
 class _Flag(_Option):  # True: --flag; False: nothing (the program's default)
     def args(self, v):
         if not isinstance(v, bool):
@@ -181,14 +186,21 @@ _RUN = {
         "cells": _Off("--no-cells"),
         "detector": _Value("--detector"),
         "cnn_device": _Value("--cnn-device"),
+        "cnn_weights": _Value("--cnn-weights"),
+        "cnn_weights_sha256": _Value("--cnn-weights-sha256"),
+        "max_model": _Value("--max-model"),
         "cnn_wand": _OnOff("--cnn-wand", "--no-cnn-wand"),
+        "cnn_match_diameter": _OnOff("--cnn-match-diameter", "--no-cnn-match-diameter"),
+        "cellpose_image": _Value("--cellpose-image"),
+        "cellpose_model": _Value("--cellpose-model"),
+        "cellpose_download": _Value("--cellpose-download"),
         "nbins": _Value("--nbins"),
         "bin": _Value("--bin"),
         "threshold": _Value("--threshold"),
         "spatial_scale": _Value("--spatial-scale"),
         "high_pass": _Value("--high-pass"),
         "denoise": _OnOff("--denoise", "--no-denoise"),
-        "margins": _List("--margins", 4),
+        "margins": _Margins("--margins", 4),
         "detect_area": _Polygons("--detect-area"),
         "max_iterations": _Value("--max-iterations"),
         "connected": _Flag("--connected"),
@@ -225,13 +237,24 @@ _RUN_OTHER = {
 _RUN_OTHER_PREFIXES = ("--deepcad-",)  # the laboratory build's DeepCAD training: extra_args
 
 # --detect's and --extract's options (commands.cpp, parseCellArgs).
+# The models of the neosoma-residual-cnn detector (max_model, --max-model). The first is the default.
+MAX_MODELS = ("max-1.0", "max-1.0n", "max-1.1ribo-beta")
+
 _DETECT = {
     "image": _List("--image", 2),
     "crop": _List("--crop", 2),
     "detector": _Value("--detector"),
     "cnn_device": _Value("--cnn-device"),
+    "cnn_weights": _Value("--cnn-weights"),
+    "cnn_weights_sha256": _Value("--cnn-weights-sha256"),
+    "max_model": _Value("--max-model"),
+    "cnn_diagnostics": _Flag("--cnn-diagnostics"),
     "cnn_wand": _OnOff("--cnn-wand", "--no-cnn-wand"),
+    "cnn_match_diameter": _OnOff("--cnn-match-diameter", "--no-cnn-match-diameter"),
     "cnn_extra_candidates": _Flag("--cnn-extra-candidates"),
+    "cellpose_image": _Value("--cellpose-image"),
+    "cellpose_model": _Value("--cellpose-model"),
+    "cellpose_download": _Value("--cellpose-download"),
     "diameter": _Value("--diameter"),
     "spatial_scale": _Value("--spatial-scale"),
     "threshold": _Value("--threshold"),

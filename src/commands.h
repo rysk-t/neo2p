@@ -116,19 +116,21 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 
 // --run PATH OUTDIR [--planes K,K..] [--paths N,N..] [--channel C] [--mc none|rigid|nonrigid|file|PATH] [--mc-interpolation bilinear|bicubic] [--mc-block N] [--mc-block-um]
 //     [--mc-method neo2p|suite2p] [--mc-whiten P] [--mc-sigma S] [--mc-ref first|spread] [--mc-passes N]
-//     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
+//     [--mc-channel C] [--mc-max-rigid N] [--mc-max-block N] [--xbin N] [--margins T,B,L,R|auto] [--detect-area X,Y,X,Y,...] [--tau S] [--fs HZ] [--nbins N] [--bin N] [--keep-binned] [--movie]
 //     [--data-bin] [--rois FILE] [--threads N] [--no-cells] [--denoise|--no-denoise] [--high-pass N] [--diameter D] [--spatial-scale N] [--optimize]
 //     [--threshold S] [--connected] [--classifier FILE] [--preset rcamp3|jgcamp7f] [--min-size UM] [--auto] [--planes-by-frame N]
-//     [--detector suite2p|lccd|hybrid|neosoma|neosoma-cnn] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--lccd-threshold Z] [--soma-threshold Z] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
-// neoSoma is the default. LCCD finds active somas in time blocks, and Hybrid adds distinct LCCD masks to the Suite2p results.
+//     [--detector suite2p|lccd|neosoma|neosoma-cnn|neosoma-residual-cnn|cellpose-sam|max-cellpose-sam|suite2p-cellpose-sam] [--cellpose-image mean|enhanced|max] [--cellpose-model FILE] [--cellpose-download yes|no] [--cnn-weights FILE.n2pm] [--cnn-weights-sha256 HEX] [--max-model max-1.0|max-1.0n|max-1.1ribo-beta] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--cnn-match-diameter|--no-cnn-match-diameter] [--lccd-threshold Z] [--soma-threshold Z] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
+// neoSoma is the default. LCCD finds active somas in time blocks. The retired hybrid (distinct LCCD masks added to the Suite2p results) is still
+// accepted for earlier scripts, with a notice. Cellpose-SAM reads one image of the bins (cellpose/detector.h: alone, or joined to Max's or Suite2p's ROIs).
 // neoSoma uses anatomy, pooled activity and coherent rings. Auto switches to radial contours on dark-dominant images.
 // LCCD and neoSoma thresholds default to 3.5. neoSoma uses diameter (outer size) and tau/bin duration.
 // --classifier builtin:neosoma-cnn includes extra candidates for trace classification on CNN runs.
 // --[no-]soma-multiscale for --run and --detect: search +/-15% soma diameter for additional
-// review candidates with neoSoma or neoSoma CNN (on by default).
+// review candidates with neoSoma or neoSoma CNN 1.0 Light (on by default).
 // --classifier builtin:neosoma selects the default Neurofinder model for neoSoma detections.
-// neoSoma CNN (Beta) refines near-circular masks by default. Auto tries OpenCL and falls back to CPU.
-// --optimize searches the selected detector (except neoSoma CNN):
+// neoSoma CNN 1.0 Light refines near-circular masks by default. Auto tries OpenCL and falls back to CPU.
+// neoSoma CNN 1.0 Max requires external weights, uses the standard grid and defaults to CPU.
+// --optimize searches the selected detector (except the two CNNs):
 // --optimize-trials N (at most N trials per detector, the current settings first; 0, the default: all), --optimize-bins N
 // (at most N bins searched, 2 or more, a contiguous run from the middle; 1000 by default, 0: all).
 //     [--join PATH2 [--join PATH3 ...]] [--depth N]
@@ -154,7 +156,7 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 // recording or --fs; --bin N frames instead; --keep-binned: kept), the corrected movie (--movie); then the cells
 // (--no-cells: not): detection on the binned movie (--diameter px, 12; Suite2p: --spatial-scale 1 .. 4, estimated
 // when not given; --threshold, threshold_scaling 1; --high-pass; --denoise, PCA blocks of 64 px; --margins left out
-// besides the motion's crop; --detect-area, a polygon as fractions of the image, more than one: their union, ROIs looked
+// besides the motion's crop, auto: found from it, s2p_shared.h's motionMargins; --detect-area, a polygon as fractions of the image, more than one: their union, ROIs looked
 // for inside it only), or the ROIs given (--rois, neo2p::loadRois), their F / Fneu from the recording read again,
 // spks (OASIS, tau), iscell (--classifier FILE, builtin:suite2p, builtin:neosoma or builtin:neosoma-cnn).
 // --preset rcamp3|jgcamp7f: the RCaMP3 or jGCaMP7f settings (rcamp3Preset, jgcamp7fPreset; later options override it);
@@ -163,8 +165,10 @@ int roiCheck(const std::filesystem::path& path, const std::filesystem::path& out
 int runCheck(const std::filesystem::path& path, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);
 
 // --detect BINNED.npy OUTDIR [--image Ly,Lx] [--crop y0,x0] [--diameter D] [--spatial-scale N] [--threshold S]
-//     [--detector suite2p|neosoma|neosoma-cnn] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--cnn-extra-candidates] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
+//     [--detector suite2p|neosoma|neosoma-cnn|neosoma-residual-cnn|cellpose-sam|max-cellpose-sam|suite2p-cellpose-sam] [--cellpose-image mean|enhanced|max] [--cellpose-model FILE] [--cellpose-download yes|no] [--cnn-weights FILE.n2pm] [--cnn-weights-sha256 HEX] [--max-model max-1.0|max-1.0n|max-1.1ribo-beta] [--cnn-diagnostics] [--cnn-device auto|cpu|gpu] [--cnn-wand|--no-cnn-wand] [--cnn-match-diameter|--no-cnn-match-diameter] [--cnn-extra-candidates] [--soma-threshold Z] [--soma-tau-bins B (default 1)] [--soma-polarity auto|bright|dark|both] [--soma-wand|--no-soma-wand]
 // [--noise-reference RAW_BINNED.npy [--noise-floor R | --noise-floor-quantile Q]] [--noise-diagnostics 1]
+// --cnn-match-diameter (both CNN detectors) resamples the bins so that --diameter becomes 12 px. With --cnn-diagnostics
+// the Max stages are then on that grid (cnn_match in detect.json), the masks of stat.json on the image itself.
 // [--threads N]: detection alone on a binned movie (nb x Lyc x Lxc float32, cropped at y0, x0 of an Ly x Lx
 // image): OUTDIR/stat.json, stat.npy, detect.json (sparsery's Vmax, ihop, Vsplit, the scale and its vote), run.txt.
 int detectCheck(const std::filesystem::path& binned, const std::filesystem::path& outDir, int argc, wchar_t** argv, int first);

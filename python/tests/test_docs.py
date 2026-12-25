@@ -114,6 +114,19 @@ class ApiPageTests(unittest.TestCase):
 
 
 class PageTests(unittest.TestCase):
+    def test_cnn_names_and_selectors(self):
+        models = {"neoSoma CNN 1.0 Light": "neosoma-cnn", "neoSoma CNN 1.0 Max": "neosoma-residual-cnn"}
+        for suffix in (".md", ".ja.md"):
+            readme = text(PYTHON / ("README" + suffix))
+            for name, selector in models.items():
+                with self.subTest(language=suffix, name=name):
+                    section = readme.partition("## " + name + "\n")[2].partition("\n## ")[0]
+                    self.assertIn(f'detector="{selector}"', section)
+                    for page in ("api", "settings"):
+                        reference = text(DOCS / (page + suffix))
+                        self.assertIn(name, reference)
+                        self.assertIn(f'"{selector}"', reference)
+
     def test_the_python_examples_are_python(self):
         for page in PAGES:
             for n, code in enumerate(blocks(page, "python")):
