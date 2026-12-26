@@ -1,0 +1,187 @@
+# neo2p: a release's two Python wheels to PyPI, as they are in that GitHub release. Nothing is built here: the macOS
+# files of a release are put in by hand after release.yml (signed and notarized on a Mac with the certificate), and a
+# wheel built again would not be those.
+#
+#   Run workflow (Actions tab)  the tag (vX.Y.Z) and the index: TestPyPI (a trial) or PyPI
+#
+# The release has to be published (not a draft). Its two wheels are downloaded, checked against the release's
+# SHA256SUMS file and looked into (name, version, signature of the macOS program), then uploaded. A file on PyPI can
+# not be replaced, and a version taken down can not be used again: try TestPyPI first.
+#
+# Trusted Publishing (OIDC), no API token: PyPI knows this repository, this file's name (pypi.yml) and the environment
+# (pypi). Those two names are registered at PyPI: do not rename either. Only in the public repository (rysk-t/neo2p);
+# elsewhere the jobs are skipped.
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The release whose wheels are uploaded (vX.Y.Z, e.g. v0.9.8)'
+        required: true
+      index:
+        description: 'Where to: testpypi (a trial) or pypi (can not be undone)'
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  check:
+    if: github.repository == 'rysk-t/neo2p'
+    runs-on: macos-15  # (codesign, for the macOS wheel's program)
+    timeout-minutes: 15
+    outputs:
+      windows: ${{ steps.wheels.outputs.windows }}
+      macos: ${{ steps.wheels.outputs.macos }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INDEX: ${{ inputs.index }}
+    steps:
+      - name: The release's wheels, checked against its SHA256SUMS
+        id: wheels
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a release tag (vX.Y.Z)."
+            exit 1
+          fi
+          version=${TAG#v}
+          windows="neo2p-$version-py3-none-win_amd64.whl"
+          macos="neo2p-$version-py3-none-macosx_14_0_universal2.whl"
+          sums="neo2p-$TAG-SHA256SUMS.txt"
+          # (a draft is not found by its tag with this token; said here too, in case it is)
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [ "$draft" != "false" ]; then
+            echo "::error::The release $TAG is a draft: publish it first (its files may still change)."
+            exit 1
+          fi
+          mkdir dist sums
+          gh release download "$TAG" --dir dist --pattern "$windows" --pattern "$macos"
+          gh release download "$TAG" --dir sums --pattern "$sums"
+          found=$(cd dist && ls | sort | tr '\n' ' ')
+          if [ "$found" != "$macos $windows " ]; then
+            echo "::error::The release $TAG has '$found', not the two wheels $macos and $windows."
+            exit 1
+          fi
+          # The two wheels' lines of the manifest, each once; then the files against them.
+          for name in "$windows" "$macos"; do
+            awk -v name="$name" '$2 == name || $2 == "*" name' "sums/$sums" > "sums/line"
+            if [ "$(wc -l < sums/line | tr -d ' ')" != 1 ] || ! grep -Eq '^[0-9a-f]{64} ' sums/line; then
+              echo "::error::$sums does not have one SHA-256 line for $name."
+              exit 1
+            fi
+            cat sums/line >> sums/wheels
+          done
+          (cd dist && shasum -a 256 --strict -c ../sums/wheels)
+          echo "windows=$(awk -v name="$windows" '$2 == name || $2 == "*" name { print $1 }' sums/wheels)" >> "$GITHUB_OUTPUT"
+          echo "macos=$(awk -v name="$macos" '$2 == name || $2 == "*" name { print $1 }' sums/wheels)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: What is in the wheels (name, version, description, the programs)
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          python -m pip install twine
+          python -m twine check --strict dist/*.whl
+          for wheel in dist/*.whl; do
+            meta=$(unzip -p "$wheel" "neo2p-$version.dist-info/METADATA" | tr -d '\r')
+            if [ "$(printf '%s\n' "$meta" | grep -c -x -e 'Name: neo2p' -e "Version: $version")" != 2 ]; then
+              echo "::error::$wheel is not neo2p $version by its METADATA."
+              exit 1
+            fi
+          done
+          mkdir programs
+          unzip -q "dist/neo2p-$version-py3-none-win_amd64.whl" 'neo2p/bin/*' -d programs/windows
+          unzip -q "dist/neo2p-$version-py3-none-macosx_14_0_universal2.whl" 'neo2p/bin/*' -d programs/macos
+          for file in windows/neo2p/bin/neo2p.exe macos/neo2p/bin/neo2p; do
+            for other in LICENSE NOTICE.md; do
+              test -s "programs/$(dirname "$file")/$other" || { echo "::error::no $other beside $file"; exit 1; }
+            done
+            # (the version the program prints is in it as text, as tools/build_wheel.py checks)
+            if ! LC_ALL=C grep -a -q -E "v${version//./\\.}([^0-9.-]|\$)" "programs/$file"; then
+              echo "::error::$file is not of version $version."
+              exit 1
+            fi
+            if LC_ALL=C grep -a -q -F "v$version-dirty" "programs/$file"; then
+              echo "::error::$file was built from changed files (its version says -dirty)."
+              exit 1
+            fi
+          done
+          # The macOS program: the one signed with a Developer ID, not the ad hoc one release.yml builds
+          # (which a run of release.yml after the files were replaced would have put back).
+          program=programs/macos/neo2p/bin/neo2p
+          chmod +x "$program"
+          codesign --verify --strict --verbose=2 "$program"
+          signed=$(codesign -d --verbose=2 "$program" 2>&1)
+          printf '%s\n' "$signed"
+          if ! printf '%s\n' "$signed" | grep -q '^Authority=Developer ID Application: '; then
+            echo "::error::The macOS wheel's program is not signed with a Developer ID (ad hoc: release.yml's own build?)."
+            exit 1
+          fi
+          archs=$(lipo -archs "$program")
+          if [ "$archs" != "x86_64 arm64" ] && [ "$archs" != "arm64 x86_64" ]; then
+            echo "::error::The macOS wheel's program is '$archs', not universal."
+            exit 1
+          fi
+          actual=$("$program" --version)
+          case "$actual" in "neo2p $TAG ("*")") echo "$actual" ;; *) echo "::error::Unexpected wheel CLI: $actual"; exit 1 ;; esac
+          {
+            echo "### $TAG to $INDEX: the wheels, as in the release"
+            echo
+            echo '```'
+            cat sums/wheels
+            echo "$actual"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: wheels
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: ${{ inputs.index == 'pypi' && 'https://pypi.org/project/neo2p/' || 'https://test.pypi.org/project/neo2p/' }}
+    permissions:
+      id-token: write  # Trusted Publishing; nothing else is given to this job
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: wheels
+          path: dist
+      - name: The same two files as checked
+        env:
+          WINDOWS: ${{ needs.check.outputs.windows }}
+          MACOS: ${{ needs.check.outputs.macos }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          cd dist
+          found=$(ls -A | sort | tr '\n' ' ')
+          if [ "$found" != "neo2p-$version-py3-none-macosx_14_0_universal2.whl neo2p-$version-py3-none-win_amd64.whl " ]; then
+            echo "::error::dist has '$found', not the two wheels."
+            exit 1
+          fi
+          printf '%s  %s\n' "$WINDOWS" "neo2p-$version-py3-none-win_amd64.whl" \
+                            "$MACOS" "neo2p-$version-py3-none-macosx_14_0_universal2.whl" | sha256sum --strict -c -
+      # (v1.14.3; called from this file itself, as Trusted Publishing asks)
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          repository-url: ${{ inputs.index == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          packages-dir: dist
