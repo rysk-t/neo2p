@@ -303,7 +303,7 @@ plane = res.planes[0]
 plane.F, plane.spks, plane.iscell, plane.stat, plane.ops, plane.meanImg
 ```
 
-Settings are the options above with `_` for `-`; `neo2p.load("out")` opens earlier results, `neo2p.detect` / `neo2p.extract` run single stages, and `neo2p.settings_from_suite2p` converts suite2p settings. Install with `pip install neo2p` (on PyPI from v0.9.7, for Windows x64 and macOS 14 or later, with the `neo2p` program inside), or `pip install ./python` from a checkout (the package without the program); details in [python/README.md](python/README.md), with a [tutorial](python/docs/tutorial.md), [every setting](python/docs/settings.md) and an [API reference](python/docs/api.md).
+Settings are the options above with `_` for `-`; `neo2p.load("out")` opens earlier results, `neo2p.detect` / `neo2p.extract` run single stages, and `neo2p.settings_from_suite2p` converts suite2p settings. Install with `pip install neo2p`, or with uv `uv pip install neo2p` (on PyPI from v0.9.7, for Windows x64 and macOS 14 or later, with the `neo2p` program inside), or `pip install ./python` from a checkout (the package without the program); details in [python/README.md](python/README.md), with a [tutorial](python/docs/tutorial.md), [every setting](python/docs/settings.md) and an [API reference](python/docs/api.md).
 
 ## Cell classifier
 

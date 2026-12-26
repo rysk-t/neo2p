@@ -16,6 +16,7 @@ Python 3.9 以降と `numpy` が必要です。コマンドライン版を呼ぶ
 
 ```
 pip install neo2p               # PyPI から（v0.9.7 以降）。neo2p 本体を同梱
+uv pip install neo2p            # uv でも同じ（`uv venv` で作った環境に入ります）。uv のプロジェクトでは `uv add neo2p`
 pip install ./python            # または、このリポジトリのフォルダから。本体は入りません
 ```
 

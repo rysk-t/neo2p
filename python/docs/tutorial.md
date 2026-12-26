@@ -10,7 +10,7 @@ The figure is what the script draws for its own made-up recording (400 frames of
 
 ## Before you start
 
-- `pip install neo2p` (Windows x64 or macOS 14 or later): the package with the `neo2p` program inside. Or `pip install ./python` from a checkout, with the `neo2p` program, v0.9.6 or later, on `PATH` or named in `NEO2P_EXE` ([README](../README.md#install)).
+- `pip install neo2p`, or `uv pip install neo2p` (Windows x64 or macOS 14 or later): the package with the `neo2p` program inside. Or `pip install ./python` from a checkout, with the `neo2p` program, v0.9.6 or later, on `PATH` or named in `NEO2P_EXE` ([README](../README.md#install)).
 - The package needs `numpy`; the figure needs `matplotlib`.
 
 ```

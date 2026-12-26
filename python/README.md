@@ -16,6 +16,7 @@ More than this page:
 
 ```
 pip install neo2p               # from PyPI (v0.9.7 and later), with the neo2p program inside
+uv pip install neo2p            # the same with uv, into the environment `uv venv` made; in a uv project, `uv add neo2p`
 pip install ./python            # or from this repository's folder: the package without the program
 ```
 
