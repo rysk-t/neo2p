@@ -206,10 +206,11 @@ class PostKeysTests(unittest.TestCase):
 @unittest.skipUnless((COMMANDS.parents[1] / "CMakeLists.txt").is_file(), "outside the repository: no CMakeLists.txt")
 class VersionTests(unittest.TestCase):
     def test_the_package_has_the_programs_version(self):  # a release changes CMakeLists.txt's: these two with it
+        # (or the program's with .postN: the package alone released again, with the same programs)
         cmake = (COMMANDS.parents[1] / "CMakeLists.txt").read_text("utf-8")
         version = re.search(r"project\(neo2p VERSION ([0-9.]+)", cmake)[1]
-        self.assertEqual(neo2p.__version__, version, "python/neo2p/__init__.py")
-        self.assertIn(f'\nversion = "{version}"\n', (COMMANDS.parents[1] / "python" / "pyproject.toml").read_text("utf-8"))
+        self.assertEqual(re.sub(r"\.post\d+$", "", neo2p.__version__), version, "python/neo2p/__init__.py")
+        self.assertIn(f'\nversion = "{neo2p.__version__}"\n', (COMMANDS.parents[1] / "python" / "pyproject.toml").read_text("utf-8"))
 
 
 class FromSuite2pTests(unittest.TestCase):

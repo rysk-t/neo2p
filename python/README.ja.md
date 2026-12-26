@@ -4,7 +4,7 @@
 
 `neo2p` パッケージは、neo2p のコマンドライン版を Python（Jupyter、解析スクリプト）から実行し、suite2p 形式の結果を読み込みます。形は suite2p の API に合わせています（`default_settings()`、処理一式を 1 回で呼ぶ関数、段階ごとの関数）。
 
-Python 3.9 以降と `numpy` が必要です。コマンドライン版を呼ぶ関数には `neo2p` 本体（配布版または自分でビルドしたもの）も必要です。コマンドラインと同じオプションを渡すと同じファイルができます。
+Python 3.9 以降と `numpy` が必要です。コマンドライン版を呼ぶ関数には `neo2p` 本体も必要です。`pip install neo2p` で入れた場合は、パッケージに同梱されています。リポジトリのフォルダから入れた場合は、配布版か自分でビルドしたものを別に用意します。コマンドラインと同じオプションを渡すと同じファイルができます。
 
 このページのほかに、次の文書があります。
 
@@ -27,13 +27,14 @@ PyPI にあるのは Windows（x64）用と macOS 14 以降（Apple シリコン
 ### 本体を同梱した wheel
 
 ```
-python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7-py3-none-win_amd64.whl
-pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
+python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
+pip install dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
 ```
 
-- `tools/build_wheel.py` は、配布用の zip（Windows または macOS）から wheel を作ります。その zip の `neo2p` 本体、`LICENSE`、`NOTICE.md` が入ります。この wheel を `pip install` すれば、ほかの設定は要りません。`neo2p-view` は入りません。
+- `tools/build_wheel.py` は、配布用の zip（Windows または macOS）から wheel を作ります。その zip の `neo2p` 本体、GUI の `neo2p-view`、`LICENSE`、`NOTICE.md` が入ります。この wheel を `pip install` すれば、ほかの設定は要りません。
+- 0.9.7.post1 から、wheel に GUI と `neo2p-view` コマンドが入ります。インストールした環境で `neo2p-view` を実行するとウィンドウが開き、`neo2p-view recording.tif` で録画を開けます。引数はそのまま GUI に渡ります。最初の 0.9.7 の wheel に入っているのはコマンドライン版だけです。`pip install -U neo2p` で 0.9.7.post1 になります（本体は同じ v0.9.7 で、GUI が加わります）。
 - wheel は 1 つの OS 向け（`win_amd64` または `macosx_14_0_universal2`）で、Python は 3.9 以降のどれでも使えます。どの OS の上でも作れます。`build` パッケージが必要です。
-- パッケージと同じ版の zip だけを受け付けます。Intel MKL を使ったビルドと、未コミットの変更を含むビルドは拒否します。
+- パッケージと同じ版の zip だけを受け付けます（パッケージが X.Y.Z.postN のときは X.Y.Z の zip。本体はそのままで、パッケージだけを出し直した版です）。Intel MKL を使ったビルドと、未コミットの変更を含むビルドは拒否します。
 - Windows 用と Intel Mac 用の本体は AVX2 対応の CPU が必要です。対応していない CPU では、どの呼び出しも本体のメッセージつきの `Neo2pError` になります。
 - v0.9.6 から、[リリースページ](https://github.com/rysk-t/neo2p/releases)に zip と並べてこの 2 つの wheel を置いています。v0.9.7 からは同じ 2 つのファイルが [PyPI](https://pypi.org/project/neo2p/) にもあり、`pip install neo2p` でどちらかが入ります。
 

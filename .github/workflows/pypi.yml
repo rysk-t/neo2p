@@ -3,9 +3,11 @@
 # wheel built again would not be those.
 #
 #   Run workflow (Actions tab)  the tag (vX.Y.Z) and the index: TestPyPI (a trial) or PyPI
+#                               post: N for the wheels X.Y.Z.postN of that release (the package alone released
+#                               again, with the same programs: tools/build_wheel.py), empty for the wheels X.Y.Z
 #
 # The release has to be published (not a draft). Its two wheels are downloaded, checked against the release's
-# SHA256SUMS file and looked into (name, version, signature of the macOS program), then uploaded. A file on PyPI can
+# SHA256SUMS file and looked into (name, version, signatures of the macOS programs), then uploaded. A file on PyPI can
 # not be replaced, and a version taken down can not be used again: try TestPyPI first.
 #
 # Trusted Publishing (OIDC), no API token: PyPI knows this repository, this file's name (pypi.yml) and the environment
@@ -19,6 +21,10 @@ on:
       tag:
         description: 'The release whose wheels are uploaded (vX.Y.Z, e.g. v0.9.8)'
         required: true
+      post:
+        description: 'N, to upload the wheels X.Y.Z.postN of that release; empty for the wheels X.Y.Z'
+        required: false
+        default: ''
       index:
         description: 'Where to: testpypi (a trial) or pypi (can not be undone)'
         type: choice
@@ -29,11 +35,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pypi-${{ inputs.tag }}
+  group: pypi-${{ inputs.tag }}-${{ inputs.post }}
   cancel-in-progress: false
 
 env:
   TAG: ${{ inputs.tag }}
+  POST: ${{ inputs.post }}
 
 jobs:
   check:
@@ -56,7 +63,11 @@ jobs:
             echo "::error::'$TAG' is not a release tag (vX.Y.Z)."
             exit 1
           fi
-          version=${TAG#v}
+          if ! [[ "$POST" =~ ^([1-9][0-9]*)?$ ]]; then
+            echo "::error::post: '$POST' is not a number (N of X.Y.Z.postN) or empty."
+            exit 1
+          fi
+          version=${TAG#v}${POST:+.post$POST}  # the wheels'; the programs in them are of the tag's
           windows="neo2p-$version-py3-none-win_amd64.whl"
           macos="neo2p-$version-py3-none-macosx_14_0_universal2.whl"
           sums="neo2p-$TAG-SHA256SUMS.txt"
@@ -92,7 +103,8 @@ jobs:
       - name: What is in the wheels (name, version, description, the programs)
         run: |
           set -euo pipefail
-          version=${TAG#v}
+          version=${TAG#v}${POST:+.post$POST}
+          programs=${TAG#v}
           python -m pip install twine
           python -m twine check --strict dist/*.whl
           for wheel in dist/*.whl; do
@@ -101,44 +113,66 @@ jobs:
               echo "::error::$wheel is not neo2p $version by its METADATA."
               exit 1
             fi
+            # (the description is PyPI's page: a link that only the repository resolves is broken there)
+            if printf '%s\n' "$meta" | grep -o -E '\]\([^)[:space:]]+\)' | grep -v -E '^\]\((https?://|#)' ; then
+              echo "::error::$wheel's description has the links above, which PyPI's page can not follow."
+              exit 1
+            fi
           done
           mkdir programs
           unzip -q "dist/neo2p-$version-py3-none-win_amd64.whl" 'neo2p/bin/*' -d programs/windows
           unzip -q "dist/neo2p-$version-py3-none-macosx_14_0_universal2.whl" 'neo2p/bin/*' -d programs/macos
-          for file in windows/neo2p/bin/neo2p.exe macos/neo2p/bin/neo2p; do
+          for os in windows macos; do
             for other in LICENSE NOTICE.md; do
-              test -s "programs/$(dirname "$file")/$other" || { echo "::error::no $other beside $file"; exit 1; }
+              test -s "programs/$os/neo2p/bin/$other" || { echo "::error::no $other in the $os wheel's bin folder"; exit 1; }
             done
+          done
+          app=programs/macos/neo2p/bin/neo2p-view.app
+          for file in windows/neo2p/bin/neo2p.exe windows/neo2p/bin/neo2p-view.exe macos/neo2p/bin/neo2p macos/neo2p/bin/neo2p-view.app/Contents/MacOS/neo2p-view; do
+            test -s "programs/$file" || { echo "::error::no $file in the wheel"; exit 1; }
             # (the version the program prints is in it as text, as tools/build_wheel.py checks)
-            if ! LC_ALL=C grep -a -q -E "v${version//./\\.}([^0-9.-]|\$)" "programs/$file"; then
-              echo "::error::$file is not of version $version."
+            if ! LC_ALL=C grep -a -q -E "v${programs//./\\.}([^0-9.-]|\$)" "programs/$file"; then
+              echo "::error::$file is not of version $programs."
               exit 1
             fi
-            if LC_ALL=C grep -a -q -F "v$version-dirty" "programs/$file"; then
+            if LC_ALL=C grep -a -q -F "v$programs-dirty" "programs/$file"; then
               echo "::error::$file was built from changed files (its version says -dirty)."
               exit 1
             fi
           done
-          # The macOS program: the one signed with a Developer ID, not the ad hoc one release.yml builds
-          # (which a run of release.yml after the files were replaced would have put back).
+          for wheel in dist/*.whl; do
+            if ! unzip -p "$wheel" "neo2p-$version.dist-info/entry_points.txt" | tr -d '\r' | grep -q -x 'neo2p-view = neo2p._view:main'; then
+              echo "::error::$wheel has no neo2p-view command."
+              exit 1
+            fi
+          done
+          # The macOS programs: the ones signed with a Developer ID, not the ad hoc ones release.yml builds
+          # (which a run of release.yml after the files were replaced would have put back). The app as a whole:
+          # nothing added to it or missing from it, and its notarization ticket with it.
           program=programs/macos/neo2p/bin/neo2p
-          chmod +x "$program"
+          chmod +x "$program" "$app/Contents/MacOS/neo2p-view"
           codesign --verify --strict --verbose=2 "$program"
-          signed=$(codesign -d --verbose=2 "$program" 2>&1)
-          printf '%s\n' "$signed"
-          if ! printf '%s\n' "$signed" | grep -q '^Authority=Developer ID Application: '; then
-            echo "::error::The macOS wheel's program is not signed with a Developer ID (ad hoc: release.yml's own build?)."
-            exit 1
-          fi
-          archs=$(lipo -archs "$program")
-          if [ "$archs" != "x86_64 arm64" ] && [ "$archs" != "arm64 x86_64" ]; then
-            echo "::error::The macOS wheel's program is '$archs', not universal."
-            exit 1
-          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          for signed_file in "$program" "$app"; do
+            signed=$(codesign -d --verbose=2 "$signed_file" 2>&1)
+            printf '%s\n' "$signed"
+            if ! printf '%s\n' "$signed" | grep -q '^Authority=Developer ID Application: '; then
+              echo "::error::$signed_file is not signed with a Developer ID (ad hoc: release.yml's own build?)."
+              exit 1
+            fi
+          done
+          for binary in "$program" "$app/Contents/MacOS/neo2p-view"; do
+            archs=$(lipo -archs "$binary")
+            if [ "$archs" != "x86_64 arm64" ] && [ "$archs" != "arm64 x86_64" ]; then
+              echo "::error::$binary is '$archs', not universal."
+              exit 1
+            fi
+          done
           actual=$("$program" --version)
           case "$actual" in "neo2p $TAG ("*")") echo "$actual" ;; *) echo "::error::Unexpected wheel CLI: $actual"; exit 1 ;; esac
           {
-            echo "### $TAG to $INDEX: the wheels, as in the release"
+            echo "### neo2p $version ($TAG) to $INDEX: the wheels, as in the release"
             echo
             echo '```'
             cat sums/wheels
@@ -171,7 +205,7 @@ jobs:
           MACOS: ${{ needs.check.outputs.macos }}
         run: |
           set -euo pipefail
-          version=${TAG#v}
+          version=${TAG#v}${POST:+.post$POST}
           cd dist
           found=$(ls -A | sort | tr '\n' ' ')
           if [ "$found" != "neo2p-$version-py3-none-macosx_14_0_universal2.whl neo2p-$version-py3-none-win_amd64.whl " ]; then

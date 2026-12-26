@@ -69,7 +69,7 @@ Workflow helpers in `Signal Extraction`:
 
 ## GUI: `neo2p-view`
 
-Available on Windows (`neo2p-view.exe`) and macOS 14+ (`neo2p-view.app`). Also launchable from a terminal as `neo2p-view [PATH]` (`.dat`, `Config_*.txt`, `.tif`, `.nd2`, `.dcimg`, or folder).
+Available on Windows (`neo2p-view.exe`) and macOS 14+ (`neo2p-view.app`). Also launchable from a terminal as `neo2p-view [PATH]` (`.dat`, `Config_*.txt`, `.tif`, `.nd2`, `.dcimg`, or folder). From 0.9.7.post1, `pip install neo2p` also installs it, with the command `neo2p-view`.
 
 Since v0.9.7 the tooltips are short; the fuller explanations are in [details behind the tooltips](docs/gui-tooltips.md).
 

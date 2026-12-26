@@ -1,5 +1,5 @@
 # neo2p: the downloads, built on GitHub from a tag: Windows (tools\package_windows.bat: Intel icx, AVX2, without MKL) and
-# macOS (tools/package_macos.sh: universal), with a Python wheel built from each ZIP and a SHA-256 manifest.
+# macOS (tools/package_macos.sh: universal), with a Python wheel built from each ZIP (the two programs inside) and a SHA-256 manifest.
 # Put all five files in the tag's draft release (made if there is none). A published
 # release is not touched: its files are changed by hand.
 #
@@ -122,6 +122,9 @@ jobs:
           $short = '${{ needs.prepare.outputs.sha }}'.Substring(0, 7)
           $actual = & $env:NEO2P_EXE --version
           if ($LASTEXITCODE -ne 0 -or $actual -ne "neo2p $env:TAG ($short)") { throw "Unexpected wheel CLI: $actual" }
+          $view = python -I -c 'from neo2p import _view; print(_view.view_path())'
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $view -PathType Leaf)) { throw "The Windows wheel does not contain the window program: $view" }
+          if (-not (Get-Command neo2p-view -ErrorAction SilentlyContinue)) { throw 'The Windows wheel did not install the neo2p-view command' }
           python -m unittest discover -s python/tests -v
           if ($LASTEXITCODE -ne 0) { throw 'Python API tests failed against the Windows wheel' }
           python tools/test_build_wheel.py -v
@@ -178,6 +181,11 @@ jobs:
             echo "::error::Unexpected wheel CLI: $actual"
             exit 1
           fi
+          # The window program as the wheel installs it: the command, and the app with its signature whole.
+          view=$(python -I -c 'from neo2p import _view; print(_view.view_path())')
+          test -x "$view" || { echo "::error::The macOS wheel does not contain the window program: $view"; exit 1; }
+          command -v neo2p-view > /dev/null || { echo "::error::The macOS wheel did not install the neo2p-view command"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "${view%/Contents/MacOS/neo2p-view}"
           # Match Python's physical working directory for relative-path tests.
           mkdir -p "$RUNNER_TEMP/api-temp"
           TMPDIR=$(cd "$RUNNER_TEMP/api-temp" && pwd -P)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neo2p"
-version = "0.9.7"
+version = "0.9.7.post1"
 description = "neo2p from Python: runs the neo2p two-photon processing program and reads its suite2p-format results"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -21,6 +21,7 @@ Documentation = "https://github.com/rysk-t/neo2p/tree/main/python"
 [tool.setuptools]
 packages = ["neo2p"]
 
-# The neo2p program, when it is there: tools/build_wheel.py puts it in for a wheel of one platform.
+# The neo2p program, when it is there: tools/build_wheel.py puts it in for a wheel of one platform, with the window
+# program (and then takes all of bin, and adds the command neo2p-view).
 [tool.setuptools.package-data]
 neo2p = ["bin/*"]

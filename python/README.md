@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 The `neo2p` package runs the neo2p command-line program from Python (Jupyter, analysis scripts) and reads its results, which are in suite2p's file formats. Its shape follows suite2p's API: `default_settings()`, one call for the whole pipeline, and functions for single stages.
 
-Use Python 3.9 or later with `numpy`. The native functions also need the `neo2p` program (a release download or your own build). They write the same files as the command line with the same options.
+Use Python 3.9 or later with `numpy`. The native functions also need the `neo2p` program: `pip install neo2p` brings it inside the package; the package installed from the repository's folder needs a release download or your own build. They write the same files as the command line with the same options.
 
 More than this page:
 
@@ -27,13 +27,14 @@ The program is looked for in this order: the `exe=` argument, the environment va
 ### A wheel with the program inside
 
 ```
-python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7-py3-none-win_amd64.whl
-pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
+python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
+pip install dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
 ```
 
-- `tools/build_wheel.py` makes a wheel from a download's zip (Windows or macOS), with that zip's `neo2p` program, `LICENSE` and `NOTICE.md` inside. After `pip install` of it nothing else has to be set up. `neo2p-view` is not in it.
+- `tools/build_wheel.py` makes a wheel from a download's zip (Windows or macOS), with that zip's `neo2p` program, its window program `neo2p-view`, `LICENSE` and `NOTICE.md` inside. After `pip install` of it nothing else has to be set up.
+- From 0.9.7.post1 the wheel has the window program and the command `neo2p-view`: in the environment it was installed into, `neo2p-view` opens the window and `neo2p-view recording.tif` opens a recording; every argument goes to the program as it is. The first 0.9.7 wheels have the command-line program only: `pip install -U neo2p` brings 0.9.7.post1, the same v0.9.7 programs with the window program added.
 - The wheel is for one platform (`win_amd64`, or `macosx_14_0_universal2`) and any Python from 3.9. It can be made on any system. It needs the `build` package.
-- It takes only a zip of the package's own version, and refuses a build with Intel MKL or one made from uncommitted files.
+- It takes only a zip of the package's own version (for a package X.Y.Z.postN, the zip of X.Y.Z: the package released again with the same programs), and refuses a build with Intel MKL or one made from uncommitted files.
 - The Windows and Intel Mac programs need a processor with AVX2. On one without, every call raises `Neo2pError` with the program's message.
 - From v0.9.6 the [release page](https://github.com/rysk-t/neo2p/releases) has these two wheels beside the zips. From v0.9.7 the same two files are on [PyPI](https://pypi.org/project/neo2p/): `pip install neo2p` installs one of them.
 

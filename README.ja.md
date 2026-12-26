@@ -65,7 +65,7 @@ Windows の実行ファイルには発行元の署名がないため、初回の
 
 ## GUI: `neo2p-view`
 
-Windows（`neo2p-view.exe`）および macOS 14 以降（`neo2p-view.app`）で利用できます。ターミナルから `neo2p-view [PATH]`（`.dat`、`Config_*.txt`、`.tif`、`.nd2`、`.dcimg`、またはフォルダ）として起動することも可能です。
+Windows（`neo2p-view.exe`）および macOS 14 以降（`neo2p-view.app`）で利用できます。ターミナルから `neo2p-view [PATH]`（`.dat`、`Config_*.txt`、`.tif`、`.nd2`、`.dcimg`、またはフォルダ）として起動することも可能です。0.9.7.post1 からは `pip install neo2p` でも入り、`neo2p-view` コマンドで起動できます。
 
 v0.9.7 からツールチップは短くしてあります。詳しい説明は[ツールチップの詳しい説明](docs/gui-tooltips.ja.md)にあります。
 
