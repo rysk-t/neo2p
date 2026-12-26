@@ -2,11 +2,24 @@
 
 English | [日本語](README.ja.md)
 
+Use the neo2p GUI or a Python script to analyze two-photon calcium imaging recordings and save results in suite2p format.
+
+## GUI quick start
+
+On Windows x64 or macOS 14+ (Apple silicon or Intel), open a terminal and run both commands in the same Python 3.9+ environment.
+
+```sh
+pip install neo2p
+neo2p-view
+```
+
+Click **Open...** on the start screen and choose a recording, or drop the file onto the window. To open a file directly, run `neo2p-view recording.tif`.
+
+If you installed 0.9.7, run `pip install -U neo2p` first. The GUI is included from 0.9.7.post1 onward.
+
+## Python API
+
 The `neo2p` package runs the neo2p command-line program from Python (Jupyter, analysis scripts) and reads its results, which are in suite2p's file formats. Its shape follows suite2p's API: `default_settings()`, one call for the whole pipeline, and functions for single stages.
-
-Use Python 3.9 or later with `numpy`. The native functions also need the `neo2p` program: `pip install neo2p` brings it inside the package; the package installed from the repository's folder needs a release download or your own build. They write the same files as the command line with the same options.
-
-More than this page:
 
 - [Tutorial](docs/tutorial.md): one recording from the file to a figure, with a script to run.
 - [Settings](docs/settings.md): every setting of `run()`, its values and its default.
@@ -14,11 +27,10 @@ More than this page:
 
 ## Install
 
-```
-pip install neo2p               # from PyPI (v0.9.7 and later), with the neo2p program inside
-uv pip install neo2p            # the same with uv, into the environment `uv venv` made; in a uv project, `uv add neo2p`
-pip install ./python            # or from this repository's folder: the package without the program
-```
+The PyPI package includes the `neo2p` program and GUI. The installer also installs `numpy`.
+
+- **With uv**, run `uv pip install neo2p` or, in a uv project, `uv add neo2p`.
+- **From a checkout**, `pip install ./python` installs only the Python package, without the `neo2p-view` command. To run the pipeline, download the `neo2p` program separately or build it yourself.
 
 PyPI has two wheels, for Windows (x64) and for macOS 14 or later (Apple silicon and Intel), and no source distribution: on another system (Linux, an older macOS) `pip install neo2p` finds nothing to install. There is no `neo2p` program for Linux; the package from the repository's folder installs there, and `neo2p.load` reads results without the program.
 
@@ -27,16 +39,15 @@ The program is looked for in this order: the `exe=` argument, the environment va
 ### A wheel with the program inside
 
 ```
-python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
-pip install dist/neo2p-0.9.7.post1-py3-none-win_amd64.whl
+python tools/build_wheel.py dist/neo2p-v0.9.7-windows-x64.zip      # -> dist/neo2p-0.9.7.post2-py3-none-win_amd64.whl
+pip install dist/neo2p-0.9.7.post2-py3-none-win_amd64.whl
 ```
 
 - `tools/build_wheel.py` makes a wheel from a download's zip (Windows or macOS), with that zip's `neo2p` program, its window program `neo2p-view`, `LICENSE` and `NOTICE.md` inside. After `pip install` of it nothing else has to be set up.
-- From 0.9.7.post1 the wheel has the window program and the command `neo2p-view`: in the environment it was installed into, `neo2p-view` opens the window and `neo2p-view recording.tif` opens a recording; every argument goes to the program as it is. The first 0.9.7 wheels have the command-line program only: `pip install -U neo2p` brings 0.9.7.post1, the same v0.9.7 programs with the window program added.
 - The wheel is for one platform (`win_amd64`, or `macosx_14_0_universal2`) and any Python from 3.9. It can be made on any system. It needs the `build` package.
 - It takes only a zip of the package's own version (for a package X.Y.Z.postN, the zip of X.Y.Z: the package released again with the same programs), and refuses a build with Intel MKL or one made from uncommitted files.
 - The Windows and Intel Mac programs need a processor with AVX2. On one without, every call raises `Neo2pError` with the program's message.
-- From v0.9.6 the [release page](https://github.com/rysk-t/neo2p/releases) has these two wheels beside the zips. From v0.9.7 the same two files are on [PyPI](https://pypi.org/project/neo2p/): `pip install neo2p` installs one of them.
+- Windows and macOS wheels are available on [GitHub Releases](https://github.com/rysk-t/neo2p/releases) from v0.9.6 and on [PyPI](https://pypi.org/project/neo2p/) from v0.9.7.
 
 ## Run the pipeline
 

@@ -2,11 +2,28 @@
 
 [English](README.md)
 
-neo2p は、二光子カルシウムイメージング記録をオフライン解析するための C++ 製ツールです。揺れ補正、サマリー画像作成、細胞検出、蛍光トレース抽出、スパイク推定、細胞判定までを一貫して処理できます。GUI（`neo2p-view`）とコマンドライン（`neo2p`）の両方を備え、結果を suite2p 形式で書き出します。
+neo2p は二光子カルシウムイメージングの記録をオフラインで解析し、結果を suite2p 形式で保存します。
+
+## GUI のクイックスタート
+
+Windows x64 または macOS 14 以降（Apple シリコン・Intel）に対応しています。Python 3.9 以降の環境を有効にし、同じターミナルで次の 2 行を順に実行してください。
+
+```sh
+pip install neo2p
+neo2p-view
+```
+
+起動画面の **Open...** で記録ファイルを選ぶか、ウィンドウにファイルをドロップします。`neo2p-view recording.tif` でファイルを直接開くこともできます。
+
+0.9.7 をインストール済みの場合は、先に `pip install -U neo2p` で更新してください。GUI は 0.9.7.post1 から同梱されています。
+
+**Python を使わない場合**は、[Releases](https://github.com/rysk-t/neo2p/releases) から OS に合う zip をダウンロードして展開し、Windows では `neo2p-view.exe`、macOS では `neo2p-view.app` をダブルクリックします。
 
 研究室の顕微鏡画像解析向けに開発した研究用ソフトウェアであり、suite2p の開発元とは**無関係**です。現状のまま無保証で提供されます（GPL-3.0、[LICENSE](LICENSE)）。利用および結果の扱いは自己責任で行ってください。
 
 ## 特徴
+
+C++ 製の GUI（`neo2p-view`）とコマンドライン版（`neo2p`）のどちらでも、揺れ補正、サマリー画像作成、細胞検出、蛍光トレース抽出、スパイク推定、細胞判定までを一貫して処理できます。
 
 - **単体実行ファイル（インストール不要）**: GUI（`neo2p-view`）と CLI（`neo2p`）は Windows / macOS 14 以降で zip を展開するだけで動きます。Python、ランタイム、管理者権限、CUDA GPU は不要です。
 - **中間ファイルを残さない**: 元の記録ファイルを変換せず直接読み込み、揺れ補正後の動画も明示指定しない限り書き出しません。検出用のビン動画は一時フォルダに作成され終了後に自動削除されるため、ディスクに残るのは解析結果と小さな揺れ補正テーブルのみです。
@@ -20,23 +37,23 @@ neo2p は、二光子カルシウムイメージング記録をオフライン�
 
 ## 入手方法
 
-[Releases](https://github.com/rysk-t/neo2p/releases) から OS に合う zip をダウンロードして展開するだけで使えます。
+[Releases](https://github.com/rysk-t/neo2p/releases) で次の zip を選びます。
 
-- **Windows（64 ビット）**: `neo2p-<version>-windows-x64.zip`。「Windows によって PC が保護されました」と表示された場合は **「詳細情報」→「実行」** を選びます。
+- **Windows x64**: `neo2p-<version>-windows-x64.zip`。
 - **macOS（14 以降、Apple シリコン / Intel）**: `neo2p-<version>-macos.zip`。Apple の Developer ID で署名し、Apple の公証を受けています（v0.9.7 以降）。ダウンロードしたほかのアプリと同じように開けます。
 
 x86-64 環境では **AVX2 と FMA に対応する CPU** が必要です（Intel Haswell / 2013 年以降、または AMD Excavator / Ryzen 以降。一部の Pentium・Celeron・Atom は非対応）。Apple シリコンにはこの制約はありません。
 
-Windows の実行ファイルには発行元の署名がないため、初回のみ Windows の確認ダイアログが表示されます。macOS の実行ファイルは Apple の Developer ID で署名し、公証を受けています。自分でビルドする場合は[ソースからビルド](#ソースからビルド)を参照してください。
+自分でビルドする場合は[ソースからビルド](#ソースからビルド)を参照してください。
 
-## クイックスタート
+### 配布版の初回起動
 
-初回だけ、OS のセキュリティ確認を通します（Windows の実行ファイルには発行元の署名がありません。macOS のものは署名・公証済みです）。
-
-- **Windows**: 展開する前に zip を右クリック →「プロパティ」→「許可する」にチェック →「OK」。そのあと展開すれば確認は出ません。展開済みで「Windows によって PC が保護されました」と出たら **「詳細情報」→「実行」**。
+- **Windows**: 実行ファイルは未署名です。展開する前に zip を右クリック →「プロパティ」→「許可する」にチェック →「OK」。そのあと展開すれば確認は出ません。展開済みで「Windows によって PC が保護されました」と出たら **「詳細情報」→「実行」**。
 - **macOS**: `neo2p-view.app` を開き、インターネットからダウンロードしたアプリを開くかどうかの確認で **「開く」** を押します。コマンドライン版の `neo2p` も公証済みで、初回の実行時に macOS がオンラインで確認します。（v0.9.7 より前の版は公証を受けていません。**「システム設定」→「プライバシーとセキュリティ」→「このまま開く」** で許可するか、ターミナルで `xattr -dr com.apple.quarantine <展開したフォルダ>` を実行してください。）
 
-1. `neo2p-view.exe`（または `neo2p-view.app`）を起動し、起動画面（`Open`、`Open folder...`、履歴一覧、またはドラッグ＆ドロップ）から記録を開きます。
+## 記録を解析する
+
+1. 起動画面の `Open...`、`Open folder...`、履歴一覧、またはドラッグ＆ドロップで記録を開きます。
 2. スライダーや `Play` で時間軸を確認し、`Proj`（平均・標準偏差・最大投影）や `Display`（コントラスト・LUT）で見え方を調整します。
 3. `Pre-processing` → `Compute` で揺れ補正を測定します。すでに `Signal Extraction` で測定した場合は、`Load saved` で補正済みの動画を表示できます。
 4. `Signal Extraction` を開き、フレームレートと減衰時定数（`tau`）を確認（または **Quick config...** / プリセットを選択）して `Run`（あるいは `Auto-optimize and re-run`）を押します。
@@ -65,7 +82,7 @@ Windows の実行ファイルには発行元の署名がないため、初回の
 
 ## GUI: `neo2p-view`
 
-Windows（`neo2p-view.exe`）および macOS 14 以降（`neo2p-view.app`）で利用できます。ターミナルから `neo2p-view [PATH]`（`.dat`、`Config_*.txt`、`.tif`、`.nd2`、`.dcimg`、またはフォルダ）として起動することも可能です。0.9.7.post1 からは `pip install neo2p` でも入り、`neo2p-view` コマンドで起動できます。
+ターミナルから `neo2p-view [PATH]` で起動できます（`.dat`、`Config_*.txt`、`.tif`、`.nd2`、`.dcimg`、またはフォルダ）。
 
 v0.9.7 からツールチップは短くしてあります。詳しい説明は[ツールチップの詳しい説明](docs/gui-tooltips.ja.md)にあります。
 
@@ -299,7 +316,7 @@ plane = res.planes[0]
 plane.F, plane.spks, plane.iscell, plane.stat, plane.ops, plane.meanImg
 ```
 
-設定の名前は、上のオプションの `-` を `_` にしたものです。`neo2p.load("out")` で以前の結果を開き、`neo2p.detect` / `neo2p.extract` で段階ごとに実行し、`neo2p.settings_from_suite2p` で suite2p の設定を変換できます。インストールは `pip install neo2p`、uv なら `uv pip install neo2p` です（PyPI には v0.9.7 から。Windows x64 と macOS 14 以降向けで、`neo2p` 本体を同梱しています）。リポジトリのフォルダから `pip install ./python` でも入ります（本体は入りません）。詳しくは [python/README.ja.md](python/README.ja.md) を見てください。[チュートリアル](python/docs/tutorial.ja.md)、[設定の全項目](python/docs/settings.ja.md)、[API の一覧](python/docs/api.ja.md)もあります。
+設定の名前は、上のオプションの `-` を `_` にしたものです。`neo2p.load("out")` で以前の結果を開き、`neo2p.detect` / `neo2p.extract` で段階ごとに実行し、`neo2p.settings_from_suite2p` で suite2p の設定を変換できます。uv では `uv pip install neo2p` でインストールできます。詳しくは [python/README.ja.md](python/README.ja.md) を見てください。[チュートリアル](python/docs/tutorial.ja.md)、[設定の全項目](python/docs/settings.ja.md)、[API の一覧](python/docs/api.ja.md)もあります。
 
 ## 細胞分類器
 

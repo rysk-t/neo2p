@@ -2,11 +2,28 @@
 
 [日本語](README.ja.md)
 
-neo2p is an offline C++ processing tool for two-photon calcium imaging: motion correction, summary images, cell detection, fluorescence trace extraction, spike deconvolution, and cell classification. It ships as a GUI (`neo2p-view`) and a CLI (`neo2p`) and writes results in suite2p format.
+neo2p processes two-photon calcium imaging recordings offline and saves results in suite2p format.
+
+## GUI quick start
+
+On Windows x64 or macOS 14+ (Apple silicon or Intel), open a terminal and run both commands in the same Python 3.9+ environment.
+
+```sh
+pip install neo2p
+neo2p-view
+```
+
+Click **Open...** on the start screen and choose a recording, or drop the file onto the window. To open a file directly, run `neo2p-view recording.tif`.
+
+If you installed 0.9.7, run `pip install -U neo2p` first. The GUI is included from 0.9.7.post1 onward.
+
+**Without Python**, download and unzip the archive for your OS from [Releases](https://github.com/rysk-t/neo2p/releases). Double-click `neo2p-view.exe` on Windows or `neo2p-view.app` on macOS.
 
 Developed in our lab for two-photon microscopy analysis; **not** affiliated with the suite2p authors. Provided as is, without warranty (GPL-3.0, [LICENSE](LICENSE)). Use it at your own risk.
 
 ## Features
+
+Both the GUI (`neo2p-view`) and the CLI (`neo2p`) use the same C++ pipeline for motion correction, summary images, cell detection, fluorescence trace extraction, spike deconvolution and cell classification.
 
 - **Standalone executables, no installation.** `neo2p-view` (GUI) and `neo2p` (CLI) run directly after unzipping on Windows and macOS 14+. No Python, runtime, administrator rights, or CUDA GPU required.
 - **No intermediate files.** Raw recordings are read directly without conversion, and motion-corrected movies are written only if requested. Detection uses a temporary binned movie that is deleted automatically when done, leaving only results and a small motion-shift table on disk.
@@ -24,23 +41,23 @@ Developed in our lab for two-photon microscopy analysis; **not** affiliated with
 
 ## Download
 
-Download the archive for your OS from [Releases](https://github.com/rysk-t/neo2p/releases) and unzip it.
+Choose the zip for your OS on [Releases](https://github.com/rysk-t/neo2p/releases).
 
-- **Windows (64-bit)**: `neo2p-<version>-windows-x64.zip`. If SmartScreen warns "Windows protected your PC", click **More info → Run anyway**.
+- **Windows x64**: `neo2p-<version>-windows-x64.zip`.
 - **macOS (14+, Apple silicon & Intel)**: `neo2p-<version>-macos.zip`. Signed with an Apple Developer ID and notarized by Apple (v0.9.7 and later), so it opens like any downloaded app.
 
 On x86-64, an **AVX2- and FMA-capable CPU** is required (Intel Haswell / 2013+ or AMD Excavator / Ryzen+; some low-end Pentium, Celeron, and Atom CPUs lack these instructions). Apple silicon has no extra CPU requirement.
 
-The Windows binaries are not signed with a publisher certificate, so Windows prompts once on first run. The macOS binaries are signed with an Apple Developer ID and notarized. To compile yourself, see [Build from source](#build-from-source).
+To compile yourself, see [Build from source](#build-from-source).
 
-## Quick start
+### First launch of the downloaded app
 
-The first time only, get past the OS security check (the Windows binaries carry no publisher signature; the macOS ones are signed and notarized):
-
-- **Windows**: before unzipping, right-click the zip → **Properties** → tick **Unblock** → **OK**, then unzip; no prompt appears. If you unzipped first and see "Windows protected your PC", click **More info → Run anyway**.
+- **Windows**: The executables are unsigned. Before unzipping, right-click the zip → **Properties** → tick **Unblock** → **OK**, then unzip; no prompt appears. If you unzipped first and see "Windows protected your PC", click **More info → Run anyway**.
 - **macOS**: open `neo2p-view.app` and click **Open** when macOS asks whether to open an app downloaded from the internet. The command-line `neo2p` is notarized too; macOS checks it online the first time it runs. (Releases before v0.9.7 were not notarized: allow them in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine <unzipped folder>` in Terminal.)
 
-1. Launch `neo2p-view.exe` (or `neo2p-view.app`) and open a recording from the start screen (`Open`, `Open folder...`, recent list, or drag and drop).
+## Analyze a recording
+
+1. Open a recording from the start screen using `Open...`, `Open folder...`, the recent list, or drag and drop.
 2. Inspect the data: scrub or `Play` through time, switch `Proj` (mean / SD / max), and adjust `Display` contrast and colours.
 3. Click `Pre-processing` → `Compute` to measure motion, or `Load saved` to view shifts already measured in `Signal Extraction`.
 4. Open `Signal Extraction`, verify frame rate and decay time (`tau`) — or use **Quick config...** / a preset — and click `Run` (or `Auto-optimize and re-run`).
@@ -69,7 +86,7 @@ Workflow helpers in `Signal Extraction`:
 
 ## GUI: `neo2p-view`
 
-Available on Windows (`neo2p-view.exe`) and macOS 14+ (`neo2p-view.app`). Also launchable from a terminal as `neo2p-view [PATH]` (`.dat`, `Config_*.txt`, `.tif`, `.nd2`, `.dcimg`, or folder). From 0.9.7.post1, `pip install neo2p` also installs it, with the command `neo2p-view`.
+Run `neo2p-view [PATH]` from a terminal to open a `.dat`, `Config_*.txt`, `.tif`, `.nd2`, `.dcimg`, or a folder.
 
 Since v0.9.7 the tooltips are short; the fuller explanations are in [details behind the tooltips](docs/gui-tooltips.md).
 
@@ -303,7 +320,7 @@ plane = res.planes[0]
 plane.F, plane.spks, plane.iscell, plane.stat, plane.ops, plane.meanImg
 ```
 
-Settings are the options above with `_` for `-`; `neo2p.load("out")` opens earlier results, `neo2p.detect` / `neo2p.extract` run single stages, and `neo2p.settings_from_suite2p` converts suite2p settings. Install with `pip install neo2p`, or with uv `uv pip install neo2p` (on PyPI from v0.9.7, for Windows x64 and macOS 14 or later, with the `neo2p` program inside), or `pip install ./python` from a checkout (the package without the program); details in [python/README.md](python/README.md), with a [tutorial](python/docs/tutorial.md), [every setting](python/docs/settings.md) and an [API reference](python/docs/api.md).
+Settings are the options above with `_` for `-`; `neo2p.load("out")` opens earlier results, `neo2p.detect` / `neo2p.extract` run single stages, and `neo2p.settings_from_suite2p` converts suite2p settings. With uv, install the package using `uv pip install neo2p`. See [python/README.md](python/README.md), with a [tutorial](python/docs/tutorial.md), [every setting](python/docs/settings.md) and an [API reference](python/docs/api.md).
 
 ## Cell classifier
 
