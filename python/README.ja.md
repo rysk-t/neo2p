@@ -15,8 +15,11 @@ Python 3.9 以降と `numpy` が必要です。コマンドライン版を呼ぶ
 ## インストール
 
 ```
-pip install ./python            # このリポジトリのフォルダから。PyPI にはまだありません
+pip install neo2p               # PyPI から（v0.9.7 以降）。neo2p 本体を同梱
+pip install ./python            # または、このリポジトリのフォルダから。本体は入りません
 ```
+
+PyPI にあるのは Windows（x64）用と macOS 14 以降（Apple シリコンと Intel）用の 2 つの wheel だけで、ソース配布はありません。それ以外の環境（Linux、古い macOS）では、`pip install neo2p` は入れるものが見つからず失敗します。Linux 用の `neo2p` 本体はありません。リポジトリのフォルダからのパッケージは Linux にも入り、`neo2p.load` は本体なしで結果を読めます。
 
 本体は、引数 `exe=`、環境変数 `NEO2P_EXE`（本体またはそのフォルダ）、パッケージ内の `bin` フォルダ（下記の、本体を同梱した wheel）、`PATH` の順に探します。`neo2p.exe_version()` で、どの版が見つかったかを確認できます。macOS の本体は v0.9.7 から公証を受けています。それより前の版は、ダウンロードしたまま一度も開いていないと実行を止められます。`xattr -dr com.apple.quarantine フォルダ` で一度許可してください。
 
@@ -31,7 +34,7 @@ pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
 - wheel は 1 つの OS 向け（`win_amd64` または `macosx_14_0_universal2`）で、Python は 3.9 以降のどれでも使えます。どの OS の上でも作れます。`build` パッケージが必要です。
 - パッケージと同じ版の zip だけを受け付けます。Intel MKL を使ったビルドと、未コミットの変更を含むビルドは拒否します。
 - Windows 用と Intel Mac 用の本体は AVX2 対応の CPU が必要です。対応していない CPU では、どの呼び出しも本体のメッセージつきの `Neo2pError` になります。
-- v0.9.6 から、[リリースページ](https://github.com/rysk-t/neo2p/releases)に zip と並べてこの 2 つの wheel を置いています。PyPI にはありません。
+- v0.9.6 から、[リリースページ](https://github.com/rysk-t/neo2p/releases)に zip と並べてこの 2 つの wheel を置いています。v0.9.7 からは同じ 2 つのファイルが [PyPI](https://pypi.org/project/neo2p/) にもあり、`pip install neo2p` でどちらかが入ります。
 
 ## 処理一式を実行する
 

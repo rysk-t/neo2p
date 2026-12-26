@@ -10,8 +10,8 @@
 
 ## 準備
 
-- `neo2p` 本体（v0.9.6 以降）。`PATH` に置くか、`NEO2P_EXE` で指定するか、本体を同梱した wheel を入れます（[README](../README.ja.md#インストール)）。
-- リポジトリのフォルダで `pip install ./python`（パッケージには `numpy`、図には `matplotlib` が必要です）。
+- `pip install neo2p`（Windows x64 または macOS 14 以降）。`neo2p` 本体を同梱したパッケージが入ります。または、リポジトリのフォルダで `pip install ./python` を実行し、`neo2p` 本体（v0.9.6 以降）を `PATH` に置くか `NEO2P_EXE` で指定します（[README](../README.ja.md#インストール)）。
+- パッケージには `numpy`、図には `matplotlib` が必要です。
 
 ```
 python python/examples/tutorial.py --synthetic work --figure tutorial.png      # データなしで試す

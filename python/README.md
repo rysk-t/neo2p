@@ -15,8 +15,11 @@ More than this page:
 ## Install
 
 ```
-pip install ./python            # from this repository's folder; not on PyPI yet
+pip install neo2p               # from PyPI (v0.9.7 and later), with the neo2p program inside
+pip install ./python            # or from this repository's folder: the package without the program
 ```
+
+PyPI has two wheels, for Windows (x64) and for macOS 14 or later (Apple silicon and Intel), and no source distribution: on another system (Linux, an older macOS) `pip install neo2p` finds nothing to install. There is no `neo2p` program for Linux; the package from the repository's folder installs there, and `neo2p.load` reads results without the program.
 
 The program is looked for in this order: the `exe=` argument, the environment variable `NEO2P_EXE` (the program or its folder), the package's own `bin` folder (a wheel with the program inside, below), `PATH`. `neo2p.exe_version()` shows which version answers. On macOS, the released program is notarized from v0.9.7; a downloaded program of an earlier release that was never opened is blocked: allow it once with `xattr -dr com.apple.quarantine FOLDER`.
 
@@ -31,7 +34,7 @@ pip install dist/neo2p-0.9.7-py3-none-win_amd64.whl
 - The wheel is for one platform (`win_amd64`, or `macosx_14_0_universal2`) and any Python from 3.9. It can be made on any system. It needs the `build` package.
 - It takes only a zip of the package's own version, and refuses a build with Intel MKL or one made from uncommitted files.
 - The Windows and Intel Mac programs need a processor with AVX2. On one without, every call raises `Neo2pError` with the program's message.
-- From v0.9.6 the [release page](https://github.com/rysk-t/neo2p/releases) has these two wheels beside the zips. They are not on PyPI.
+- From v0.9.6 the [release page](https://github.com/rysk-t/neo2p/releases) has these two wheels beside the zips. From v0.9.7 the same two files are on [PyPI](https://pypi.org/project/neo2p/): `pip install neo2p` installs one of them.
 
 ## Run the pipeline
 

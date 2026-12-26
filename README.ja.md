@@ -299,7 +299,7 @@ plane = res.planes[0]
 plane.F, plane.spks, plane.iscell, plane.stat, plane.ops, plane.meanImg
 ```
 
-設定の名前は、上のオプションの `-` を `_` にしたものです。`neo2p.load("out")` で以前の結果を開き、`neo2p.detect` / `neo2p.extract` で段階ごとに実行し、`neo2p.settings_from_suite2p` で suite2p の設定を変換できます。インストールは `pip install ./python` です（PyPI にはまだありません）。詳しくは [python/README.ja.md](python/README.ja.md) を見てください。[チュートリアル](python/docs/tutorial.ja.md)、[設定の全項目](python/docs/settings.ja.md)、[API の一覧](python/docs/api.ja.md)もあります。
+設定の名前は、上のオプションの `-` を `_` にしたものです。`neo2p.load("out")` で以前の結果を開き、`neo2p.detect` / `neo2p.extract` で段階ごとに実行し、`neo2p.settings_from_suite2p` で suite2p の設定を変換できます。インストールは `pip install neo2p` です（PyPI には v0.9.7 から。Windows x64 と macOS 14 以降向けで、`neo2p` 本体を同梱しています）。リポジトリのフォルダから `pip install ./python` でも入ります（本体は入りません）。詳しくは [python/README.ja.md](python/README.ja.md) を見てください。[チュートリアル](python/docs/tutorial.ja.md)、[設定の全項目](python/docs/settings.ja.md)、[API の一覧](python/docs/api.ja.md)もあります。
 
 ## 細胞分類器
 
